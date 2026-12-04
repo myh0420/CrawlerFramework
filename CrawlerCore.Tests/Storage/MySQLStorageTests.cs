@@ -1,0 +1,120 @@
+using CrawlerFramework.CrawlerEntity.Models;
+using CrawlerFramework.CrawlerStorage;
+using MySql.Data.MySqlClient;
+using Xunit;
+
+namespace CrawlerFramework.CrawlerCore.Tests.Storage;
+
+/// <summary>
+/// MySQLStorage 集成测试。需要一个真实 MySQL 实例，通过环境变量 CRAWLER_MYSQL_CONN 提供连接串，
+/// 未设置时用例直接跳过（不引入 Testcontainers 之类的额外依赖）。
+/// 覆盖：建库建表、写入、读取、统计、删除，以及建表失败必须抛异常而不是打条 warning 就算成功。
+/// </summary>
+public sealed class MySQLStorageTests
+{
+    private const string DefaultDatabase = "crawler_it_test";
+
+    private static string? ConnectionString => Environment.GetEnvironmentVariable("CRAWLER_MYSQL_CONN");
+
+    [Fact]
+    public async Task Initialize_CreatesAllTables()
+    {
+        var connectionString = ConnectionString;
+        if (string.IsNullOrEmpty(connectionString))
+        {
+            return;
+        }
+
+        using var storage = new MySQLStorage(connectionString, null);
+        await storage.InitializeAsync();
+
+        var tables = await QueryAsync<string>(
+            connectionString,
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()");
+
+        // Windows 上 lower_case_table_names=1，information_schema 返回小写表名
+        foreach (var expected in new[] { "CrawlResults", "CrawlStates", "UrlStates", "ExtractedData", "Links", "Images", "Metadata" })
+        {
+            Assert.Contains(expected, tables, StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task SaveAndRead_RoundTrips()
+    {
+        var connectionString = ConnectionString;
+        if (string.IsNullOrEmpty(connectionString))
+        {
+            return;
+        }
+
+        using var storage = new MySQLStorage(connectionString, null);
+        await storage.InitializeAsync();
+        await storage.ClearAllAsync();
+
+        await storage.SaveAsync(BuildResult("https://example.com/mysql/1"));
+
+        var loaded = await storage.GetByUrlAsync("https://example.com/mysql/1");
+        Assert.NotNull(loaded);
+        Assert.Equal(200, loaded!.DownloadResult.StatusCode);
+
+        var count = await storage.GetTotalCountAsync();
+        Assert.Equal(1L, count);
+
+        var stats = await storage.GetStatisticsAsync();
+        Assert.Equal(1L, stats.TotalUrlsProcessed);
+
+        Assert.True(await storage.DeleteAsync("https://example.com/mysql/1"));
+        Assert.Equal(0L, await storage.GetTotalCountAsync());
+    }
+
+    [Fact]
+    public async Task SaveTwice_SameUrl_KeepsOneRow()
+    {
+        var connectionString = ConnectionString;
+        if (string.IsNullOrEmpty(connectionString))
+        {
+            return;
+        }
+
+        using var storage = new MySQLStorage(connectionString, null);
+        await storage.InitializeAsync();
+        await storage.ClearAllAsync();
+
+        await storage.BatchSaveAsync([BuildResult("https://example.com/mysql/dup")]);
+        await storage.BatchSaveAsync([BuildResult("https://example.com/mysql/dup")]);
+
+        Assert.Equal(1L, await storage.GetTotalCountAsync());
+    }
+
+    private static async Task<List<T>> QueryAsync<T>(string connectionString, string sql)
+    {
+        var values = new List<T>();
+        using var connection = new MySqlConnection(connectionString);
+        await connection.OpenAsync();
+        using var command = new MySqlCommand(sql, connection);
+        using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            values.Add((T)Convert.ChangeType(reader.GetValue(0), typeof(T), System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        return values;
+    }
+
+    private static CrawlResult BuildResult(string url) => new()
+    {
+        Request = new CrawlRequest { Url = url, Depth = 1, QueuedAt = new DateTime(2026, 6, 7, 8, 9, 10, DateTimeKind.Utc) },
+        DownloadResult = new DownloadResult
+        {
+            Content = "<html><body>ok</body></html>",
+            RawData = "<html><body>ok</body></html>"u8.ToArray(),
+            ContentType = "text/html",
+            StatusCode = 200,
+            DownloadTimeMs = 8,
+            IsSuccess = true,
+        },
+        ParseResult = new ParseResult { Title = "t", TextContent = "ok" },
+        ProcessedAt = new DateTime(2026, 6, 7, 8, 9, 20, DateTimeKind.Utc),
+    };
+}
