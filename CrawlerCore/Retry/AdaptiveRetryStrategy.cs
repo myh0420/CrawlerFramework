@@ -11,6 +11,7 @@ namespace CrawlerFramework.CrawlerCore.Retry
     using System.Threading.Tasks;
     using CrawlerFramework.CrawlerInterFaces.Interfaces;
     using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
     /// <summary>
     /// 电路状态枚举.
@@ -71,7 +72,7 @@ namespace CrawlerFramework.CrawlerCore.Retry
         /// <param name="baseMaxRetries">基础最大重试次数，默认值为3.</param>
         public AdaptiveRetryStrategy(ILogger<AdaptiveRetryStrategy>? logger, int baseMaxRetries = 3)
         {
-            this.logger = logger ?? new Logger<AdaptiveRetryStrategy>(new LoggerFactory());
+            this.logger = logger ?? NullLogger<AdaptiveRetryStrategy>.Instance;
             this.baseMaxRetries = baseMaxRetries;
         }
 
@@ -272,7 +273,7 @@ namespace CrawlerFramework.CrawlerCore.Retry
         {
             // 基础指数退避
             var baseDelay = Math.Pow(2, currentRetryCount) * 1000; // 1s, 2s, 4s...
-            var jitter = new Random().Next(0, 500); // 最多500ms抖动
+            var jitter = Random.Shared.Next(0, 500); // 最多500ms抖动
 
             // 基于连续错误次数和总错误次数调整延迟
             var errorMultiplier = 1.0;

@@ -14,6 +14,7 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
     <PackageReference Include="Moq" Version="4.20.70" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="9.0.10" />
   </ItemGroup>
 
   <ItemGroup>
@@ -21,6 +22,8 @@
     <ProjectReference Include="../CrawlerScheduler/CrawlerScheduler.csproj" />
     <ProjectReference Include="../CrawlerInterFaces/CrawlerInterFaces.csproj" />
     <ProjectReference Include="../CrawlerEntity/CrawlerEntity.csproj" />
+    <ProjectReference Include="../CrawlerDownloader.Headless/CrawlerDownloader.Headless.csproj" />
+    <ProjectReference Include="../CrawlerStorage/CrawlerStorage.csproj" />
   </ItemGroup>
 
 </Project>

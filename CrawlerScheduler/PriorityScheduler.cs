@@ -38,9 +38,29 @@ public class PriorityScheduler : IScheduler
     /// </summary>
     private readonly ReaderWriterLockSlim _queueLock = new();
     /// <summary>
-    /// 已处理URL字典
+    /// 已处理URL字典，值表示该URL当前所处状态
     /// </summary>
-    private readonly ConcurrentDictionary<string, bool> _processedUrls = new();
+    private readonly ConcurrentDictionary<string, UrlState> _urlStates = new();
+    /// <summary>
+    /// 完成顺序，用于在追踪表超限时淘汰最早的已完成记录
+    /// </summary>
+    private readonly ConcurrentQueue<string> _completionOrder = new();
+    /// <summary>
+    /// 因域名节流需要延后处理的请求，键为可处理的绝对时间（Ticks）
+    /// </summary>
+    private readonly PriorityQueue<CrawlRequest, long> _delayedQueue = new();
+    /// <summary>
+    /// 成功处理完成的URL数量
+    /// </summary>
+    private int _processedCount;
+    /// <summary>
+    /// 追踪表最大条目数，超出后淘汰最早的已完成记录，避免长跑内存持续增长
+    /// </summary>
+    private int _maxTrackedUrls = 200_000;
+    /// <summary>
+    /// 域名仍在冷却期时，默认延后多少秒重投
+    /// </summary>
+    private const int DelayedRequeueSeconds = 2;
     /// <summary>
     /// URL过滤规则
     /// </summary>
@@ -53,6 +73,34 @@ public class PriorityScheduler : IScheduler
     /// 日志记录器
     /// </summary>
     private readonly ILogger<PriorityScheduler> _logger;
+
+    /// <summary>
+    /// 每完成多少个 URL 落一次状态快照
+    /// </summary>
+    private const int SnapshotEveryNCompletions = 200;
+
+    /// <summary>
+    /// URL 状态快照存储，仅在设置 <see cref="StateFilePath"/> 后启用
+    /// </summary>
+    private UrlStateSnapshotStore? _snapshotStore;
+
+    /// <summary>
+    /// 快照写入闸门，避免周期落盘与关闭落盘并发写同一个文件
+    /// </summary>
+    private readonly SemaphoreSlim _snapshotGate = new(1, 1);
+
+    /// <summary>
+    /// 距离上次快照完成的 URL 数量
+    /// </summary>
+    private int _completedSinceSnapshot;
+
+    /// <summary>
+    /// Gets or sets 状态快照文件路径；设置后重启时可跳过已处理 URL，为 null 表示不落盘
+    /// </summary>
+    /// <remarks>
+    /// 不需要新增构造参数，容器注册与手工 new 都不受影响。
+    /// </remarks>
+    public string? StateFilePath { get; set; }
 
     /// <summary>
     /// 初始化 <see cref="PriorityScheduler"/> 类的新实例.
@@ -83,7 +131,7 @@ public class PriorityScheduler : IScheduler
             _queueLock.EnterReadLock();
             try
             {
-                return _priorityQueue.Count;
+                return _priorityQueue.Count + _delayedQueue.Count;
             }
             finally
             {
@@ -92,13 +140,39 @@ public class PriorityScheduler : IScheduler
         }
     }
     /// <summary>
-    /// 已处理URL数量
+    /// 已处理URL数量（仅统计成功完成的数量）
     /// </summary>
-    public int ProcessedCount => _processedUrls.Count;
+    public int ProcessedCount => Volatile.Read(ref _processedCount);
+    /// <summary>
+    /// URL 在调度器中的生命周期状态
+    /// </summary>
+    private enum UrlState
+    {
+        /// <summary>
+        /// 已入队待处理
+        /// </summary>
+        Queued,
+        /// <summary>
+        /// 已被 worker 取出处理中
+        /// </summary>
+        Running,
+        /// <summary>
+        /// 处理成功，不再重复抓取
+        /// </summary>
+        Done,
+        /// <summary>
+        /// 处理失败且超过重试上限，进入死信状态
+        /// </summary>
+        Failed,
+    }
     /// <summary>
     /// 处理过程中的错误数量
     /// </summary>
-    public int ErrorCount { get; private set; } = 0;
+    public int ErrorCount => Volatile.Read(ref _errorCount);
+    /// <summary>
+    /// 错误计数（原子递增）
+    /// </summary>
+    private int _errorCount;
     /// <summary>
     /// 任务ID前缀
     /// </summary>
@@ -151,7 +225,7 @@ public class PriorityScheduler : IScheduler
             else
             {
                 performanceData.ErrorCount++;
-                this.ErrorCount++;
+                Interlocked.Increment(ref _errorCount);
                 performanceData.LastErrorTime = DateTime.UtcNow;
             }
         }
@@ -161,8 +235,55 @@ public class PriorityScheduler : IScheduler
     /// </summary>
     public async Task InitializeAsync()
     {
+        if (!string.IsNullOrWhiteSpace(this.StateFilePath))
+        {
+            _snapshotStore = new UrlStateSnapshotStore(this.StateFilePath);
+            var entries = await _snapshotStore.LoadAsync();
+
+            int restoredDone = 0;
+            int restoredFailed = 0;
+
+            foreach (var entry in entries)
+            {
+                if (string.IsNullOrEmpty(entry.Url) || !Enum.IsDefined(typeof(UrlState), entry.State))
+                {
+                    continue;
+                }
+
+                var state = (UrlState)entry.State;
+                if (state != UrlState.Done && state != UrlState.Failed)
+                {
+                    // 排队中与执行中的条目重启后没有意义，交给种子或链接发现重新入队
+                    continue;
+                }
+
+                if (!_urlStates.TryAdd(entry.Url, state))
+                {
+                    continue;
+                }
+
+                if (state == UrlState.Done)
+                {
+                    _completionOrder.Enqueue(entry.Url);
+                    restoredDone++;
+                }
+                else
+                {
+                    restoredFailed++;
+                }
+            }
+
+            Interlocked.Add(ref _processedCount, restoredDone);
+            Interlocked.Add(ref _errorCount, restoredFailed);
+
+            _logger.LogInformation(
+                "Restored URL state from {Path}: {Done} completed, {Failed} failed",
+                this.StateFilePath,
+                restoredDone,
+                restoredFailed);
+        }
+
         _logger.LogInformation("PriorityScheduler initialized with distributed support");
-        await Task.CompletedTask;
     }
 
     /// <summary>
@@ -180,37 +301,42 @@ public class PriorityScheduler : IScheduler
 
             // 检查URL过滤规则
             if (!_urlFilter.IsAllowed(normalizedUrl))
+            {
                 return false;
+            }
 
-            // 检查是否已处理
-            if (_processedUrls.ContainsKey(normalizedUrl))
-                return false;
-
-            // 检查域名延迟
+            // 域名仍在冷却期时不再丢弃，改为延后重投
             var domain = new Uri(normalizedUrl).Host;
             string requestType = GetRequestType(request);
-            if (!await _delayManager.CanProcessAsync(domain, requestType))
-                return false;
+            var canProcessNow = await _delayManager.CanProcessAsync(domain, requestType);
 
             // 生成唯一任务ID
             request.TaskId = GenerateTaskId(domain);
             request.QueuedAt = DateTime.UtcNow;
 
-            // 添加到队列
-            var priority = CalculatePriority(request);
-            _queueLock.EnterWriteLock();
-            try
+            var accepted = this.EnqueueCore(request, normalizedUrl, canProcessNow);
+            if (!accepted)
             {
-                _priorityQueue.Enqueue(request, priority);
+                return false;
             }
-            finally
-            {
-                _queueLock.ExitWriteLock();
-            }
-            _processedUrls[normalizedUrl] = true;
 
-            _logger.LogDebug("URL added to queue: {Url} with priority {Priority}, task ID: {TaskId}",
-                normalizedUrl, priority, request.TaskId);
+            if (canProcessNow)
+            {
+                _logger.LogDebug(
+                    "URL added to queue: {Url} with priority {Priority}, task ID: {TaskId}",
+                    normalizedUrl,
+                    CalculatePriority(request),
+                    request.TaskId);
+            }
+            else
+            {
+                _logger.LogDebug(
+                    "Domain {Domain} is cooling down, URL delayed {Seconds}s: {Url}, task ID: {TaskId}",
+                    domain,
+                    DelayedRequeueSeconds,
+                    normalizedUrl,
+                    request.TaskId);
+            }
 
             return true;
         }
@@ -222,6 +348,45 @@ public class PriorityScheduler : IScheduler
     }
 
     /// <summary>
+    /// 在同一个写锁区间内完成"状态检查 + 入队 + 状态标记"，避免并发重复入队
+    /// </summary>
+    /// <param name="request">待入队的请求</param>
+    /// <param name="normalizedUrl">标准化后的URL</param>
+    /// <param name="immediate">true 立即入队；false 进入延后队列</param>
+    /// <returns>是否被接受入队</returns>
+    private bool EnqueueCore(CrawlRequest request, string normalizedUrl, bool immediate, bool isRetry = false)
+    {
+        var priority = CalculatePriority(request);
+
+        _queueLock.EnterWriteLock();
+        try
+        {
+            if (!isRetry && _urlStates.TryGetValue(normalizedUrl, out _))
+            {
+                // 已在队列中、处理中、已完成或已进入死信的 URL 都不再重复入队
+                return false;
+            }
+
+            if (immediate)
+            {
+                _priorityQueue.Enqueue(request, priority);
+            }
+            else
+            {
+                var readyAt = DateTime.UtcNow.AddSeconds(DelayedRequeueSeconds);
+                _delayedQueue.Enqueue(request, readyAt.Ticks);
+            }
+
+            _urlStates[normalizedUrl] = UrlState.Queued;
+            return true;
+        }
+        finally
+        {
+            _queueLock.ExitWriteLock();
+        }
+    }
+
+    /// <summary>
     /// 批量添加URL到队列
     /// </summary>
     /// <param name="requests">要添加的爬取请求集合</param>
@@ -229,10 +394,8 @@ public class PriorityScheduler : IScheduler
     public async Task<int> AddUrlsAsync(IEnumerable<CrawlRequest> requests)
     {
         int addedCount = 0;
-        List<CrawlRequest> requestsToAdd = [];
         ConcurrentDictionary<string, bool> processedDomains = new();
 
-        // 预处理请求
         foreach (var request in requests)
         {
             try
@@ -243,56 +406,33 @@ public class PriorityScheduler : IScheduler
 
                 // 检查URL过滤规则
                 if (!_urlFilter.IsAllowed(normalizedUrl))
+                {
                     continue;
-
-                // 检查是否已处理
-                if (_processedUrls.ContainsKey(normalizedUrl))
-                    continue;
+                }
 
                 var domain = new Uri(normalizedUrl).Host;
                 string requestType = GetRequestType(request);
 
-                // 批量检查域名延迟
+                // 批量场景下同一域名只问一次延迟管理器
                 if (!processedDomains.TryGetValue(domain, out bool canProcessDomain))
                 {
                     canProcessDomain = await _delayManager.CanProcessAsync(domain, requestType);
                     processedDomains[domain] = canProcessDomain;
                 }
 
-                if (canProcessDomain)
+                // 生成唯一任务ID
+                request.TaskId = GenerateTaskId(domain);
+                request.QueuedAt = DateTime.UtcNow;
+
+                // 冷却中的域名不再丢弃，进入延后队列
+                if (this.EnqueueCore(request, normalizedUrl, canProcessDomain))
                 {
-                    // 生成唯一任务ID
-                    request.TaskId = GenerateTaskId(domain);
-                    request.QueuedAt = DateTime.UtcNow;
-                    requestsToAdd.Add(request);
+                    addedCount++;
                 }
             }
             catch (UriFormatException ex)
             {
                 _logger.LogWarning(ex, "Invalid URL format: {Url}", request.Url);
-            }
-        }
-
-        // 批量添加到队列
-        if (requestsToAdd.Count > 0)
-        {
-            _queueLock.EnterWriteLock();
-            try
-            {
-                foreach (var request in requestsToAdd)
-                {
-                    var priority = CalculatePriority(request);
-                    _priorityQueue.Enqueue(request, priority);
-                    _processedUrls[request.Url] = true;
-                    addedCount++;
-
-                    _logger.LogDebug("URL added to queue: {Url} with priority {Priority}, task ID: {TaskId}",
-                        request.Url, priority, request.TaskId);
-                }
-            }
-            finally
-            {
-                _queueLock.ExitWriteLock();
             }
         }
 
@@ -312,6 +452,9 @@ public class PriorityScheduler : IScheduler
             _queueLock.EnterWriteLock();
             try
             {
+                // 先把已经到点的延后请求放回主队列
+                this.PromoteReadyDelayedRequests();
+
                 if (_priorityQueue.Count == 0)
                 {
                     return null;
@@ -335,13 +478,130 @@ public class PriorityScheduler : IScheduler
                     string requestType = GetRequestType(request);
                     await _delayManager.RecordAccessAsync(domain, requestType);
                     request.StartedAt = DateTime.UtcNow;
+                    _urlStates[request.Url] = UrlState.Running;
                     return request;
                 }
                 catch (UriFormatException ex)
                 {
                     _logger.LogError(ex, "Invalid URL format when processing: {Url}", request.Url);
+                    _urlStates[request.Url] = UrlState.Failed;
+                    Interlocked.Increment(ref _errorCount);
                     // 跳过无效URL，继续处理下一个
                 }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 将已到可处理时间的延后请求移回主优先级队列（调用方需持有写锁）
+    /// </summary>
+    private void PromoteReadyDelayedRequests()
+    {
+        var nowTicks = DateTime.UtcNow.Ticks;
+        while (_delayedQueue.TryPeek(out var delayedRequest, out var readyAtTicks) && readyAtTicks <= nowTicks)
+        {
+            _delayedQueue.Dequeue();
+            _priorityQueue.Enqueue(delayedRequest, CalculatePriority(delayedRequest));
+        }
+    }
+
+    /// <summary>
+    /// 标记请求处理成功
+    /// </summary>
+    /// <param name="request">已完成的请求</param>
+    public Task CompleteAsync(CrawlRequest request)
+    {
+        if (request == null || string.IsNullOrEmpty(request.Url))
+        {
+            return Task.CompletedTask;
+        }
+
+        _urlStates[request.Url] = UrlState.Done;
+        Interlocked.Increment(ref _processedCount);
+        _completionOrder.Enqueue(request.Url);
+
+        // 追踪表超限时淘汰最早的已完成记录，避免长跑内存无上限增长
+        if (_urlStates.Count > _maxTrackedUrls)
+        {
+            this.TrimTrackedUrls();
+        }
+
+        return this.MaybeSaveSnapshotAsync();
+    }
+
+    /// <summary>
+    /// 标记请求处理失败，未超过重试上限时自动回到队列
+    /// </summary>
+    /// <param name="request">失败的请求</param>
+    /// <param name="reason">失败原因</param>
+    /// <param name="retryable">是否允许重试</param>
+    /// <returns>是否已重新入队</returns>
+    public Task<bool> FailAsync(CrawlRequest request, string reason, bool retryable = true)
+    {
+        if (request == null || string.IsNullOrEmpty(request.Url))
+        {
+            return Task.FromResult(false);
+        }
+
+        if (!retryable)
+        {
+            // 确定性失败（404/410 等）重试也不会有不同结果，直接进死信
+            _urlStates[request.Url] = UrlState.Failed;
+            Interlocked.Increment(ref _errorCount);
+            _logger.LogWarning(
+                "URL failed permanently (non-retryable): {Url}, reason: {Reason}",
+                request.Url,
+                reason);
+            return Task.FromResult(false);
+        }
+
+        if (request.RetryCount >= request.MaxRetries)
+        {
+            _urlStates[request.Url] = UrlState.Failed;
+            Interlocked.Increment(ref _errorCount);
+            _logger.LogWarning(
+                "URL failed permanently after {Retries} retries: {Url}, reason: {Reason}",
+                request.RetryCount,
+                request.Url,
+                reason);
+            return Task.FromResult(false);
+        }
+
+        request.RetryCount++;
+        request.StartedAt = null;
+        request.QueuedAt = DateTime.UtcNow;
+
+        // 重试请求降一档优先级，避免故障站点反复抢占队头
+        request.Priority = Math.Max(1, request.Priority - 1);
+
+        var requeued = this.EnqueueCore(request, request.Url, immediate: true, isRetry: true);
+        if (!requeued)
+        {
+            _urlStates[request.Url] = UrlState.Failed;
+            Interlocked.Increment(ref _errorCount);
+            return Task.FromResult(false);
+        }
+
+        _logger.LogDebug(
+            "URL requeued for retry ({Retry}/{Max}): {Url}, reason: {Reason}",
+            request.RetryCount,
+            request.MaxRetries,
+            request.Url,
+            reason);
+
+        return Task.FromResult(true);
+    }
+
+    /// <summary>
+    /// 按完成顺序淘汰已完成记录，保持追踪表规模可控
+    /// </summary>
+    private void TrimTrackedUrls()
+    {
+        while (_urlStates.Count > _maxTrackedUrls && _completionOrder.TryDequeue(out var url))
+        {
+            if (_urlStates.TryGetValue(url, out var state) && state == UrlState.Done)
+            {
+                _urlStates.TryRemove(url, out _);
             }
         }
     }
@@ -353,43 +613,53 @@ public class PriorityScheduler : IScheduler
     /// <returns>标准化后的URL</returns>
     private static string NormalizeUrl(string url)
     {
-        // 基本标准化
-        var normalized = url.ToLowerInvariant().Trim();
+        var trimmed = url.Trim();
 
-        // 移除URL参数排序和重复参数
-        if (normalized.Contains('?'))
+        // 无法解析为绝对 HTTP(S) 地址时保持原样，交由后续 Uri 解析处理
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
         {
-            var parts = normalized.Split('?');
-            if (parts.Length == 2)
-            {
-                var baseUrl = parts[0];
-                var queryString = parts[1];
-
-                // 解析查询参数并排序
-                var paramDict = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                var paramsList = queryString.Split('&');
-
-                foreach (var param in paramsList)
-                {
-                    if (!string.IsNullOrEmpty(param))
-                    {
-                        var paramParts = param.Split('=');
-                        if (paramParts.Length >= 1)
-                        {
-                            var key = paramParts[0].Trim();
-                            var value = paramParts.Length > 1 ? paramParts[1].Trim() : string.Empty;
-                            paramDict[key] = value;
-                        }
-                    }
-                }
-
-                // 重建查询字符串
-                var sortedParams = string.Join('&', paramDict.Select(kvp => $"{kvp.Key}={kvp.Value}"));
-                normalized = $"{baseUrl}?{sortedParams}";
-            }
+            return trimmed;
         }
 
-        return normalized;
+        // 只对 scheme 与 host 做小写处理，path 与参数值保持原样，避免篡改大小写敏感地址
+        var builder = new UriBuilder(uri)
+        {
+            Scheme = uri.Scheme.ToLowerInvariant(),
+            Host = uri.Host.ToLowerInvariant(),
+            Fragment = string.Empty,
+        };
+
+        // 去掉默认端口
+        if ((builder.Scheme == Uri.UriSchemeHttp && builder.Port == 80) ||
+            (builder.Scheme == Uri.UriSchemeHttps && builder.Port == 443))
+        {
+            builder.Port = -1;
+        }
+
+        // 查询参数按键排序去重（键不区分大小写），值保持原样
+        var query = uri.Query.TrimStart('?');
+        if (query.Length > 0)
+        {
+            var paramDict = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var param in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var separatorIndex = param.IndexOf('=');
+                var key = separatorIndex >= 0 ? param[..separatorIndex] : param;
+                var value = separatorIndex >= 0 ? param[(separatorIndex + 1)..] : string.Empty;
+
+                // 同名参数保留第一个值
+                if (!paramDict.ContainsKey(key))
+                {
+                    paramDict[key] = value;
+                }
+            }
+
+            builder.Query = string.Join('&', paramDict.Select(kvp =>
+                string.IsNullOrEmpty(kvp.Value) ? kvp.Key : $"{kvp.Key}={kvp.Value}"));
+        }
+
+        return builder.Uri.AbsoluteUri;
     }
 
     /// <summary>
@@ -498,8 +768,71 @@ public class PriorityScheduler : IScheduler
     /// </summary>  
     public async Task ShutdownAsync()
     {
+        // 关闭前落一次全量快照，保证下次启动能跳过已完成的 URL
+        await this.SaveSnapshotAsync();
+
         _logger.LogInformation("PriorityScheduler shutting down. Processed {Count} URLs.", ProcessedCount);
-        await Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// 每完成一定数量 URL 落一次快照，避免每条都写盘
+    /// </summary>
+    /// <returns>快照写入任务</returns>
+    private async Task MaybeSaveSnapshotAsync()
+    {
+        if (_snapshotStore == null)
+        {
+            return;
+        }
+
+        if (Interlocked.Increment(ref _completedSinceSnapshot) % SnapshotEveryNCompletions != 0)
+        {
+            return;
+        }
+
+        await this.SaveSnapshotAsync();
+    }
+
+    /// <summary>
+    /// 把已完成与最终失败的 URL 写入快照文件
+    /// </summary>
+    /// <returns>写入完成的任务</returns>
+    private async Task SaveSnapshotAsync()
+    {
+        if (_snapshotStore == null)
+        {
+            return;
+        }
+
+        await _snapshotGate.WaitAsync();
+        try
+        {
+            var entries = new List<UrlStateSnapshotStore.SnapshotEntry>();
+            foreach (var pair in _urlStates)
+            {
+                if (pair.Value is UrlState.Done or UrlState.Failed)
+                {
+                    entries.Add(new UrlStateSnapshotStore.SnapshotEntry
+                    {
+                        Url = pair.Key,
+                        State = (int)pair.Value,
+                    });
+                }
+            }
+
+            await _snapshotStore.SaveAsync(entries);
+            Interlocked.Exchange(ref _completedSinceSnapshot, 0);
+            _logger.LogDebug("Saved URL state snapshot with {Count} entries", entries.Count);
+        }
+        catch (Exception ex)
+        {
+            // 落盘失败不应影响爬取主流程
+            _logger.LogWarning(ex, "Failed to save URL state snapshot to {Path}", this.StateFilePath);
+        }
+        finally
+        {
+            _snapshotGate.Release();
+        }
     }
 
     /// <summary>

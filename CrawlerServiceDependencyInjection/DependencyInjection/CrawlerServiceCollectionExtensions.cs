@@ -8,6 +8,7 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
     using CrawlerFramework.CrawlerCore.Security;
     using CrawlerFramework.CrawlerCore.AI;
     using CrawlerFramework.CrawlerCore.AntiBot;
+    using CrawlerFramework.CrawlerInterFaces.Interfaces.AntiBot;
     using CrawlerFramework.CrawlerCore.Configuration;
     using CrawlerFramework.CrawlerCore.ErrorHandling;
     using CrawlerFramework.CrawlerCore.Export;
@@ -152,6 +153,15 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
             services.AddSingleton(config);
 
             // 注册高级服务
+            // 反爬检测器以接口注册，默认七件套由容器注入，便于替换与单元测试
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IAntiBotDetector, CaptchaDetector>());
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IAntiBotDetector, RateLimitDetector>());
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IAntiBotDetector, IpBlockDetector>());
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IAntiBotDetector, JsChallengeDetector>());
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IAntiBotDetector, CookieTrackingDetector>());
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IAntiBotDetector, UserAgentDetector>());
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IAntiBotDetector, RequestDelayDetector>());
+
             services.TryAddSingleton<AntiBotDetectionService>();
             services.TryAddSingleton<IAntiBotEvasionService, AntiBotEvasionService>();
             services.TryAddSingleton<AdaptiveRetryStrategy>(sp =>
@@ -239,19 +249,8 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
         /// </remarks>
         public static IServiceCollection AddFileSystemStorage(this IServiceCollection services, string? baseDirectory = null)
         {
-            services.TryAddSingleton<IStorageProvider>(provider =>
-            {
-                var logger = provider.GetRequiredService<ILogger<FileSystemStorage>>();
-                return new FileSystemStorage(baseDirectory, logger);
-            });
-
-            services.TryAddSingleton<IMetadataStore>(provider =>
-            {
-                var logger = provider.GetRequiredService<ILogger<FileSystemStorage>>();
-                return new FileSystemStorage(baseDirectory, logger);
-            });
-
-            return services;
+            return AddSharedStorage<FileSystemStorage>(services, provider =>
+                new FileSystemStorage(baseDirectory, provider.GetRequiredService<ILogger<FileSystemStorage>>()));
         }
 
         /// <summary>
@@ -267,19 +266,8 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
         /// </remarks>
         public static IServiceCollection AddSQLiteStorage(this IServiceCollection services, string? databasePath = null)
         {
-            services.TryAddSingleton<IStorageProvider>(provider =>
-            {
-                var logger = provider.GetRequiredService<ILogger<SQLiteStorage>>();
-                return new SQLiteStorage(databasePath, logger);
-            });
-
-            services.TryAddSingleton<IMetadataStore>(provider =>
-            {
-                var logger = provider.GetRequiredService<ILogger<SQLiteStorage>>();
-                return new SQLiteStorage(databasePath, logger);
-            });
-
-            return services;
+            return AddSharedStorage<SQLiteStorage>(services, provider =>
+                new SQLiteStorage(databasePath, provider.GetRequiredService<ILogger<SQLiteStorage>>()));
         }
 
         /// <summary>
@@ -292,19 +280,8 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
         /// </returns>
         public static IServiceCollection AddMySQLStorage(this IServiceCollection services, string? connectionString = null)
         {
-            services.TryAddSingleton<IStorageProvider>(provider =>
-            {
-                var logger = provider.GetRequiredService<ILogger<MySQLStorage>>();
-                return new MySQLStorage(connectionString, logger);
-            });
-
-            services.TryAddSingleton<IMetadataStore>(provider =>
-            {
-                var logger = provider.GetRequiredService<ILogger<MySQLStorage>>();
-                return new MySQLStorage(connectionString, logger);
-            });
-
-            return services;
+            return AddSharedStorage<MySQLStorage>(services, provider =>
+                new MySQLStorage(connectionString, provider.GetRequiredService<ILogger<MySQLStorage>>()));
         }
 
         /// <summary>
@@ -317,18 +294,29 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
         /// </returns>
         public static IServiceCollection AddMongoDBStorage(this IServiceCollection services, string? connectionString = null)
         {
-            services.TryAddSingleton<IStorageProvider>(provider =>
-            {
-                var logger = provider.GetRequiredService<ILogger<MongoDBStorage>>();
-                return new MongoDBStorage(connectionString, logger);
-            });
+            return AddSharedStorage<MongoDBStorage>(services, provider =>
+                new MongoDBStorage(connectionString, provider.GetRequiredService<ILogger<MongoDBStorage>>()));
+        }
 
-            services.TryAddSingleton<IMetadataStore>(provider =>
-            {
-                var logger = provider.GetRequiredService<ILogger<MongoDBStorage>>();
-                return new MongoDBStorage(connectionString, logger);
-            });
-
+        /// <summary>
+        /// 把同一个存储实例同时注册为 <see cref="IStorageProvider"/> 和 <see cref="IMetadataStore"/>。
+        /// </summary>
+        /// <remarks>
+        /// 之前两种接口各 new 一个实例，导致引擎只初始化了 IStorageProvider 那一个，
+        /// IMetadataStore 持有的连接从未打开，写爬取状态时必报 "Connection must be valid and open"（MySQL 实测）。
+        /// </remarks>
+        /// <typeparam name="TStorage">存储实现类型.</typeparam>
+        /// <param name="services">服务集合.</param>
+        /// <param name="factory">实例工厂.</param>
+        /// <returns>服务集合.</returns>
+        private static IServiceCollection AddSharedStorage<TStorage>(
+            IServiceCollection services,
+            Func<IServiceProvider, TStorage> factory)
+            where TStorage : class, IStorageProvider, IMetadataStore
+        {
+            services.TryAddSingleton<TStorage>(factory);
+            services.TryAddSingleton<IStorageProvider>(provider => provider.GetRequiredService<TStorage>());
+            services.TryAddSingleton<IMetadataStore>(provider => provider.GetRequiredService<TStorage>());
             return services;
         }
 
@@ -430,9 +418,20 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
         /// <remarks>
         /// 此方法默认使用文件系统存储，避免在注册时依赖配置服务。.
         /// </remarks>
-        public static IServiceCollection AddCrawlerScheduler(this IServiceCollection services)
+        public static IServiceCollection AddCrawlerScheduler(this IServiceCollection services, string? stateFilePath = null)
         {
-            services.TryAddSingleton<IScheduler, PriorityScheduler>();
+            services.TryAddSingleton<IScheduler>(provider =>
+            {
+                var scheduler = new PriorityScheduler(
+                    provider.GetRequiredService<IUrlFilter>(),
+                    provider.GetRequiredService<IDomainDelayManager>(),
+                    provider.GetRequiredService<ILogger<PriorityScheduler>>());
+
+                // 指定快照路径后，重启会跳过上次已完成的 URL
+                scheduler.StateFilePath = stateFilePath;
+                return scheduler;
+            });
+
             return services;
         }
     }

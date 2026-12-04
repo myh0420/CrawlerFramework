@@ -85,14 +85,18 @@ namespace CrawlerFramework.CrawlerDownloader
         private readonly IErrorHandlingService? errorHandlingService;
 
         /// <summary>
-        /// 代理处理程序缓存.
+        /// 代理 HttpClient 缓存上限，超出后按最久未使用淘汰.
         /// </summary>
-        private readonly ConcurrentDictionary<string, HttpClientHandler> proxyHandlerCache = new();
+        /// <remarks>
+        /// 每个代理对应一个 HttpClient 和底层 handler，长期运行且代理池轮换时会持续增长，
+        /// 这里用容量上限加 LRU 淘汰，避免内存只增不减。
+        /// </remarks>
+        private const int MaxCachedProxyClients = 64;
 
         /// <summary>
-        /// HttpClient缓存，按代理地址组织.
+        /// 代理客户端缓存，按代理地址组织，带活跃计数与最近使用时间.
         /// </summary>
-        private readonly ConcurrentDictionary<string, HttpClient> httpClientCache = new();
+        private readonly ConcurrentDictionary<string, ProxyClientEntry> proxyClientCache = new();
 
         /// <summary>
         /// 数据导出服务.
@@ -174,6 +178,19 @@ namespace CrawlerFramework.CrawlerDownloader
                 {
                     this.proxyManager.AddProxyFromString(proxyUrl);
                 }
+            }
+
+            // 开关打开但依赖没注入时，原来的实现会静默跳过校验，使用者以为合规检查生效其实没有
+            if (config.RespectRobotsTxt && this.robotsTxtParser == null)
+            {
+                this.logger.LogWarning(
+                    "RespectRobotsTxt 已开启，但未注入 RobotsTxtParser，robots.txt 校验实际被跳过");
+            }
+
+            if (config.EnableAntiBotDetection && this.antiBotService == null)
+            {
+                this.logger.LogWarning(
+                    "EnableAntiBotDetection 已开启，但未注入 AntiBotDetectionService，反爬检测实际被跳过");
             }
         }
 
@@ -307,24 +324,89 @@ namespace CrawlerFramework.CrawlerDownloader
         {
             this.httpClientManager?.Dispose();
 
-            // 释放缓存的HttpClient实例
-            foreach (var client in this.httpClientCache.Values)
-            {
-                client.Dispose();
-            }
-
-            this.httpClientCache.Clear();
-
-            // 释放缓存的代理处理器
-            foreach (var handler in this.proxyHandlerCache.Values)
-            {
-                handler.Dispose();
-            }
-
-            this.proxyHandlerCache.Clear();
+            // 释放缓存的代理客户端与处理器
+            this.DisposeAllProxyClients();
 
             this.logger.LogInformation("AdvancedDownloader shutdown");
             return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// 释放所有缓存的代理客户端.
+        /// </summary>
+        private void DisposeAllProxyClients()
+        {
+            foreach (var address in this.proxyClientCache.Keys.ToArray())
+            {
+                if (this.proxyClientCache.TryRemove(address, out var entry))
+                {
+                    entry.Dispose();
+                }
+            }
+        }
+
+        /// <summary>
+        /// 租用一个代理客户端，命中缓存则复用，未命中则新建.
+        /// </summary>
+        /// <param name="proxy">目标代理.</param>
+        /// <returns>已标记为使用中的缓存项，用完必须调用 <see cref="ProxyClientEntry.Release"/>.</returns>
+        private ProxyClientEntry RentProxyClient(ProxyServer proxy)
+        {
+            var entry = this.proxyClientCache.GetOrAdd(proxy.Address, address =>
+            {
+                var handler = this.proxyManager!.CreateHttpClientHandler(proxy);
+
+                // disposeHandler 置 false：handler 由缓存项统一释放，避免 HttpClient 提前把共享 handler 干掉
+                var client = new HttpClient(handler, disposeHandler: false)
+                {
+                    Timeout = this.Timeout,
+                };
+
+                return new ProxyClientEntry(address, client, handler);
+            });
+
+            entry.Rent();
+            this.TrimProxyClientCache();
+            return entry;
+        }
+
+        /// <summary>
+        /// 移除并释放指定代理的缓存客户端，用于代理被判定失败后强制换新连接.
+        /// </summary>
+        /// <param name="proxyAddress">代理地址.</param>
+        private void RemoveProxyClient(string proxyAddress)
+        {
+            if (this.proxyClientCache.TryRemove(proxyAddress, out var entry))
+            {
+                entry.Dispose();
+                this.logger.LogDebug("Removed cached HttpClient for proxy: {Proxy}", proxyAddress);
+            }
+        }
+
+        /// <summary>
+        /// 缓存超过上限时，按最久未使用顺序淘汰空闲项.
+        /// </summary>
+        private void TrimProxyClientCache()
+        {
+            var overflow = this.proxyClientCache.Count - MaxCachedProxyClients;
+            if (overflow <= 0)
+            {
+                return;
+            }
+
+            var candidates = this.proxyClientCache
+                .Where(pair => pair.Value.ActiveUsers == 0)
+                .OrderBy(pair => pair.Value.LastUsedTicks)
+                .Take(overflow);
+
+            foreach (var candidate in candidates)
+            {
+                if (this.proxyClientCache.TryRemove(candidate.Key, out var entry))
+                {
+                    entry.Dispose();
+                    this.logger.LogDebug("Evicted idle proxy client: {Proxy}", candidate.Key);
+                }
+            }
         }
 
         /// <summary>
@@ -466,6 +548,19 @@ namespace CrawlerFramework.CrawlerDownloader
                     }
                     else
                     {
+                        // 4xx 中的确定性失败（404/410 等）重试不会改变结果，直接返回省掉两轮空转
+                        if (HttpStatusPolicy.IsPermanentFailure(result.StatusCode))
+                        {
+                            this.logger.LogWarning(
+                                "Permanent HTTP {Status} for {Url}, skip remaining retries (attempt {Attempt})",
+                                result.StatusCode,
+                                request.Url,
+                                retryCount + 1);
+
+                            this.metrics?.RecordUrlFailed(new Uri(request.Url).Host, $"http_{result.StatusCode}");
+                            return result;
+                        }
+
                         // 下载失败，使用重试策略
                         lastException = new DownloadException(request.Url, result.ErrorMessage, result.StatusCode);
                     }
@@ -498,10 +593,9 @@ namespace CrawlerFramework.CrawlerDownloader
                             this.metrics?.RecordProxySwitch(domain, this.errorHandlingService.GetErrorType(ex).ToString());
 
                             // 清除当前代理的缓存，强制下次使用新代理
-                            if (lastProxy != null && this.httpClientCache.ContainsKey(lastProxy.Address))
+                            if (lastProxy != null)
                             {
-                                this.httpClientCache.TryRemove(lastProxy.Address, out _);
-                                this.logger.LogDebug("Removed cached HttpClient for proxy: {Proxy}", lastProxy.Address);
+                                this.RemoveProxyClient(lastProxy.Address);
                             }
                         }
                     }
@@ -622,21 +716,9 @@ namespace CrawlerFramework.CrawlerDownloader
                 // 使用代理或直接连接
                 if (currentProxy != null && this.proxyManager != null)
                 {
-                    // 从缓存获取或创建HttpClient
-                    httpClient = this.httpClientCache.GetOrAdd(currentProxy.Address, (proxyAddress) =>
-                    {
-                        // 获取或创建代理处理器
-                        if (!this.proxyHandlerCache.TryGetValue(proxyAddress, out var handler))
-                        {
-                            handler = this.proxyManager.CreateHttpClientHandler(currentProxy!);
-                            this.proxyHandlerCache.TryAdd(proxyAddress, handler);
-                        }
-
-                        return new HttpClient(handler)
-                        {
-                            Timeout = this.Timeout,
-                        };
-                    });
+                    // 从缓存租用一个 HttpClient，用完释放活跃标记
+                    var proxyEntry = this.RentProxyClient(currentProxy);
+                    httpClient = proxyEntry.Client;
 
                     try
                     {
@@ -647,6 +729,10 @@ namespace CrawlerFramework.CrawlerDownloader
                         // 记录代理失败并抛出下载异常
                         this.proxyManager.RecordFailure(currentProxy, ex.Message);
                         throw new DownloadException(request.Url, ex.Message, null, ex);
+                    }
+                    finally
+                    {
+                        proxyEntry.Release();
                     }
                 }
                 else
@@ -912,6 +998,81 @@ namespace CrawlerFramework.CrawlerDownloader
             }
 
             return Encoding.UTF8;
+        }
+
+        /// <summary>
+        /// 单个代理的 HttpClient 缓存项，记录活跃使用数便于淘汰时跳过正在用的连接.
+        /// </summary>
+        private sealed class ProxyClientEntry : IDisposable
+        {
+            private readonly HttpClientHandler handler;
+            private long lastUsedTicks;
+            private int activeUsers;
+            private int disposed;
+
+            /// <summary>
+            /// 初始化 <see cref="ProxyClientEntry"/> 类的新实例.
+            /// </summary>
+            /// <param name="address">代理地址.</param>
+            /// <param name="client">该代理对应的 HttpClient.</param>
+            /// <param name="handler">底层处理器.</param>
+            public ProxyClientEntry(string address, HttpClient client, HttpClientHandler handler)
+            {
+                this.Address = address;
+                this.Client = client;
+                this.handler = handler;
+                this.lastUsedTicks = Environment.TickCount64;
+            }
+
+            /// <summary>
+            /// Gets 代理地址.
+            /// </summary>
+            public string Address { get; }
+
+            /// <summary>
+            /// Gets 该代理对应的 HttpClient.
+            /// </summary>
+            public HttpClient Client { get; }
+
+            /// <summary>
+            /// Gets 当前正在使用该连接的请求数.
+            /// </summary>
+            public int ActiveUsers => Volatile.Read(ref this.activeUsers);
+
+            /// <summary>
+            /// Gets 最近一次使用的时间戳（毫秒）.
+            /// </summary>
+            public long LastUsedTicks => Volatile.Read(ref this.lastUsedTicks);
+
+            /// <summary>
+            /// 标记开始使用，并刷新最近使用时间.
+            /// </summary>
+            public void Rent()
+            {
+                Interlocked.Increment(ref this.activeUsers);
+                Volatile.Write(ref this.lastUsedTicks, Environment.TickCount64);
+            }
+
+            /// <summary>
+            /// 标记使用结束.
+            /// </summary>
+            public void Release()
+            {
+                Interlocked.Decrement(ref this.activeUsers);
+                Volatile.Write(ref this.lastUsedTicks, Environment.TickCount64);
+            }
+
+            /// <inheritdoc/>
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref this.disposed, 1) == 1)
+                {
+                    return;
+                }
+
+                this.Client.Dispose();
+                this.handler.Dispose();
+            }
         }
     }
 }

@@ -1,0 +1,140 @@
+using CrawlerFramework.CrawlerEntity.Models;
+using CrawlerFramework.CrawlerStorage;
+using Xunit;
+
+namespace CrawlerFramework.CrawlerCore.Tests.Storage;
+
+/// <summary>
+/// FileSystemStorage 行为测试。之前这个后端没有任何测试，而它的文件名里带 Guid，
+/// 同一 URL 每抓一次就多一个文件；域名查询又拿带点的域名去匹配下划线命名的文件。这里逐条钉住修复后的行为。
+/// </summary>
+public sealed class FileSystemStorageTests : IAsyncLifetime
+{
+    private readonly string root = Path.Combine(Path.GetTempPath(), $"crawler-fs-{Guid.NewGuid():N}");
+    private FileSystemStorage storage = null!;
+
+    public Task InitializeAsync()
+    {
+        this.storage = new FileSystemStorage(this.root, null);
+        return Task.CompletedTask;
+    }
+
+    public Task DisposeAsync()
+    {
+        try
+        {
+            if (Directory.Exists(this.root))
+            {
+                Directory.Delete(this.root, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+            // 临时目录清理失败不影响断言
+        }
+
+        return Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task SaveSameUrlTwice_KeepsOneContentFile()
+    {
+        await this.storage.SaveAsync(BuildResult("https://example.com/a"));
+        await this.storage.SaveAsync(BuildResult("https://example.com/a"));
+
+        Assert.Equal(1, CountContentFiles());
+        Assert.Equal(1L, await this.storage.GetTotalCountAsync());
+    }
+
+    [Fact]
+    public async Task GetByUrlAsync_ReturnsSavedResult()
+    {
+        await this.storage.SaveAsync(BuildResult("https://example.com/b?x=1"));
+
+        var loaded = await this.storage.GetByUrlAsync("https://example.com/b?x=1");
+
+        Assert.NotNull(loaded);
+        Assert.Equal("https://example.com/b?x=1", loaded!.Request.Url);
+        Assert.Equal("ok", loaded.ParseResult.TextContent);
+    }
+
+    [Fact]
+    public async Task GetByDomainAsync_MatchesHostWithDots()
+    {
+        await this.storage.SaveAsync(BuildResult("https://news.example.com/1"));
+        await this.storage.SaveAsync(BuildResult("https://other.org/2"));
+
+        var results = (await this.storage.GetByDomainAsync("news.example.com")).ToList();
+
+        Assert.Single(results);
+        Assert.Equal("https://news.example.com/1", results[0].Request.Url);
+    }
+
+    [Fact]
+    public async Task BatchSave_WritesAllAndStoresRealQueuedAt()
+    {
+        var queuedAt = new DateTime(2026, 3, 4, 5, 6, 7, DateTimeKind.Utc);
+        var results = Enumerable.Range(0, 10)
+            .Select(i => BuildResult($"https://example.com/p/{i}", queuedAt))
+            .ToList();
+
+        await this.storage.BatchSaveAsync(results);
+
+        Assert.Equal(10L, await this.storage.GetTotalCountAsync());
+
+        var state = await this.storage.GetUrlStateAsync("https://example.com/p/3");
+        Assert.NotNull(state);
+        Assert.Equal(queuedAt, state!.DiscoveredAt);
+    }
+
+    [Fact]
+    public async Task DeleteAsync_RemovesContentAndUrlState()
+    {
+        await this.storage.SaveAsync(BuildResult("https://example.com/gone"));
+
+        var deleted = await this.storage.DeleteAsync("https://example.com/gone");
+
+        Assert.True(deleted);
+        Assert.Equal(0, CountContentFiles());
+        Assert.Null(await this.storage.GetUrlStateAsync("https://example.com/gone"));
+    }
+
+    [Fact]
+    public async Task GetStatisticsAsync_CountsAnalyzedFilesAverage()
+    {
+        await this.storage.BatchSaveAsync([
+            BuildResult("https://example.com/st1"),
+            BuildResult("https://example.com/st2"),
+        ]);
+
+        var stats = await this.storage.GetStatisticsAsync();
+
+        Assert.Equal(2L, stats.TotalUrlsProcessed);
+        Assert.Equal(2L, stats.SuccessCount);
+        Assert.Equal(0L, stats.ErrorCount);
+        Assert.Equal(5d, stats.AverageDownloadTimeMs, 3);
+        Assert.Contains("example.com", stats.DomainStats.Keys);
+    }
+
+    private int CountContentFiles()
+    {
+        var dir = Path.Combine(this.root, "content");
+        return Directory.Exists(dir) ? Directory.GetFiles(dir, "*.json").Length : 0;
+    }
+
+    private static CrawlResult BuildResult(string url, DateTime? queuedAt = null) => new()
+    {
+        Request = new CrawlRequest { Url = url, Depth = 0, QueuedAt = queuedAt },
+        DownloadResult = new DownloadResult
+        {
+            Content = "<html><body>ok</body></html>",
+            RawData = "<html><body>ok</body></html>"u8.ToArray(),
+            ContentType = "text/html",
+            StatusCode = 200,
+            DownloadTimeMs = 5,
+            IsSuccess = true,
+        },
+        ParseResult = new ParseResult { Title = "t", TextContent = "ok" },
+        ProcessedAt = new DateTime(2026, 3, 4, 5, 7, 0, DateTimeKind.Utc),
+    };
+}

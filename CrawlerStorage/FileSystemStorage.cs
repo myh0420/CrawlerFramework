@@ -10,6 +10,7 @@ using System.Text;
 using CrawlerFramework.CrawlerEntity.Models;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Newtonsoft.Json;
 using OpenTelemetry.Trace;
 
@@ -54,7 +55,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
         this.baseDirectory = baseDirectory ?? "crawler_data";
         this.contentDirectory = Path.Combine(this.baseDirectory, "content");
         this.metadataDirectory = Path.Combine(this.baseDirectory, "metadata");
-        this.logger = logger ?? new Logger<FileSystemStorage>(new LoggerFactory());
+        this.logger = logger ?? NullLogger<FileSystemStorage>.Instance;
 
         this.jsonSettings = new JsonSerializerSettings
         {
@@ -91,7 +92,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
             var urlState = new UrlState
             {
                 Url = result.Request.Url,
-                DiscoveredAt = DateTime.UtcNow.AddMinutes(-5), // 假设5分钟前发现
+                DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
                 ProcessedAt = result.ProcessedAt,
                 StatusCode = result.DownloadResult.StatusCode,
                 ContentLength = result.DownloadResult.RawData?.Length ?? 0,
@@ -129,7 +130,9 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
     public async Task<IEnumerable<CrawlResult>> GetByDomainAsync(string domain, int limit = 100)
     {
         var results = new List<CrawlResult>();
-        var files = Directory.GetFiles(this.contentDirectory, $"*{domain}*", SearchOption.AllDirectories)
+        // 文件名的 host 段是 example_com 形式，域名里的点须同样替换，否则通配符永远匹配不到
+        var filePattern = $"*{domain.Replace('.', '_').Replace('*', '_').Replace('?', '_')}*";
+        var files = Directory.GetFiles(this.contentDirectory, filePattern, SearchOption.AllDirectories)
                            .Take(limit);
 
         foreach (var file in files)
@@ -159,6 +162,25 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
     /// <returns>爬取结果.</returns>
     public async Task<CrawlResult?> GetByUrlAsync(string url)
     {
+        // 新命名规则下路径可直接算出：O(1) 读取，不再遍历全部分片
+        var directPath = this.GetContentFilePath(url);
+        if (File.Exists(directPath))
+        {
+            try
+            {
+                var direct = this.DeserializeCrawlResult(await File.ReadAllTextAsync(directPath));
+                if (direct?.Request?.Url == url)
+                {
+                    return direct;
+                }
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogWarning(ex, "Failed to read content file {File}", directPath);
+            }
+        }
+
+        // 兼容历史 GUID 命名的旧文件
         var files = Directory.GetFiles(this.contentDirectory, "*.json", SearchOption.AllDirectories);
 
         foreach (var file in files)
@@ -198,26 +220,34 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
     /// <returns>是否删除成功.</returns>
     public async Task<bool> DeleteAsync(string url)
     {
+        var directPath = this.GetContentFilePath(url);
+        var deleted = false;
+
+        if (File.Exists(directPath))
+        {
+            File.Delete(directPath);
+            deleted = true;
+        }
+
+        // 兼容历史 GUID 命名的旧文件
         var files = Directory.GetFiles(this.contentDirectory, "*.json", SearchOption.AllDirectories);
 
         foreach (var file in files)
         {
+            if (string.Equals(file, directPath, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             try
             {
                 var content = await File.ReadAllTextAsync(file);
-                var contentInfo = JsonConvert.DeserializeObject<dynamic>(content);
+                var contentInfo = JsonConvert.DeserializeObject<ContentFile>(content);
                 if (contentInfo?.Url == url)
                 {
                     File.Delete(file);
-
-                    // 同时删除URL状态
-                    var urlStateFile = this.GetUrlStateFilePath(url);
-                    if (File.Exists(urlStateFile))
-                    {
-                        File.Delete(urlStateFile);
-                    }
-
-                    return true;
+                    deleted = true;
+                    break;
                 }
             }
             catch (Exception ex)
@@ -226,7 +256,16 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
             }
         }
 
-        return false;
+        if (deleted)
+        {
+            var urlStateFile = this.GetUrlStateFilePath(url);
+            if (File.Exists(urlStateFile))
+            {
+                File.Delete(urlStateFile);
+            }
+        }
+
+        return deleted;
     }
 
     /// <summary>
@@ -243,19 +282,21 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                 return;
             }
 
-            // 使用Parallel.ForEach来并行保存多个结果，提高性能
-            await Task.Run(() =>
+            // 有界并发：4 个 IO 并行，全部异步完成，避免 Parallel.ForEach 里 .Wait() 阻塞线程并把异常包成 AggregateException
+            using var gate = new SemaphoreSlim(4, 4);
+            var tasks = results.Select(async result =>
             {
-                Parallel.ForEach(results, new ParallelOptions { MaxDegreeOfParallelism = 4 }, result =>
+                await gate.WaitAsync().ConfigureAwait(false);
+                try
                 {
                     var contentPath = this.GetContentFilePath(result.Request.Url);
-                    this.SaveContentAsync(contentPath, result).Wait();
+                    await this.SaveContentAsync(contentPath, result).ConfigureAwait(false);
 
                     // 保存元数据
                     var urlState = new UrlState
                     {
                         Url = result.Request.Url,
-                        DiscoveredAt = DateTime.UtcNow.AddMinutes(-5), // 假设5分钟前发现
+                        DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
                         ProcessedAt = result.ProcessedAt,
                         StatusCode = result.DownloadResult.StatusCode,
                         ContentLength = result.DownloadResult.RawData?.Length ?? 0,
@@ -263,9 +304,15 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                         DownloadTime = TimeSpan.FromMilliseconds(result.DownloadResult.DownloadTimeMs),
                     };
 
-                    this.SaveUrlStateAsync(urlState).Wait();
-                });
+                    await this.SaveUrlStateAsync(urlState).ConfigureAwait(false);
+                }
+                finally
+                {
+                    gate.Release();
+                }
             });
+
+            await Task.WhenAll(tasks).ConfigureAwait(false);
 
             this.logger.LogDebug("Batch saved {Count} crawl results", results.Count);
         }
@@ -391,6 +438,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
             long totalDownloadTime = 0;
             int successCount = 0;
             int errorCount = 0;
+            int analyzedCount = 0;
             var domainStats = new Dictionary<string, DomainStatistics>();
 
             foreach (var file in contentFiles.Take(1000)) // 限制分析的文件数量以避免性能问题
@@ -398,12 +446,14 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                 try
                 {
                     var content = await File.ReadAllTextAsync(file);
-                    var contentInfo = JsonConvert.DeserializeObject<dynamic>(content);
+                    var contentInfo = JsonConvert.DeserializeObject<ContentFile>(content);
 
-                    if (contentInfo?.Metadata != null)
+                    if (contentInfo != null)
                     {
+                        analyzedCount++;
+
                         // 获取状态码
-                        int statusCode = contentInfo.Metadata.StatusCode ?? 0;
+                        int statusCode = contentInfo.Metadata.StatusCode;
                         bool isSuccess = statusCode >= 200 && statusCode < 400;
 
                         if (isSuccess)
@@ -416,14 +466,14 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                         }
 
                         // 累计下载大小和时间
-                        long contentLength = contentInfo.Metadata.ContentLength ?? 0;
-                        long downloadTime = contentInfo.Metadata.DownloadTimeMs ?? 0;
+                        long contentLength = contentInfo.Metadata.ContentLength;
+                        long downloadTime = contentInfo.Metadata.DownloadTimeMs;
 
                         totalDownloadSize += contentLength;
                         totalDownloadTime += downloadTime;
 
                         // 域名统计
-                        string url = contentInfo?.Url?.ToString() ?? string.Empty;
+                        string url = contentInfo.Url ?? string.Empty;
                         if (!string.IsNullOrEmpty(url))
                         {
                             var domain = GetDomainFromUrl(url);
@@ -461,7 +511,8 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
             stats.SuccessCount = successCount;
             stats.ErrorCount = errorCount;
             stats.TotalDownloadSize = totalDownloadSize;
-            stats.AverageDownloadTimeMs = contentFiles.Length > 0 ? (double)totalDownloadTime / contentFiles.Length : 0;
+            // 分母应是真正分析过的文件数：原来除以全部文件数，文件超过 1000 个时平均值被稀释
+            stats.AverageDownloadTimeMs = analyzedCount > 0 ? (double)totalDownloadTime / analyzedCount : 0;
             stats.DomainStats = domainStats;
             stats.LastUpdateTime = DateTime.UtcNow;
 
@@ -599,25 +650,29 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
     /// <returns>任务.</returns>
     private async Task SaveContentAsync(string filePath, CrawlResult result)
     {
-        var contentInfo = new
+        var contentInfo = new ContentFile
         {
-            result.Request.Url,
+            Url = result.Request.Url,
             DownloadedAt = result.ProcessedAt,
-            Metadata = new
+            Metadata = new ContentMetadata
             {
-                result.DownloadResult.StatusCode,
-                result.DownloadResult.ContentType,
-                result.DownloadResult.DownloadTimeMs,
+                StatusCode = result.DownloadResult.StatusCode,
+                ContentType = result.DownloadResult.ContentType,
+                DownloadTimeMs = result.DownloadResult.DownloadTimeMs,
                 ContentLength = result.DownloadResult.RawData?.Length ?? 0,
                 LinksFound = result.ParseResult?.Links?.Count ?? 0,
             },
-            Content = new
+            Content = new ContentPayload
             {
                 Html = result.DownloadResult.Content,
                 RawData = result.DownloadResult.RawData != null ?
                     Convert.ToBase64String(result.DownloadResult.RawData) : null,
-                result.ParseResult?.ExtractedData,
-                result.ParseResult?.Links,
+                ExtractedData = result.ParseResult?.ExtractedData,
+                Links = result.ParseResult?.Links,
+                // 标题、正文、图片此前没有落盘，读回来全是空值
+                Title = result.ParseResult?.Title,
+                TextContent = result.ParseResult?.TextContent,
+                Images = result.ParseResult?.Images,
             },
         };
 
@@ -647,8 +702,20 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
             path = path[..100];
         }
 
-        var fileName = $"{host}_{path}_{Guid.NewGuid():N}.json";
+        // 文件名由 URL 决定：同一 URL 重复抓取覆盖同一文件，而不是每次生成新 GUID 文件
+        var fileName = $"{host}_{path}_{ComputeUrlHash(url)}.json";
         return Path.Combine(this.contentDirectory, fileName);
+    }
+
+    /// <summary>
+    /// 计算 URL 的短哈希，用于内容文件与状态文件命名.
+    /// </summary>
+    /// <param name="url">目标 URL.</param>
+    /// <returns>16 位小写十六进制串.</returns>
+    private static string ComputeUrlHash(string url)
+    {
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(url));
+        return Convert.ToHexStringLower(bytes)[..16];
     }
 
     /// <summary>
@@ -671,7 +738,8 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
     {
         try
         {
-            var contentInfo = JsonConvert.DeserializeObject<dynamic>(json);
+            // 用强类型 DTO 反序列化：原来的 dynamic 版本在字段缺失时会静默得到 null，且取 RawData 这类值很容易绑定失败
+            var contentInfo = JsonConvert.DeserializeObject<ContentFile>(json);
             if (contentInfo == null)
             {
                 return null;
@@ -684,16 +752,19 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                 DownloadResult = new DownloadResult
                 {
                     Url = contentInfo.Url,
-                    Content = contentInfo?.Content?.Html ?? string.Empty,
-                    ContentType = contentInfo?.Metadata?.ContentType ?? string.Empty,
-                    StatusCode = contentInfo?.Metadata?.StatusCode,
-                    DownloadTimeMs = contentInfo?.Metadata?.DownloadTimeMs,
+                    Content = contentInfo.Content.Html ?? string.Empty,
+                    RawData = DecodeRawData(contentInfo.Content.RawData),
+                    ContentType = contentInfo.Metadata.ContentType ?? string.Empty,
+                    StatusCode = contentInfo.Metadata.StatusCode,
+                    DownloadTimeMs = contentInfo.Metadata.DownloadTimeMs,
                 },
                 ParseResult = new ParseResult
                 {
-                    Links = contentInfo?.Content?.Links?.ToObject<List<string>>() ?? new List<string>(),
-                    ExtractedData = contentInfo?.Content?.ExtractedData?.ToObject<Dictionary<string, object>>()
-                        ?? new Dictionary<string, object>(),
+                    Title = contentInfo.Content.Title ?? string.Empty,
+                    TextContent = contentInfo.Content.TextContent ?? string.Empty,
+                    Images = contentInfo.Content.Images ?? [],
+                    Links = contentInfo.Content.Links ?? [],
+                    ExtractedData = contentInfo.Content.ExtractedData ?? [],
                 },
             };
         }
@@ -702,6 +773,78 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
             this.logger.LogError(ex, "Failed to deserialize crawl result");
             return null;
         }
+    }
+
+    /// <summary>
+    /// 把落盘的 Base64 原始字节还原.
+    /// </summary>
+    /// <param name="rawData">Base64 字符串.</param>
+    /// <returns>原始字节，缺失或格式非法时返回空数组.</returns>
+    private static byte[] DecodeRawData(string? rawData)
+    {
+        if (string.IsNullOrEmpty(rawData))
+        {
+            return [];
+        }
+
+        try
+        {
+            return Convert.FromBase64String(rawData);
+        }
+        catch (FormatException)
+        {
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// 内容文件的落盘结构.
+    /// </summary>
+    private sealed class ContentFile
+    {
+        public string Url { get; set; } = string.Empty;
+
+        public DateTime DownloadedAt { get; set; }
+
+        public ContentMetadata Metadata { get; set; } = new();
+
+        public ContentPayload Content { get; set; } = new();
+    }
+
+    /// <summary>
+    /// 内容文件的下载元信息.
+    /// </summary>
+    private sealed class ContentMetadata
+    {
+        public int StatusCode { get; set; }
+
+        public string ContentType { get; set; } = string.Empty;
+
+        public long DownloadTimeMs { get; set; }
+
+        public long ContentLength { get; set; }
+
+        public int LinksFound { get; set; }
+    }
+
+    /// <summary>
+    /// 内容文件正文部分.
+    /// </summary>
+    private sealed class ContentPayload
+    {
+        public string Html { get; set; } = string.Empty;
+
+        public string? RawData { get; set; }
+
+        public Dictionary<string, object>? ExtractedData { get; set; }
+
+        public List<string>? Links { get; set; }
+
+        public string Title { get; set; } = string.Empty;
+
+        public string TextContent { get; set; } = string.Empty;
+
+        public List<string>? Images { get; set; }
     }
 
     /// <summary>

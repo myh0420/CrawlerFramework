@@ -15,6 +15,7 @@ namespace CrawlerFramework.CrawlerStorage
     using CrawlerFramework.CrawlerEntity.Models;
     using CrawlerFramework.CrawlerInterFaces.Interfaces;
     using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
     using Newtonsoft.Json;
 
     /// <summary>
@@ -26,6 +27,11 @@ namespace CrawlerFramework.CrawlerStorage
         /// SQLite 存储实现.
         /// </summary>
         private readonly SQLiteConnection connection;
+
+        /// <summary>
+        /// 连接访问串行锁：SQLiteConnection 非线程安全，多 worker 并发写入时必须互斥.
+        /// </summary>
+        private readonly SemaphoreSlim dbLock = new(1, 1);
 
         /// <summary>
         /// 日志记录器.
@@ -51,7 +57,7 @@ namespace CrawlerFramework.CrawlerStorage
         public SQLiteStorage(string? databasePath, ILogger<SQLiteStorage>? logger)
         {
             this.databasePath = databasePath ?? "crawler.db";
-            this.logger = logger ?? new Logger<SQLiteStorage>(new LoggerFactory());
+            this.logger = logger ?? NullLogger<SQLiteStorage>.Instance;
             this.connection = new SQLiteConnection($"Data Source={this.databasePath};Version=3;");
         }
 
@@ -96,10 +102,14 @@ namespace CrawlerFramework.CrawlerStorage
                 return;
             }
 
-            using var transaction = this.connection.BeginTransaction();
-
+            // SQLiteConnection 非线程安全：同一连接上的写入必须串行，避免多 worker 并发时 "database is locked"
+            await this.dbLock.WaitAsync();
             try
             {
+                using var transaction = this.connection.BeginTransaction();
+
+                try
+                {
                 // 批量插入CrawlResults
                 var crawlResultsCommand = new SQLiteCommand(
                     @"INSERT OR REPLACE INTO CrawlResults 
@@ -137,12 +147,55 @@ namespace CrawlerFramework.CrawlerStorage
                     this.connection,
                     transaction);
 
+                // 准备参数：SQL Server 式占位符必须显式声明，否则参数集合为空，索引器取值直接抛 ArgumentOutOfRange
+                crawlResultsCommand.Parameters.Add("@Url", DbType.String);
+                crawlResultsCommand.Parameters.Add("@Content", DbType.String);
+                crawlResultsCommand.Parameters.Add("@RawData", DbType.Binary);
+                crawlResultsCommand.Parameters.Add("@ContentType", DbType.String);
+                crawlResultsCommand.Parameters.Add("@StatusCode", DbType.Int32);
+                crawlResultsCommand.Parameters.Add("@DownloadTimeMs", DbType.Int64);
+                crawlResultsCommand.Parameters.Add("@Depth", DbType.Int32);
+                crawlResultsCommand.Parameters.Add("@Referrer", DbType.String);
+                crawlResultsCommand.Parameters.Add("@Title", DbType.String);
+                crawlResultsCommand.Parameters.Add("@TextContent", DbType.String);
+                crawlResultsCommand.Parameters.Add("@ErrorMessage", DbType.String);
+                crawlResultsCommand.Parameters.Add("@IsSuccess", DbType.Int32);
+
+                extractedDataCommand.Parameters.Add("@Url", DbType.String);
+                extractedDataCommand.Parameters.Add("@Key", DbType.String);
+                extractedDataCommand.Parameters.Add("@Value", DbType.String);
+                extractedDataCommand.Parameters.Add("@Type", DbType.String);
+
+                linksCommand.Parameters.Add("@SourceUrl", DbType.String);
+                linksCommand.Parameters.Add("@TargetUrl", DbType.String);
+
+                imagesCommand.Parameters.Add("@Url", DbType.String);
+                imagesCommand.Parameters.Add("@ImageUrl", DbType.String);
+
+                urlStatesCommand.Parameters.Add("@Url", DbType.String);
+                urlStatesCommand.Parameters.Add("@DiscoveredAt", DbType.DateTime);
+                urlStatesCommand.Parameters.Add("@ProcessedAt", DbType.DateTime);
+                urlStatesCommand.Parameters.Add("@StatusCode", DbType.Int32);
+                urlStatesCommand.Parameters.Add("@ContentLength", DbType.Int64);
+                urlStatesCommand.Parameters.Add("@ContentType", DbType.String);
+                urlStatesCommand.Parameters.Add("@DownloadTimeMs", DbType.Double);
+                urlStatesCommand.Parameters.Add("@ErrorMessage", DbType.String);
+                urlStatesCommand.Parameters.Add("@RetryCount", DbType.Int32);
+
                 // 准备参数
                 var crawlResultsParams = new SQLiteParameterCollectionWrapper(crawlResultsCommand.Parameters);
                 var extractedDataParams = new SQLiteParameterCollectionWrapper(extractedDataCommand.Parameters);
                 var linksParams = new SQLiteParameterCollectionWrapper(linksCommand.Parameters);
                 var imagesParams = new SQLiteParameterCollectionWrapper(imagesCommand.Parameters);
                 var urlStatesParams = new SQLiteParameterCollectionWrapper(urlStatesCommand.Parameters);
+
+                // 子表清理命令在循环外只建一次：原来每条结果都 new 三个 SQLiteCommand
+                var deleteExtractedDataCommand = new SQLiteCommand("DELETE FROM ExtractedData WHERE Url = @Url", this.connection, transaction);
+                deleteExtractedDataCommand.Parameters.Add("@Url", DbType.String);
+                var deleteLinksCommand = new SQLiteCommand("DELETE FROM Links WHERE SourceUrl = @SourceUrl", this.connection, transaction);
+                deleteLinksCommand.Parameters.Add("@SourceUrl", DbType.String);
+                var deleteImagesCommand = new SQLiteCommand("DELETE FROM Images WHERE Url = @Url", this.connection, transaction);
+                deleteImagesCommand.Parameters.Add("@Url", DbType.String);
 
                 foreach (var result in results)
                 {
@@ -165,8 +218,7 @@ namespace CrawlerFramework.CrawlerStorage
                     if (result.ParseResult?.ExtractedData != null)
                     {
                         // 先删除旧数据
-                        var deleteExtractedDataCommand = new SQLiteCommand("DELETE FROM ExtractedData WHERE Url = @Url", this.connection, transaction);
-                        deleteExtractedDataCommand.Parameters.AddWithValue("@Url", result.Request.Url);
+                        deleteExtractedDataCommand.Parameters["@Url"].Value = result.Request.Url;
                         await deleteExtractedDataCommand.ExecuteNonQueryAsync();
 
                         foreach (var data in result.ParseResult.ExtractedData)
@@ -183,8 +235,7 @@ namespace CrawlerFramework.CrawlerStorage
                     if (result.ParseResult?.Links != null)
                     {
                         // 先删除旧数据
-                        var deleteLinksCommand = new SQLiteCommand("DELETE FROM Links WHERE SourceUrl = @SourceUrl", this.connection, transaction);
-                        deleteLinksCommand.Parameters.AddWithValue("@SourceUrl", result.Request.Url);
+                        deleteLinksCommand.Parameters["@SourceUrl"].Value = result.Request.Url;
                         await deleteLinksCommand.ExecuteNonQueryAsync();
 
                         foreach (var link in result.ParseResult.Links)
@@ -199,8 +250,7 @@ namespace CrawlerFramework.CrawlerStorage
                     if (result.ParseResult?.Images != null)
                     {
                         // 先删除旧数据
-                        var deleteImagesCommand = new SQLiteCommand("DELETE FROM Images WHERE Url = @Url", this.connection, transaction);
-                        deleteImagesCommand.Parameters.AddWithValue("@Url", result.Request.Url);
+                        deleteImagesCommand.Parameters["@Url"].Value = result.Request.Url;
                         await deleteImagesCommand.ExecuteNonQueryAsync();
 
                         foreach (var imageUrl in result.ParseResult.Images)
@@ -215,7 +265,7 @@ namespace CrawlerFramework.CrawlerStorage
                     var urlState = new UrlState
                     {
                         Url = result.Request.Url,
-                        DiscoveredAt = DateTime.UtcNow.AddMinutes(-5), // 假设5分钟前发现
+                        DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
                         ProcessedAt = result.ProcessedAt,
                         StatusCode = result.DownloadResult.StatusCode,
                         ContentLength = result.DownloadResult.RawData?.Length ?? 0,
@@ -238,12 +288,17 @@ namespace CrawlerFramework.CrawlerStorage
 
                 transaction.Commit();
                 this.logger.LogDebug("Batch saved {Count} crawl results to SQLite", results.Count);
+                }
+                catch (Exception ex)
+                {
+                    transaction.Rollback();
+                    this.logger.LogError(ex, "Failed to batch save crawl results");
+                    throw;
+                }
             }
-            catch (Exception ex)
+            finally
             {
-                transaction.Rollback();
-                this.logger.LogError(ex, "Failed to batch save crawl results");
-                throw;
+                this.dbLock.Release();
             }
         }
 

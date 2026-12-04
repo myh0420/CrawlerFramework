@@ -13,6 +13,7 @@ using System.Threading.Tasks;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
 using CrawlerFramework.CrawlerInterFaces.Models;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 /// <summary>
 /// 反爬规避服务，用于管理反爬应对策略.
@@ -63,7 +64,7 @@ public class AntiBotEvasionService : IAntiBotEvasionService
     /// <param name="logger">日志记录器实例.如果为null，则使用默认的LoggerFactory创建新实例.</param>
     public AntiBotEvasionService(ILogger<AntiBotEvasionService>? logger)
     {
-        this.logger = logger ?? new Logger<AntiBotEvasionService>(new LoggerFactory());
+        this.logger = logger ?? NullLogger<AntiBotEvasionService>.Instance;
     }
 
     /// <summary>

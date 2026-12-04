@@ -12,6 +12,7 @@ namespace CrawlerFramework.CrawlerStorage
     using CrawlerFramework.CrawlerEntity.Models;
     using CrawlerFramework.CrawlerInterFaces.Interfaces;
     using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
     using MySql.Data.MySqlClient;
     using Newtonsoft.Json;
 
@@ -24,6 +25,11 @@ namespace CrawlerFramework.CrawlerStorage
         /// MySQL 数据库连接.
         /// </summary>
         private readonly MySqlConnection connection;
+
+        /// <summary>
+        /// 连接访问串行锁：MySqlConnection 非线程安全，多 worker 并发写入时必须互斥.
+        /// </summary>
+        private readonly SemaphoreSlim dbLock = new(1, 1);
 
         /// <summary>
         /// 日志记录器.
@@ -49,7 +55,7 @@ namespace CrawlerFramework.CrawlerStorage
         public MySQLStorage(string? connectionString, ILogger<MySQLStorage>? logger)
         {
             this.connectionString = connectionString ?? "Server=localhost;Database=crawler;Uid=root;Pwd=root;";
-            this.logger = logger ?? new Logger<MySQLStorage>(new LoggerFactory());
+            this.logger = logger ?? NullLogger<MySQLStorage>.Instance;
             this.connection = new MySqlConnection(this.connectionString);
         }
 
@@ -61,6 +67,25 @@ namespace CrawlerFramework.CrawlerStorage
         {
             try
             {
+                // 连接串里带了 Database=crawler 时，库不存在会直接抛 Unknown database，
+                // 所以先以不带库的连接建库（utf8mb4），再打开正式的连接。
+                var builder = new MySqlConnectionStringBuilder(this.connectionString);
+                var database = builder.Database;
+                if (!string.IsNullOrWhiteSpace(database))
+                {
+                    var serverBuilder = new MySqlConnectionStringBuilder(this.connectionString)
+                    {
+                        Database = string.Empty,
+                    };
+
+                    using var bootstrap = new MySqlConnection(serverBuilder.ConnectionString);
+                    await bootstrap.OpenAsync();
+                    using var createDatabase = new MySqlCommand(
+                        $"CREATE DATABASE IF NOT EXISTS `{database.Replace("`", "``")}` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci",
+                        bootstrap);
+                    await createDatabase.ExecuteNonQueryAsync();
+                }
+
                 await this.connection.OpenAsync();
                 await this.CreateTablesAsync();
                 this.logger.LogInformation("MySQL storage initialized with connection string: {ConnectionString}", this.connectionString);
@@ -94,10 +119,14 @@ namespace CrawlerFramework.CrawlerStorage
                 return;
             }
 
-            using var transaction = await this.connection.BeginTransactionAsync();
-
+            // MySqlConnection 非线程安全：同一连接上的写入必须串行，避免多 worker 并发时互相覆盖事务
+            await this.dbLock.WaitAsync();
             try
             {
+                using var transaction = await this.connection.BeginTransactionAsync();
+
+                try
+                {
                 // 批量插入CrawlResults
                 var crawlResultsCommand = new MySqlCommand(
                     @"INSERT INTO CrawlResults 
@@ -231,7 +260,7 @@ namespace CrawlerFramework.CrawlerStorage
                     var urlState = new UrlState
                     {
                         Url = result.Request.Url,
-                        DiscoveredAt = DateTime.UtcNow.AddMinutes(-5), // 假设5分钟前发现
+                        DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
                         ProcessedAt = result.ProcessedAt,
                         StatusCode = result.DownloadResult.StatusCode,
                         ContentLength = result.DownloadResult.RawData?.Length ?? 0,
@@ -257,10 +286,15 @@ namespace CrawlerFramework.CrawlerStorage
                 this.logger.LogDebug("Batch saved {Count} crawl results to MySQL", results.Count);
             }
             catch (Exception ex)
+                {
+                    await transaction.RollbackAsync();
+                    this.logger.LogError(ex, "Failed to batch save crawl results");
+                    throw;
+                }
+            }
+            finally
             {
-                await transaction.RollbackAsync();
-                this.logger.LogError(ex, "Failed to batch save crawl results");
-                throw;
+                this.dbLock.Release();
             }
         }
 
@@ -402,15 +436,17 @@ namespace CrawlerFramework.CrawlerStorage
         /// <returns>已完成任务.</returns>
         public async Task ClearAllAsync()
         {
+            // TRUNCATE 在存在外键引用的表上会直接报错（Cannot truncate a table referenced in a foreign key constraint），
+            // 而且它是隐式提交、不能回滚。这里改为按子表→父表顺序 DELETE，整体可回滚。
+            await this.dbLock.WaitAsync();
             using var transaction = await this.connection.BeginTransactionAsync();
 
             try
             {
-                // 删除所有数据（按照外键关系顺序）
-                var tables = new[] { "Links", "ExtractedData", "Images", "UrlStates", "CrawlResults", "CrawlStates" };
+                var tables = new[] { "Metadata", "Images", "Links", "ExtractedData", "UrlStates", "CrawlResults", "CrawlStates" };
                 foreach (var table in tables)
                 {
-                    var command = new MySqlCommand($"TRUNCATE TABLE {table}", this.connection, transaction as MySqlTransaction);
+                    using var command = new MySqlCommand($"DELETE FROM `{table}`", this.connection, transaction as MySqlTransaction);
                     await command.ExecuteNonQueryAsync();
                 }
 
@@ -422,6 +458,10 @@ namespace CrawlerFramework.CrawlerStorage
                 await transaction.RollbackAsync();
                 this.logger.LogError(ex, "Failed to clear all data");
                 throw;
+            }
+            finally
+            {
+                this.dbLock.Release();
             }
         }
 
@@ -703,17 +743,19 @@ namespace CrawlerFramework.CrawlerStorage
         /// <returns>任务. 完成时表示数据库表已创建.</returns>
         private async Task CreateTablesAsync()
         {
+            // 主键/唯一键列统一用 VARCHAR(768)：utf8mb4 下 768*4=3072 字节，正好是 InnoDB 索引长度上限。
+            // 原来写 VARCHAR(2048)（8192 字节），MySQL 8 会直接报 "Specified key was too long"，建表全部失败。
             var commands = new[]
             {
                 // CrawlResults 表 - 存储爬取结果
                 @"CREATE TABLE IF NOT EXISTS CrawlResults (
                     Id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                    Url VARCHAR(2048) UNIQUE NOT NULL,
+                    Url VARCHAR(768) UNIQUE NOT NULL,
                     Content LONGTEXT,
                     RawData LONGBLOB,
                     ContentType VARCHAR(255),
                     StatusCode INT,
-                    DownloadTimeMs INT,
+                    DownloadTimeMs BIGINT,
                     ProcessedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
                     Depth INT DEFAULT 0,
                     Referrer VARCHAR(2048),
@@ -721,7 +763,7 @@ namespace CrawlerFramework.CrawlerStorage
                     TextContent LONGTEXT,
                     ErrorMessage TEXT,
                     IsSuccess BOOLEAN DEFAULT TRUE
-                )",
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
 
                 // CrawlStates 表 - 存储爬虫状态
                 @"CREATE TABLE IF NOT EXISTS CrawlStates (
@@ -734,59 +776,60 @@ namespace CrawlerFramework.CrawlerStorage
                     Statistics TEXT,
                     Status INT NOT NULL,
                     Configuration TEXT
-                )",
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
 
                 // UrlStates 表 - 存储URL状态
                 @"CREATE TABLE IF NOT EXISTS UrlStates (
-                    Url VARCHAR(2048) PRIMARY KEY,
+                    Url VARCHAR(768) PRIMARY KEY,
                     DiscoveredAt DATETIME NOT NULL,
                     ProcessedAt DATETIME,
                     StatusCode INT,
                     ContentLength BIGINT,
                     ContentType VARCHAR(255),
-                    DownloadTimeMs INT,
+                    DownloadTimeMs BIGINT,
                     ErrorMessage TEXT,
                     RetryCount INT DEFAULT 0
-                )",
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
 
-                // ExtractedData 表 - 存储提取的数据
+                // ExtractedData 表 - 存储提取的数据（外键列类型必须与被引用列完全一致）
                 @"CREATE TABLE IF NOT EXISTS ExtractedData (
                     Id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                    Url VARCHAR(2048) NOT NULL,
+                    Url VARCHAR(768) NOT NULL,
                     DataKey VARCHAR(255) NOT NULL,
                     DataValue TEXT,
                     DataType VARCHAR(100),
                     FOREIGN KEY (Url) REFERENCES CrawlResults (Url) ON DELETE CASCADE
-                )",
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
 
                 // Links 表 - 存储链接关系
                 @"CREATE TABLE IF NOT EXISTS Links (
                     Id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                    SourceUrl VARCHAR(2048) NOT NULL,
+                    SourceUrl VARCHAR(768) NOT NULL,
                     TargetUrl VARCHAR(2048) NOT NULL,
                     LinkText TEXT,
                     FOREIGN KEY (SourceUrl) REFERENCES CrawlResults (Url) ON DELETE CASCADE
-                )",
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
 
                 // Images 表 - 存储图片信息
                 @"CREATE TABLE IF NOT EXISTS Images (
                     Id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                    Url VARCHAR(2048) NOT NULL,
+                    Url VARCHAR(768) NOT NULL,
                     ImageUrl VARCHAR(2048) NOT NULL,
                     AltText TEXT,
                     FOREIGN KEY (Url) REFERENCES CrawlResults (Url) ON DELETE CASCADE
-                )",
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
 
                 // Metadata 表 - 存储自定义元数据
                 @"CREATE TABLE IF NOT EXISTS Metadata (
                     Id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                    Url VARCHAR(2048) NOT NULL,
+                    Url VARCHAR(768) NOT NULL,
                     MetaKey VARCHAR(255) NOT NULL,
                     MetaValue TEXT,
                     FOREIGN KEY (Url) REFERENCES CrawlResults (Url) ON DELETE CASCADE
-                )",
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
             };
 
+            var failures = new List<string>();
             foreach (var commandText in commands)
             {
                 try
@@ -796,11 +839,39 @@ namespace CrawlerFramework.CrawlerStorage
                 }
                 catch (Exception ex)
                 {
-                    this.logger.LogWarning(ex, "Failed to execute SQL command: {Command}", commandText);
+                    // 建表失败必须暴露：以前只打一条 Warning，调用方以为初始化成功，实际库里一张表都没有
+                    var table = ExtractTableName(commandText);
+                    failures.Add($"{table}: {ex.Message}");
+                    this.logger.LogError(ex, "Failed to create table {Table}", table);
                 }
             }
 
+            if (failures.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    $"MySQL 建表失败（{failures.Count}/{commands.Length}）：{string.Join(" | ", failures)}");
+            }
+
             await this.CreateIndexesAsync();
+        }
+
+        /// <summary>
+        /// 从建表语句里取出表名，仅用于报错信息.
+        /// </summary>
+        /// <param name="commandText">建表语句.</param>
+        /// <returns>表名.</returns>
+        private static string ExtractTableName(string commandText)
+        {
+            const string marker = "CREATE TABLE IF NOT EXISTS ";
+            var start = commandText.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (start < 0)
+            {
+                return "unknown";
+            }
+
+            start += marker.Length;
+            var end = commandText.IndexOfAny([' ', '(', '\r', '\n'], start);
+            return end < 0 ? commandText[start..] : commandText[start..end];
         }
 
         /// <summary>
@@ -809,32 +880,44 @@ namespace CrawlerFramework.CrawlerStorage
         /// <returns>任务. 完成时表示数据库索引已创建.</returns>
         private async Task CreateIndexesAsync()
         {
-            var indexCommands = new[]
+            // MySQL 不支持 CREATE INDEX IF NOT EXISTS（那是 MariaDB 语法），
+            // 原来每条都在语法错误里被吞掉，索引一个都没建成。改为先查 information_schema 再建。
+            var indexes = new (string Table, string Name, string Columns)[]
             {
-                "CREATE INDEX IF NOT EXISTS IX_CrawlResults_Url ON CrawlResults(Url)",
-                "CREATE INDEX IF NOT EXISTS IX_CrawlResults_ProcessedAt ON CrawlResults(ProcessedAt)",
-                "CREATE INDEX IF NOT EXISTS IX_CrawlResults_Depth ON CrawlResults(Depth)",
-                "CREATE INDEX IF NOT EXISTS IX_CrawlResults_StatusCode ON CrawlResults(StatusCode)",
-                "CREATE INDEX IF NOT EXISTS IX_UrlStates_Url ON UrlStates(Url)",
-                "CREATE INDEX IF NOT EXISTS IX_UrlStates_ProcessedAt ON UrlStates(ProcessedAt)",
-                "CREATE INDEX IF NOT EXISTS IX_Links_SourceUrl ON Links(SourceUrl)",
-                "CREATE INDEX IF NOT EXISTS IX_Links_TargetUrl ON Links(TargetUrl)",
-                "CREATE INDEX IF NOT EXISTS IX_ExtractedData_Url ON ExtractedData(Url)",
-                "CREATE INDEX IF NOT EXISTS IX_ExtractedData_Key ON ExtractedData(DataKey)",
-                "CREATE INDEX IF NOT EXISTS IX_Images_Url ON Images(Url)",
-                "CREATE INDEX IF NOT EXISTS IX_Metadata_Url ON Metadata(Url)",
+                ("CrawlResults", "IX_CrawlResults_ProcessedAt", "ProcessedAt"),
+                ("CrawlResults", "IX_CrawlResults_Depth", "Depth"),
+                ("CrawlResults", "IX_CrawlResults_StatusCode", "StatusCode"),
+                ("UrlStates", "IX_UrlStates_ProcessedAt", "ProcessedAt"),
+                ("Links", "IX_Links_SourceUrl", "SourceUrl"),
+                ("Links", "IX_Links_TargetUrl", "TargetUrl(255)"),
+                ("ExtractedData", "IX_ExtractedData_Url", "Url"),
+                ("ExtractedData", "IX_ExtractedData_Key", "DataKey"),
+                ("Images", "IX_Images_Url", "Url"),
+                ("Metadata", "IX_Metadata_Url", "Url"),
             };
 
-            foreach (var indexCommand in indexCommands)
+            foreach (var (table, name, columns) in indexes)
             {
                 try
                 {
-                    using var command = new MySqlCommand(indexCommand, this.connection);
+                    using var existsCommand = new MySqlCommand(
+                        @"SELECT COUNT(*) FROM information_schema.statistics
+                          WHERE table_schema = DATABASE() AND table_name = @table AND index_name = @index",
+                        this.connection);
+                    existsCommand.Parameters.AddWithValue("@table", table);
+                    existsCommand.Parameters.AddWithValue("@index", name);
+                    var exists = Convert.ToInt64(await existsCommand.ExecuteScalarAsync()) > 0;
+                    if (exists)
+                    {
+                        continue;
+                    }
+
+                    using var command = new MySqlCommand($"CREATE INDEX `{name}` ON `{table}`({columns})", this.connection);
                     await command.ExecuteNonQueryAsync();
                 }
                 catch (Exception ex)
                 {
-                    this.logger.LogWarning(ex, "Failed to create index: {Index}", indexCommand);
+                    this.logger.LogWarning(ex, "Failed to create index {Index} on {Table}", name, table);
                 }
             }
         }

@@ -46,7 +46,7 @@ using System.Collections.Concurrent;
 /// await engine.StartAsync(5);
 /// </code>
 /// </example>
-public class CrawlerEngine : IDisposable
+public class CrawlerEngine : IDisposable, IAsyncDisposable
 {
     /// <summary>
     /// 最大历史数据点数量.
@@ -191,9 +191,23 @@ public class CrawlerEngine : IDisposable
     private AdvancedCrawlConfiguration? currentConfig;
 
     /// <summary>
-    /// 需要移除的工作线程数.
+    /// 当前存活的工作线程数（含正在处理请求与空闲轮询的线程）.
     /// </summary>
-    private int workersToRemove = 0;
+    private int liveWorkerCount;
+
+    /// <summary>
+    /// 目标工作线程数，缩容时下调，为空闲线程退出提供唯一判据.
+    /// </summary>
+    /// <remarks>
+    /// 旧实现用"待移除计数"做减一再加回的操作，每个空闲线程每 500ms 都会消费并归还一次名额，
+    /// 导致名额被任意线程抢走、计数抖动；改为比较存活数与目标数后不再需要这套补偿逻辑。
+    /// </remarks>
+    private int targetWorkerCount;
+
+    /// <summary>
+    /// 工作线程 ID 发号器，避免线程动态增删后 ID 重复.
+    /// </summary>
+    private int nextWorkerId;
 
     /// <summary>
     /// 取消令牌源，用于取消所有工作线程任务.
@@ -204,6 +218,11 @@ public class CrawlerEngine : IDisposable
     /// 是否正在运行，用于判断爬虫是否正在工作.
     /// </summary>
     private bool isRunning;
+
+    /// <summary>
+    /// 是否正在停止。用于让后台统计任务在组件释放前主动退出，避免往已关闭的连接写数据。
+    /// </summary>
+    private volatile bool isStopping;
 
     /// <summary>
     /// 当前状态，用于记录爬虫当前的运行状态.
@@ -576,17 +595,19 @@ public class CrawlerEngine : IDisposable
             this.startTime = DateTime.UtcNow;
             this.CurrentStatus = CrawlerStatus.Running;
 
+            // 初始化组件必须先于写状态：存储未初始化时连接尚未打开，
+            // 先写状态会得到 "Connection must be valid and open"（MySQL 实测）
+            await this.InitializeComponentsAsync();
+
             // 保存初始爬取状态
             await this.SaveInitialCrawlStateAsync();
 
-            // 初始化组件
-            await this.InitializeComponentsAsync();
-
             // 启动工作线程
             this.cancellationTokenSource = new CancellationTokenSource();
+            Volatile.Write(ref this.targetWorkerCount, workerCount);
             for (int i = 0; i < workerCount; i++)
             {
-                this.workerTasks.Add(this.WorkerLoopAsync(i, this.cancellationTokenSource.Token));
+                this.workerTasks.Add(this.WorkerLoopAsync(Interlocked.Increment(ref this.nextWorkerId), this.cancellationTokenSource.Token));
             }
 
             // 启动线程池监控任务
@@ -625,6 +646,7 @@ public class CrawlerEngine : IDisposable
 
         try
         {
+            this.isStopping = true;
             this.CurrentStatus = CrawlerStatus.Stopping;
             this.logger.LogInformation("Stopping crawler...");
 
@@ -637,9 +659,32 @@ public class CrawlerEngine : IDisposable
                 await Task.WhenAll(this.workerTasks.Select(t => Task.WhenAny(t, Task.Delay(30000))));
             }
 
+            // 统计任务必须先退出：它会在后台写存储，若拖到 ShutdownComponentsAsync 之后仍在跑，
+// 就会在已释放的连接上写数据（实测 MySQL 报 "Connection must be valid and open"）
+            if (this.statisticsUpdateTask != null)
+            {
+                try
+                {
+                    await Task.WhenAny(this.statisticsUpdateTask, Task.Delay(5000));
+                }
+                catch (Exception ex)
+                {
+                    this.logger.LogDebug(ex, "Statistics task ended with exception during stop");
+                }
+            }
+
             // 保存最终状态
             if (saveState)
             {
+                try
+                {
+                    await this.PersistStatisticsAsync();
+                }
+                catch (Exception ex)
+                {
+                    this.logger.LogWarning(ex, "Failed to persist final statistics");
+                }
+
                 await this.SaveFinalCrawlStateAsync();
             }
 
@@ -654,6 +699,7 @@ public class CrawlerEngine : IDisposable
         finally
         {
             this.isRunning = false;
+            this.isStopping = false;
             this.CurrentStatus = CrawlerStatus.Idle;
             this.workerTasks.Clear();
             this.cancellationTokenSource?.Dispose();
@@ -673,7 +719,7 @@ public class CrawlerEngine : IDisposable
 
         try
         {
-            while (!cancellationToken.IsCancellationRequested)
+            while (!cancellationToken.IsCancellationRequested && !this.isStopping)
             {
                 await Task.Delay(this.statisticsUpdateIntervalMs, cancellationToken);
 
@@ -703,6 +749,12 @@ public class CrawlerEngine : IDisposable
     /// <returns>任务完成时的任务.</returns>
     private async Task UpdateStatisticsAsync()
     {
+        // 已停止或正在停止时不再落库：组件可能已经释放，继续写只会得到 ObjectDisposed/连接已关闭
+        if (!this.isRunning || this.isStopping)
+        {
+            return;
+        }
+
         lock (this.statisticsLock)
         {
             this.currentStatistics ??= new CrawlStatistics();
@@ -825,6 +877,60 @@ public class CrawlerEngine : IDisposable
     }
 
     /// <summary>
+    /// 异步释放所有资源：先停爬让工作线程收尾，再释放组件.
+    /// </summary>
+    /// <returns>释放完成的任务.</returns>
+    /// <remarks>
+    /// 同步 Dispose 会直接取消令牌并释放信号量，正在执行的请求可能拿到已释放对象；
+    /// 容器或 using await 场景应优先走这里。
+    /// </remarks>
+    public async ValueTask DisposeAsync()
+    {
+        if (this.disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            if (this.isRunning)
+            {
+                await this.StopAsync().ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogWarning(ex, "停止爬虫时发生异常，继续释放资源");
+        }
+
+        // 优先异步释放实现了 IAsyncDisposable 的组件（存储、下载器等）
+        await DisposeComponentAsync(this.storage).ConfigureAwait(false);
+        await DisposeComponentAsync(this.downloader).ConfigureAwait(false);
+        await DisposeComponentAsync(this.scheduler).ConfigureAwait(false);
+        await DisposeComponentAsync(this.parser).ConfigureAwait(false);
+
+        this.Dispose();
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>
+    /// 释放单个组件，异步接口优先于同步接口.
+    /// </summary>
+    /// <param name="component">待释放的组件.</param>
+    /// <returns>释放完成的任务.</returns>
+    private static async ValueTask DisposeComponentAsync(object? component)
+    {
+        if (component is IAsyncDisposable asyncDisposable)
+        {
+            await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+        }
+        else if (component is IDisposable disposable)
+        {
+            disposable.Dispose();
+        }
+    }
+
+    /// <summary>
     /// 释放所有资源.
     /// </summary>
     /// <param name="disposing">是否释放托管资源.</param>
@@ -871,7 +977,11 @@ public class CrawlerEngine : IDisposable
     /// </remarks>
     private async Task WorkerLoopAsync(int workerId, CancellationToken cancellationToken)
     {
+        Interlocked.Increment(ref this.liveWorkerCount);
         this.logger.LogInformation("Worker {WorkerId} started", workerId);
+
+        // 退出时是否已提前占用了缩容名额（占用时已在 TryReserveWorkerExit 中扣减存活数）
+        bool exitSlotConsumed = false;
 
         try
         {
@@ -900,16 +1010,12 @@ public class CrawlerEngine : IDisposable
                 var request = await this.scheduler.GetNextAsync();
                 if (request == null)
                 {
-                    // 没有更多请求，检查是否需要移除线程
-                    if (Interlocked.Decrement(ref this.workersToRemove) >= 0)
+                    // 队列为空：只有在存活线程数高于目标数时才退出，避免空闲轮询反复抢名额
+                    if (this.TryReserveWorkerExit())
                     {
-                        this.logger.LogInformation("Worker {WorkerId} exiting naturally as part of thread reduction", workerId);
+                        exitSlotConsumed = true;
+                        this.logger.LogInformation("Worker {WorkerId} exiting as part of thread reduction", workerId);
                         break;
-                    }
-                    else
-                    {
-                        // 如果不需要移除，将计数器加回
-                        Interlocked.Increment(ref this.workersToRemove);
                     }
 
                     // 短暂休息后继续检查
@@ -934,7 +1040,39 @@ public class CrawlerEngine : IDisposable
         }
         finally
         {
+            if (!exitSlotConsumed)
+            {
+                Interlocked.Decrement(ref this.liveWorkerCount);
+            }
+
             this.logger.LogInformation("Worker {WorkerId} stopped", workerId);
+        }
+    }
+
+    /// <summary>
+    /// 尝试为当前线程占用一个缩容名额.
+    /// </summary>
+    /// <returns>true 表示可以退出，且存活线程数已扣减；false 表示仍需继续工作.</returns>
+    /// <remarks>
+    /// 用 CAS 把"判断存活数大于目标数"和"扣减存活数"合成一步，避免多个空闲线程同时判断通过、
+    /// 一次性退出过多线程。
+    /// </remarks>
+    private bool TryReserveWorkerExit()
+    {
+        while (true)
+        {
+            int live = Volatile.Read(ref this.liveWorkerCount);
+            int target = Volatile.Read(ref this.targetWorkerCount);
+
+            if (live <= target)
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref this.liveWorkerCount, live - 1, live) == live)
+            {
+                return true;
+            }
         }
     }
 
@@ -975,6 +1113,7 @@ public class CrawlerEngine : IDisposable
             {
                 this.logger.LogDebug("URL {Url} exceeds max depth ({Depth})", request.Url, request.Depth);
                 this.metrics?.RecordUrlFailed(request.Url);
+                await this.scheduler.CompleteAsync(request);
                 return;
             }
 
@@ -986,6 +1125,24 @@ public class CrawlerEngine : IDisposable
             {
                 this.logger.LogWarning("Failed to download {Url}", request.Url);
                 this.metrics?.RecordUrlFailed(request.Url);
+                await this.scheduler.FailAsync(request, "download returned no result");
+                return;
+            }
+
+            // 下载失败的结果不该继续交给解析器：错误页会被当成正文入库
+            if (!downloadResult.IsSuccess)
+            {
+                var retryable = !HttpStatusPolicy.IsPermanentFailure(downloadResult.StatusCode);
+                this.logger.LogWarning(
+                    "Download failed for {Url} with HTTP {Status} (retryable: {Retryable})",
+                    request.Url,
+                    downloadResult.StatusCode,
+                    retryable);
+                this.metrics?.RecordUrlFailed(request.Url);
+                await this.scheduler.FailAsync(
+                    request,
+                    $"HTTP {downloadResult.StatusCode}: {downloadResult.ErrorMessage}",
+                    retryable);
                 return;
             }
 
@@ -1006,6 +1163,7 @@ public class CrawlerEngine : IDisposable
             {
                 this.logger.LogWarning("Failed to parse {Url}", request.Url);
                 this.metrics?.RecordUrlFailed(request.Url);
+                await this.scheduler.FailAsync(request, "parse returned no result");
                 return;
             }
 
@@ -1071,6 +1229,7 @@ public class CrawlerEngine : IDisposable
             }
 
             // 触发爬取完成事件
+            await this.scheduler.CompleteAsync(request);
             this.OnCrawlCompleted?.Invoke(this, new CrawlCompletedEventArgs
             {
                 Url = request.Url,
@@ -1084,6 +1243,7 @@ public class CrawlerEngine : IDisposable
         {
             this.logger.LogDebug("Request processing canceled for {Url}", request.Url);
             this.metrics?.RecordUrlFailed(request.Url);
+            await this.scheduler.FailAsync(request, "request canceled");
         }
         catch (Exception ex)
         {
@@ -1102,6 +1262,9 @@ public class CrawlerEngine : IDisposable
             }
 
             this.metrics?.RecordUrlFailed(request.Url);
+
+            // 交回调度器：未超过重试上限时自动回队，避免失败即永久丢失
+            await this.scheduler.FailAsync(request, ex.Message);
 
             // 触发爬取错误事件
             this.OnCrawlError?.Invoke(this, new CrawlErrorEventArgs
@@ -1566,6 +1729,12 @@ public class CrawlerEngine : IDisposable
             await this.parser.InitializeAsync();
             await this.storage.InitializeAsync();
 
+            // 元数据存储若不是同一个实例（外部自行注入），也必须初始化，否则连接未打开就写状态
+            if (this.metadataStore != null && !ReferenceEquals(this.metadataStore, this.storage))
+            {
+                await ((this.metadataStore as ICrawlerComponent)?.InitializeAsync() ?? Task.CompletedTask);
+            }
+
             // 初始化其他组件
             if (this.robotsTxtParser != null)
             {
@@ -1728,12 +1897,9 @@ public class CrawlerEngine : IDisposable
 
                 // 获取当前队列长度和工作线程数
                 int queueLength = this.scheduler.QueuedCount;
-                int currentWorkerCount;
 
-                lock (this.workerTasksLock)
-                {
-                    currentWorkerCount = this.workerTasks.Count;
-                }
+                // 用存活线程数而不是任务列表长度：已退出的任务仍留在列表里，会把并发数算高
+                int currentWorkerCount = Volatile.Read(ref this.liveWorkerCount);
 
                 // 保存当前队列长度到历史记录
                 this.queueLengthHistory.Add(queueLength);
@@ -1826,17 +1992,23 @@ public class CrawlerEngine : IDisposable
     /// <param name="count">要添加的线程数.</param>
     private void AddWorkerThreads(int count)
     {
-        if (this.cancellationTokenSource?.IsCancellationRequested == true)
+        if (this.cancellationTokenSource?.IsCancellationRequested == true || count <= 0)
         {
             return;
         }
 
         lock (this.workerTasksLock)
         {
-            int currentCount = this.workerTasks.Count;
+            // 清掉已结束的任务，避免列表只增不减
+            this.workerTasks.RemoveAll(task => task.IsCompleted);
+
+            // 抬高目标数，否则新线程进队列后会被空闲判定立刻劝退
+            int newTarget = Math.Min(this.maxWorkerCount, Volatile.Read(ref this.liveWorkerCount) + count);
+            Volatile.Write(ref this.targetWorkerCount, newTarget);
+
             for (int i = 0; i < count; i++)
             {
-                int workerId = currentCount + i;
+                int workerId = Interlocked.Increment(ref this.nextWorkerId);
                 this.workerTasks.Add(this.WorkerLoopAsync(workerId, this.cancellationTokenSource!.Token));
             }
         }
@@ -1848,23 +2020,20 @@ public class CrawlerEngine : IDisposable
     /// <param name="count">要移除的线程数.</param>
     private void RemoveWorkerThreads(int count)
     {
-        // 计算可以安全移除的线程数
-        lock (this.workerTasksLock)
+        if (count <= 0)
         {
-            if (this.workerTasks.Count > this.minWorkerCount)
-            {
-                int actualWorkersToRemove = Math.Min(count, this.workerTasks.Count - this.minWorkerCount);
-
-                if (actualWorkersToRemove > 0)
-                {
-                    // 增加需要移除的线程计数
-                    Interlocked.Add(ref this.workersToRemove, actualWorkersToRemove);
-
-                    this.logger.LogInformation("Scheduled {Count} workers for removal", actualWorkersToRemove);
-                    this.logger.LogDebug("Total workers to remove now: {Total}", this.workersToRemove);
-                }
-            }
+            return;
         }
+
+        // 只下调目标数：空闲线程在下一轮取不到任务时自行退出，避免直接从外部中断线程
+        int live = Volatile.Read(ref this.liveWorkerCount);
+        int newTarget = Math.Max(this.minWorkerCount, live - count);
+        Volatile.Write(ref this.targetWorkerCount, newTarget);
+
+        this.logger.LogInformation(
+            "Lowered target worker count to {Target} (live: {Live})",
+            newTarget,
+            live);
     }
 
     /// <summary>

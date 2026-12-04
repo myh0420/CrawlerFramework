@@ -154,25 +154,33 @@ namespace CrawlerFramework.CrawlerConsole
             // 添加爬虫核心服务
             services.AddCrawlerCore();
 
-            // 配置存储
-            var storageType = "FileSystem"; // 可以是 "FileSystem", "SQLite", "MySQL" 或 "MongoDB"
-            if (storageType == "SQLite")
+            // 配置存储：后端由环境变量 CRAWLER_STORAGE 决定（FileSystem / SQLite / MySQL / MongoDB），
+            // MySQL 连接串从 CRAWLER_MYSQL_CONN 读取，不要把明文密码写进代码。
+            var storageType = Environment.GetEnvironmentVariable("CRAWLER_STORAGE") ?? "FileSystem";
+            var mysqlConnectionString = Environment.GetEnvironmentVariable("CRAWLER_MYSQL_CONN");
+
+            if (string.Equals(storageType, "MySQL", StringComparison.OrdinalIgnoreCase)
+                && string.IsNullOrWhiteSpace(mysqlConnectionString))
             {
-                services.AddSQLiteStorage("crawler_data.db");
+                Console.WriteLine("[警告] CRAWLER_STORAGE=MySQL 但未设置 CRAWLER_MYSQL_CONN，回退到 FileSystem 存储。");
+                storageType = "FileSystem";
             }
-            else if (storageType == "MySQL")
+
+            if (string.Equals(storageType, "SQLite", StringComparison.OrdinalIgnoreCase))
             {
-                // MySQL存储配置
-                services.AddMySQLStorage("Server=localhost;Database=crawler;Uid=root;Pwd=root;");
+                services.AddSQLiteStorage(Environment.GetEnvironmentVariable("CRAWLER_SQLITE_PATH") ?? "crawler_data.db");
             }
-            else if (storageType == "MongoDB")
+            else if (string.Equals(storageType, "MySQL", StringComparison.OrdinalIgnoreCase))
             {
-                // MongoDB存储配置
-                services.AddMongoDBStorage("mongodb://localhost:27017");
+                services.AddMySQLStorage(mysqlConnectionString!);
+            }
+            else if (string.Equals(storageType, "MongoDB", StringComparison.OrdinalIgnoreCase))
+            {
+                services.AddMongoDBStorage(Environment.GetEnvironmentVariable("CRAWLER_MONGO_URL") ?? "mongodb://localhost:27017");
             }
             else
             {
-                services.AddFileSystemStorage("crawler_data");
+                services.AddFileSystemStorage(Environment.GetEnvironmentVariable("CRAWLER_FS_PATH") ?? "crawler_data");
             }
 
             // 配置下载器

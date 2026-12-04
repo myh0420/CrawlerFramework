@@ -25,9 +25,9 @@ CrawlerFramework/
 - 🔌 **可扩展**：模块化设计，易于扩展新功能
 - 📝 **内容解析**：支持HTML、纯文本、JSON等多种内容类型，安全的HTML文档处理
 - ⏱️ **域名请求节流**：基于域名的动态延迟调整，支持请求类型感知节流
-- 📡 **分布式任务调度**：支持多节点部署，防止重复处理
+- 📡 **多线程并发调度**：单进程内多 worker 并发抓取，任务 ID 全局唯一（跨节点去重尚未实现）
 - 🎯 **优先级队列优化**：基于深度、内容类型、域重要性和等待时间的智能优先级计算
-- 🔄 **URL归一化**：（计划实现）URL标准化处理，避免重复处理相同内容
+- 🔄 **URL归一化**：scheme 与 host 小写、查询参数排序去重、去除锚点，path 与参数值保持原样
 - 📈 **动态延迟调整**：根据服务器响应自动调整延迟，防止服务器压力过大
 
 ## 2. 快速开始
@@ -280,27 +280,14 @@ services.AddCrawlerCore()
     .AddFileSystemStorage("throttled_crawler_data")
     .AddCrawlerDownloader()
     .AddCrawlerParser()
-    .AddCrawlerScheduler()
-    .AddDomainDelayManager(options =>
-    {
-        // 设置默认延迟
-        options.DefaultDelay = TimeSpan.FromSeconds(1);
-        // 设置最小和最大延迟限制
-        options.MinDelay = TimeSpan.FromMilliseconds(100);
-        options.MaxDelay = TimeSpan.FromSeconds(10);
-        // 设置请求类型特定延迟
-        options.RequestTypeDelays = new Dictionary<string, TimeSpan>
-        {
-            { "html", TimeSpan.FromSeconds(1) },
-            { "pdf", TimeSpan.FromSeconds(2) },
-            { "image", TimeSpan.FromMilliseconds(500) },
-            { "api", TimeSpan.FromSeconds(0.5) }
-        };
-    });
+    .AddCrawlerScheduler();
 
-var serviceProvider = serviceProvider = services.BuildServiceProvider();
+var serviceProvider = services.BuildServiceProvider();
 var crawler = serviceProvider.GetRequiredService<CrawlerEngine>();
 var delayManager = serviceProvider.GetRequiredService<IDomainDelayManager>();
+
+// 域名延迟由 IDomainDelayManager（默认实现 SimpleDomainDelayManager）统一管理，
+// 可通过 SetDelay / IncreaseDelay / DecreaseDelay 在运行时调整：
 
 // 手动调整特定域名的延迟
 delayManager.SetDelay("example.com", TimeSpan.FromSeconds(3));
@@ -320,27 +307,18 @@ services.AddLogging(builder => builder.AddConsole());
 // 添加带优化功能的爬虫服务
 services.AddAdvancedCrawler(config =>
 {
-    config.EnableUrlNormalization = true;
     config.RespectRobotsTxt = true;
 })
 .AddCrawlerHttpClient()
 .AddFileSystemStorage("optimized_crawler_data")
 .AddCrawlerDownloader()
 .AddCrawlerParser()
-.AddCrawlerScheduler(options =>
-{
-    // 设置优先级队列选项
-    options.HighPriorityDomains = new[] { "example.com", "news.example.com" };
-    options.ContentTypePriorities = new Dictionary<string, int>
-    {
-        { "html", 10 },
-        { "pdf", 5 },
-        { "image", 1 },
-        { "api", 7 }
-    };
-    // 设置等待时间影响优先级的阈值
-    options.PriorityIncreaseThreshold = TimeSpan.FromMinutes(5);
-});
+.AddCrawlerScheduler();
+
+// URL 归一化与优先级由 PriorityScheduler 内置实现，无需额外开关：
+// - 归一化：scheme/host 小写、查询参数排序去重、去锚点、去默认端口
+// - 优先级：基础优先级 − 深度惩罚 + URL 模式加成 + 域名性能修正 + 等待时间补偿
+// 优先级调整参数当前为内置策略常量，如需按站点定制可继承 PriorityScheduler 覆盖 CalculatePriority
 
 var serviceProvider = services.BuildServiceProvider();
 var crawler = serviceProvider.GetRequiredService<CrawlerEngine>();
@@ -349,21 +327,19 @@ var crawler = serviceProvider.GetRequiredService<CrawlerEngine>();
 await crawler.StartAsync(config);
 ```
 
-### 4.4 分布式任务调度
+### 4.4 多 worker 并发与任务 ID
 
 ```csharp
-// 配置分布式爬虫
+// 单进程内多 worker 并发抓取
 var services = new ServiceCollection();
 services.AddLogging(builder => builder.AddConsole());
 
-// 添加分布式爬虫服务
 services.AddAdvancedCrawler(config =>
 {
-    config.EnableDistributedScheduling = true;
-    config.MachineName = "crawler-node-1"; // 唯一机器名，用于生成唯一任务ID
+    config.MaxConcurrentTasks = 10; // worker 数量
 })
 .AddCrawlerHttpClient()
-.AddFileSystemStorage("distributed_crawler_data")
+.AddFileSystemStorage("concurrent_crawler_data")
 .AddCrawlerDownloader()
 .AddCrawlerParser()
 .AddCrawlerScheduler();
@@ -374,6 +350,9 @@ var crawler = serviceProvider.GetRequiredService<CrawlerEngine>();
 // 启动爬虫
 await crawler.StartAsync(config);
 ```
+
+> 说明：当前版本为**单进程多 worker** 调度，任务 ID 由 `task_{机器名}_` 前缀 + 域名 + 时间戳 + 计数器组成，可保证单机内唯一。
+> 跨节点去重（分布式共享队列 / 全局去重表）尚未实现，多节点同时抓同一批 URL 仍会重复处理。
 
 ### 4.5 代理和User-Agent轮换
 
@@ -454,6 +433,31 @@ var statistics = await crawler.GetStatisticsAsync();
 Console.WriteLine($"Total URLs: {statistics.TotalUrlsProcessed}");
 Console.WriteLine($"Success Rate: {(double)statistics.SuccessCount / statistics.TotalUrlsProcessed:P2}");
 ```
+
+### 4.8 断点续爬（URL 状态快照）
+
+调度器默认只在内存里记录 URL 状态，进程重启后已抓过的页面会重新入队。给 `StateFilePath` 一个路径即可落盘：
+
+```csharp
+services.AddCrawlerScheduler("crawler-state.json");
+```
+
+或手工构造：
+
+```csharp
+var scheduler = new PriorityScheduler(urlFilter, delayManager, logger)
+{
+    StateFilePath = "crawler-state.json",
+};
+await scheduler.InitializeAsync();   // 启动时回填已完成/已失败记录
+```
+
+行为说明：
+
+- 只保存 `Done` 与 `Failed` 两种终态，排队中和执行中的 URL 不保留，重启后由种子地址或链接发现重新入队；
+- 每完成 200 个 URL 落一次快照，`ShutdownAsync` 再补一次全量，避免逐条写盘；
+- 写入用临时文件加 `File.Move` 替换，进程被杀不会留下半个 JSON；
+- 快照损坏或版本不符时按"没有历史"处理，只打日志，不影响启动。
 
 ## 5. API参考文档
 
@@ -707,6 +711,23 @@ string jsonData = parseResult.ExtractedData["json"] as string; // JSON数据
 
 **注**：AI辅助解析功能目前处于计划阶段，尚未实现。
 
+### 敏感配置加密
+
+配置文件中的代理地址等敏感字段由 `AesSecurityService` 加密保存。自本版本起**不再内置默认密钥**，启用加密前必须提供密钥，否则首次加解密会抛出 `InvalidOperationException`：
+
+```bash
+# 通过环境变量提供（推荐）
+setx CRAWLER_AES_KEY "your-strong-key-at-least-16-chars"
+```
+
+或在代码中显式传入：
+
+```csharp
+var security = new AesSecurityService(logger, encryptionKey: "your-strong-key");
+```
+
+密钥经 PBKDF2（SHA256，10 万次迭代）派生为 256 位 Key 与 128 位 IV；更换密钥后旧密文将无法解密，需重新保存配置。
+
 ### 7.3 自定义下载器
 
 ```csharp
@@ -759,6 +780,70 @@ public class CustomDownloader : IDownloader
     public Task InitializeAsync() => Task.CompletedTask;
     public Task ShutdownAsync() => Task.CompletedTask;
 }
+```
+
+### 7.4 动态页面渲染（无头浏览器兜底）
+
+有些站点首屏 HTML 只有一个空壳（`<div id="app"></div>`），正文由 JS 渲染后再请求接口填充，直连抓取只能拿到几百字节的空页面。`CrawlerDownloader.Headless` 用 Playwright 补上这一段：**直连优先，内容判定为壳页面时才启动浏览器**。
+
+安装浏览器（只需一次，约 90MB）：
+
+```powershell
+dotnet build
+pwsh .\CrawlerCore.Tests\bin\Debug\net9.0\playwright.ps1 install chromium
+```
+
+接入方式是装饰器，而不是把它注册成插件。容器里一行搞定：
+
+```csharp
+services.AddCrawlerDownloader();          // 先注册原有直连下载器
+services.AddHeadlessFallback(options =>
+{
+    options.MaxConcurrentPages = 2;       // Chromium 单页约 150-300MB，别开太大
+    options.NetworkIdleTimeout = TimeSpan.FromSeconds(5);
+});
+```
+
+`AddHeadlessFallback` 会替换容器里已有的 `IDownloader` 注册（引擎只取一个下载器实例），必须放在 `AddCrawlerDownloader()` 之后，否则直接抛 `InvalidOperationException`。手工构造的等价写法：
+
+```csharp
+var httpDownloader = serviceProvider.GetRequiredService<IDownloader>();
+
+var headless = new HeadlessDownloader(
+    loggerFactory.CreateLogger<HeadlessDownloader>(),
+    new HeadlessOptions
+    {
+        MaxConcurrentPages = 2,
+        NetworkIdleTimeout = TimeSpan.FromSeconds(5),
+        BlockHeavyResources = true,                      // 阻断图片/字体/媒体
+    });
+
+var downloader = new HeadlessFallbackDownloader(httpDownloader, headless);
+
+var engine = new CrawlerEngine(scheduler, downloader, parser, storage, logger);
+```
+
+渲染判定规则（`HeadlessRenderPolicy.ShouldRender`）：
+
+- 404 / 410 / 400 / 405 / 422 → **不渲染**，资源本身不存在，重放只会白烧一次浏览器；
+- 403 / 429 / 5xx、请求异常 → 渲染，这类失败多是反爬拦截或限流，真实浏览器常能过；
+- `Content` 为空或短于 2048 字符 → 渲染；
+- 页面出现 "enable JavaScript" 之类提示 → 渲染；
+- 存在空挂载节点（`#app`、`#root`、`#__next`）且没有 `__NEXT_DATA__`、`__NUXT__` 等 hydration 数据 → 渲染；
+- 服务端已输出正文的页面 → 直接返回直连结果，不启动浏览器。
+
+实现细节与代价：
+
+- 浏览器实例在 `InitializeAsync` 启动一次并全局复用，每次请求只新建 `Context`/`Page`，避免每次几百毫秒的启动开销；
+- `MaxConcurrentPages` 用信号量限制并行页面数，超出的请求排队；
+- 渲染失败时返回直连的原始结果，由引擎的失败重投与死信逻辑接管，不会因为浏览器崩溃而丢 URL；
+- 注意引擎的插件链优先于构造注入的下载器：若把 `HeadlessDownloader` 纯当插件注册（优先级 5），它会先于默认下载器执行，反而变成"浏览器优先"，所以推荐上面的装饰器写法。
+
+可选的真实浏览器冒烟测试（默认跳过，避免 CI 缺浏览器失败）：
+
+```powershell
+$env:CRAWLER_HEADLESS_TEST='1'
+dotnet test --filter FullyQualifiedName~HeadlessBrowserSmokeTests
 ```
 
 ## 8. Web监控界面

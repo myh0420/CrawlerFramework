@@ -11,6 +11,7 @@ namespace CrawlerFramework.CrawlerStorage
     using CrawlerFramework.CrawlerEntity.Models;
     using CrawlerFramework.CrawlerInterFaces.Interfaces;
     using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
     using MongoDB.Bson;
     using MongoDB.Bson.Serialization;
     using MongoDB.Bson.Serialization.Conventions;
@@ -94,7 +95,7 @@ namespace CrawlerFramework.CrawlerStorage
         {
             this.connectionString = connectionString ?? "mongodb://localhost:27017";
             this.databaseName = "crawler";
-            this.logger = logger ?? new Logger<MongoDBStorage>(new LoggerFactory());
+            this.logger = logger ?? NullLogger<MongoDBStorage>.Instance;
 
             // 配置MongoDB序列化约定
             ConfigureSerialization();
@@ -229,7 +230,7 @@ namespace CrawlerFramework.CrawlerStorage
                     var urlState = new UrlState
                     {
                         Url = result.Request.Url,
-                        DiscoveredAt = DateTime.UtcNow.AddMinutes(-5), // 假设5分钟前发现
+                        DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
                         ProcessedAt = result.ProcessedAt,
                         StatusCode = result.DownloadResult.StatusCode,
                         ContentLength = result.DownloadResult.RawData?.Length ?? 0,

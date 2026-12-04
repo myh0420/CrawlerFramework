@@ -10,6 +10,7 @@ namespace  CrawlerFramework.CrawlerCore.Security
     using System.Text;
     using System.Threading.Tasks;
     using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
     /// <summary>
     /// AES加密服务实现，使用AES-256算法提供加密解密功能。
@@ -22,38 +23,107 @@ namespace  CrawlerFramework.CrawlerCore.Security
         private readonly ILogger<AesSecurityService> logger;
 
         /// <summary>
+        /// 密钥派生用的固定盐值（应用级 pepper），保证同一密钥可稳定派生出相同的 Key/IV。
+        /// </summary>
+        private static readonly byte[] KdfSalt = Encoding.UTF8.GetBytes("CrawlerFramework.Aes.v1");
+
+        /// <summary>
+        /// 密钥派生迭代次数。
+        /// </summary>
+        private const int KdfIterations = 100_000;
+
+        /// <summary>
         /// AES加密算法密钥。
         /// </summary>
-        private readonly byte[] key;
+        private byte[]? key;
 
         /// <summary>
         /// AES加密算法初始化向量。
         /// </summary>
-        private readonly byte[] iv;
+        private byte[]? iv;
+
+        /// <summary>
+        /// 原始密钥材料；为空表示未配置，首次加解密时抛出明确异常。
+        /// </summary>
+        private readonly string? keyMaterial;
+
+        /// <summary>
+        /// 派生密钥时的同步锁。
+        /// </summary>
+        private readonly object keyLock = new();
 
         /// <summary>
         /// Initializes a new instance of the <see cref="AesSecurityService"/> class.
         /// 初始化 <see cref="AesSecurityService"/> 类的新实例。
         /// </summary>
         /// <param name="logger">日志记录器实例（可选）。</param>
-        /// <param name="encryptionKey">加密密钥（可选，默认使用内置密钥）。</param>
-        /// <param name="initializationVector">初始化向量（可选，默认使用内置向量）。</param>
+        /// <param name="encryptionKey">加密密钥（可选，未传时读取环境变量 CRAWLER_AES_KEY）。</param>
+        /// <param name="initializationVector">初始化向量（可选，未传时由密钥派生）。</param>
         public AesSecurityService(
             ILogger<AesSecurityService>? logger,
             string? encryptionKey = null,
             string? initializationVector = null)
         {
-            this.logger = logger ?? new Logger<AesSecurityService>(new LoggerFactory());
+            this.logger = logger ?? NullLogger<AesSecurityService>.Instance;
 
-            // 使用安全的默认密钥和IV，生产环境应使用环境变量或密钥管理服务提供的密钥
-            string defaultKey = "CrawlerFrameworkDefaultEncryptionKey123456789012345678901234";
-            string defaultIV = "DefaultIV123456789012";
+            // 密钥来源优先级：显式参数 > 环境变量。不再内置任何默认密钥。
+            this.keyMaterial = !string.IsNullOrWhiteSpace(encryptionKey)
+                ? encryptionKey
+                : Environment.GetEnvironmentVariable("CRAWLER_AES_KEY");
 
-            // 确保密钥长度为32字节（256位）
-            this.key = Encoding.UTF8.GetBytes((encryptionKey ?? defaultKey).PadRight(32)[..32]);
+            if (string.IsNullOrWhiteSpace(this.keyMaterial))
+            {
+                this.logger.LogWarning(
+                    "AES key is not configured. Set the CRAWLER_AES_KEY environment variable before using encryption features.");
+                return;
+            }
 
-            // 确保IV长度为16字节（128位）
-            this.iv = Encoding.UTF8.GetBytes((initializationVector ?? defaultIV).PadRight(16)[..16]);
+            this.DeriveKey(this.keyMaterial, initializationVector);
+        }
+
+        /// <summary>
+        /// 由密钥材料派生 32 字节 Key 与 16 字节 IV。
+        /// </summary>
+        /// <param name="material">密钥材料。</param>
+        /// <param name="initializationVector">显式指定的 IV，为空时由密钥派生。</param>
+        private void DeriveKey(string material, string? initializationVector)
+        {
+            using var kdf = new Rfc2898DeriveBytes(material, KdfSalt, KdfIterations, HashAlgorithmName.SHA256);
+            this.key = kdf.GetBytes(32);
+
+            if (!string.IsNullOrWhiteSpace(initializationVector))
+            {
+                this.iv = Encoding.UTF8.GetBytes(initializationVector.PadRight(16)[..16]);
+                return;
+            }
+
+            // 使用不同的盐派生 IV，保持与历史密文格式兼容（同一密钥稳定可解）
+            using var ivKdf = new Rfc2898DeriveBytes(material + ":iv", KdfSalt, KdfIterations, HashAlgorithmName.SHA256);
+            this.iv = ivKdf.GetBytes(16);
+        }
+
+        /// <summary>
+        /// 获取已派生的 Key/IV，未配置密钥时抛出明确异常。
+        /// </summary>
+        /// <returns>Key 与 IV。</returns>
+        /// <exception cref="InvalidOperationException">未配置加密密钥时抛出。</exception>
+        private (byte[] Key, byte[] Iv) GetKeyMaterial()
+        {
+            lock (this.keyLock)
+            {
+                if (this.key == null || this.iv == null)
+                {
+                    if (string.IsNullOrWhiteSpace(this.keyMaterial))
+                    {
+                        throw new InvalidOperationException(
+                            "AES 加密密钥未配置：请通过构造函数传入 encryptionKey，或设置环境变量 CRAWLER_AES_KEY 后重试。");
+                    }
+
+                    this.DeriveKey(this.keyMaterial, null);
+                }
+
+                return (this.key!, this.iv!);
+            }
         }
 
         /// <summary>
@@ -71,8 +141,9 @@ namespace  CrawlerFramework.CrawlerCore.Security
             try
             {
                 using var aesAlg = Aes.Create();
-                aesAlg.Key = this.key;
-                aesAlg.IV = this.iv;
+                var (keyBytes, ivBytes) = this.GetKeyMaterial();
+                aesAlg.Key = keyBytes;
+                aesAlg.IV = ivBytes;
 
                 ICryptoTransform encryptor = aesAlg.CreateEncryptor(aesAlg.Key, aesAlg.IV);
 
@@ -111,8 +182,9 @@ namespace  CrawlerFramework.CrawlerCore.Security
                 byte[] cipherText = Convert.FromBase64String(encryptedText);
 
                 using var aesAlg = Aes.Create();
-                aesAlg.Key = this.key;
-                aesAlg.IV = this.iv;
+                var (keyBytes, ivBytes) = this.GetKeyMaterial();
+                aesAlg.Key = keyBytes;
+                aesAlg.IV = ivBytes;
 
                 ICryptoTransform decryptor = aesAlg.CreateDecryptor(aesAlg.Key, aesAlg.IV);
 

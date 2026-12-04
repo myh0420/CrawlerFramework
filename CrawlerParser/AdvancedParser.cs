@@ -5,6 +5,7 @@
 namespace CrawlerFramework.CrawlerParser;
 
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 using CrawlerCore.Extractors;
 using CrawlerCore.Metrics;
 using CrawlerEntity.Models;
@@ -18,11 +19,6 @@ using OpenTelemetry.Trace;
 /// </summary>
 public partial class AdvancedParser : IParser, IPlugin
 {
-    /// <summary>
-    /// HTML文档对象，用于解析HTML内容.
-    /// </summary>
-    private readonly HtmlDocument htmlDocument;
-
     /// <summary>
     /// 提取器字典，键为提取器名称，值为提取器实例.
     /// </summary>
@@ -52,7 +48,6 @@ public partial class AdvancedParser : IParser, IPlugin
     /// <param name="metrics">指标服务.</param>
     public AdvancedParser(ILogger<AdvancedParser> logger, IAIHelper? aiHelper = null, CrawlerMetrics? metrics = null)
     {
-        this.htmlDocument = new();
         this.extractors = [];
         this.logger = logger;
         this.aiHelper = aiHelper;
@@ -141,11 +136,27 @@ public partial class AdvancedParser : IParser, IPlugin
             if (downloadResult.ContentType?.StartsWith("text/html") == true)
             {
                 span.SetAttribute("parse.mode", "html");
-                this.htmlDocument.LoadHtml(downloadResult.Content);
+
+                // 每次解析用独立文档实例：字段级共享会让并发解析互相覆盖，实测两个页面拿到了同一份正文
+                var document = TryLoadHtml(downloadResult.Content, out var loadError);
+                if (document == null)
+                {
+                    // HtmlAgilityPack 对个别畸形嵌套会抛 InvalidProgramException（实测词表类页面），
+                    // 这里退化成纯文本提取，保住正文，而不是整页丢弃。
+                    this.logger.LogWarning(
+                        loadError,
+                        "HTML DOM build failed for {Url}, falling back to plain-text extraction",
+                        downloadResult.Url);
+                    span.SetAttribute("parse.fallback", "plain-text");
+                    result.Title = downloadResult.Url;
+                    result.TextContent = ExtractPlainText(downloadResult.Content);
+                    result.ExtractedData["raw"] = result.TextContent;
+                    return result;
+                }
 
                 // 并行执行所有提取器
                 var extractorTasks = this.extractors.Values
-                    .Select(extractor => extractor.ExtractAsync(this.htmlDocument, downloadResult))
+                    .Select(extractor => extractor.ExtractAsync(document, downloadResult))
                     .ToArray();
 
                 var extractorResults = await Task.WhenAll(extractorTasks);
@@ -160,8 +171,8 @@ public partial class AdvancedParser : IParser, IPlugin
                 }
 
                 // 提取标题和文本内容
-                result.Title = this.ExtractTitle();
-                result.TextContent = this.ExtractTextContent();
+                result.Title = ExtractTitle(document);
+                result.TextContent = ExtractTextContent(document);
             }
             else if (downloadResult.ContentType?.StartsWith("text/") == true)
             {
@@ -280,12 +291,62 @@ public partial class AdvancedParser : IParser, IPlugin
     }
 
     /// <summary>
+    /// 构建HTML DOM，失败时重试一次（关闭嵌套标签修正）。
+    /// </summary>
+    /// <param name="html">HTML源码.</param>
+    /// <param name="error">失败时的异常.</param>
+    /// <returns>构建成功的文档，失败时为 null.</returns>
+    private HtmlDocument? TryLoadHtml(string html, out Exception? error)
+    {
+        error = null;
+
+        try
+        {
+            var document = new HtmlDocument();
+            document.LoadHtml(html);
+            return document;
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogDebug(ex, "First HTML load attempt failed, retrying without nested-tag repair");
+            error = ex;
+        }
+
+        try
+        {
+            var document = new HtmlDocument { OptionFixNestedTags = false };
+            document.LoadHtml(html);
+            error = null;
+            return document;
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogDebug(ex, "Second HTML load attempt failed");
+            error = ex;
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 从HTML源码中剥离标签、脚本与样式，得到纯文本.
+    /// </summary>
+    /// <param name="html">HTML源码.</param>
+    /// <returns>纯文本.</returns>
+    private static string ExtractPlainText(string html)
+    {
+        var withoutScripts = Regex.Replace(html, "<(script|style)[^>]*>.*?</\\1>", " ", RegexOptions.Singleline | RegexOptions.IgnoreCase);
+        var withoutTags = Regex.Replace(withoutScripts, "<[^>]+>", " ");
+        return HtmlEntity.DeEntitize(withoutTags).Trim();
+    }
+
+    /// <summary>
     /// 提取HTML文档的标题.
     /// </summary>
+    /// <param name="document">HTML文档.</param>
     /// <returns>标题文本.</returns>
-    private string ExtractTitle()
+    private static string ExtractTitle(HtmlDocument document)
     {
-        return this.htmlDocument.DocumentNode
+        return document.DocumentNode
             .SelectSingleNode("//title")?
             .InnerText?
             .Trim() ?? string.Empty;
@@ -294,12 +355,23 @@ public partial class AdvancedParser : IParser, IPlugin
     /// <summary>
     /// 提取HTML文档的文本内容，移除脚本和样式标签.
     /// </summary>
+    /// <param name="document">HTML文档.</param>
     /// <returns>文本内容.</returns>
-    private string ExtractTextContent()
+    private static string ExtractTextContent(HtmlDocument document)
     {
         // 创建文档副本，避免修改原始文档
-        var documentCopy = new HtmlDocument();
-        documentCopy.LoadHtml(this.htmlDocument.DocumentNode.OuterHtml);
+        var outerHtml = document.DocumentNode.OuterHtml;
+        HtmlDocument documentCopy;
+        try
+        {
+            documentCopy = new HtmlDocument();
+            documentCopy.LoadHtml(outerHtml);
+        }
+        catch (Exception)
+        {
+            // 副本重建同样可能踩到 HtmlAgilityPack 的畸形嵌套问题，退回正则剥离
+            return ExtractPlainText(outerHtml);
+        }
 
         // 移除脚本和样式
         documentCopy.DocumentNode.Descendants()

@@ -54,7 +54,7 @@ public class PrioritySchedulerTests
         // 验证
         Assert.True(result);
         Assert.Equal(1, _priorityScheduler.QueuedCount);
-        Assert.Equal(1, _priorityScheduler.ProcessedCount);
+        Assert.Equal(0, _priorityScheduler.ProcessedCount); // 入队不等于处理完成
         Assert.NotNull(request.TaskId);
         Assert.NotNull(request.QueuedAt);
     }
@@ -87,7 +87,7 @@ public class PrioritySchedulerTests
         // 验证
         Assert.False(result);
         Assert.Equal(1, _priorityScheduler.QueuedCount); // 队列大小不变
-        Assert.Equal(1, _priorityScheduler.ProcessedCount); // 已处理计数不变
+        Assert.Equal(0, _priorityScheduler.ProcessedCount); // 入队不计入完成数
     }
 
     [Fact]
@@ -129,7 +129,7 @@ public class PrioritySchedulerTests
         // 验证
         Assert.Equal(3, addedCount);
         Assert.Equal(3, _priorityScheduler.QueuedCount);
-        Assert.Equal(3, _priorityScheduler.ProcessedCount);
+        Assert.Equal(0, _priorityScheduler.ProcessedCount);
     }
 
     [Fact]
@@ -154,8 +154,209 @@ public class PrioritySchedulerTests
         Assert.NotNull(nextRequest);
         Assert.Equal(request.Url, nextRequest.Url);
         Assert.Equal(0, _priorityScheduler.QueuedCount); // 已从队列中移除
-        Assert.Equal(1, _priorityScheduler.ProcessedCount); // 已处理计数不变
+        Assert.Equal(0, _priorityScheduler.ProcessedCount); // 取出后尚未完成
         Assert.NotNull(nextRequest.StartedAt);
+
+        // 标记完成后计数才 +1
+        await _priorityScheduler.CompleteAsync(nextRequest);
+        Assert.Equal(1, _priorityScheduler.ProcessedCount);
+    }
+
+    [Fact]
+    public async Task StateFilePath_Restart_SkipsAlreadyCompletedUrls()
+    {
+        var snapshotPath = Path.Combine(Path.GetTempPath(), $"crawler-state-{Guid.NewGuid():N}.json");
+
+        try
+        {
+            var first = CreateScheduler(snapshotPath);
+            await first.InitializeAsync();
+
+            var request = new CrawlRequest
+            {
+                Url = "https://example.com/done-page",
+                Depth = 0,
+                Priority = 10,
+            };
+
+            await first.AddUrlAsync(request);
+            var running = await first.GetNextAsync();
+            Assert.NotNull(running);
+            await first.CompleteAsync(running);
+            await first.ShutdownAsync();
+
+            Assert.True(File.Exists(snapshotPath));
+
+            // 重启：同一个 URL 应被识别为已处理，不再入队
+            var second = CreateScheduler(snapshotPath);
+            await second.InitializeAsync();
+
+            var accepted = await second.AddUrlAsync(new CrawlRequest
+            {
+                Url = "https://example.com/done-page",
+                Depth = 0,
+                Priority = 10,
+            });
+
+            Assert.False(accepted);
+            Assert.Equal(1, second.ProcessedCount);
+
+            // 新 URL 仍可正常入队
+            var newAccepted = await second.AddUrlAsync(new CrawlRequest
+            {
+                Url = "https://example.com/fresh-page",
+                Depth = 0,
+                Priority = 10,
+            });
+
+            Assert.True(newAccepted);
+        }
+        finally
+        {
+            if (File.Exists(snapshotPath))
+            {
+                File.Delete(snapshotPath);
+            }
+        }
+    }
+
+    private PriorityScheduler CreateScheduler(string? snapshotPath = null)
+    {
+        return new PriorityScheduler(
+            _mockUrlFilter.Object,
+            _mockDomainDelayManager.Object,
+            _mockLogger.Object)
+        {
+            StateFilePath = snapshotPath,
+        };
+    }
+
+    [Fact]
+    public async Task FailAsync_WithRetryableFalse_GoesToDeadLetterImmediately()
+    {
+        var request = new CrawlRequest
+        {
+            Url = "https://example.com/missing",
+            Depth = 0,
+            Priority = 10,
+            MaxRetries = 3,
+        };
+
+        await _priorityScheduler.AddUrlAsync(request);
+        var running = await _priorityScheduler.GetNextAsync();
+        Assert.NotNull(running);
+
+        var requeued = await _priorityScheduler.FailAsync(running, "HTTP 404", retryable: false);
+
+        Assert.False(requeued);
+        Assert.Equal(0, _priorityScheduler.QueuedCount);
+        Assert.Equal(1, _priorityScheduler.ErrorCount);
+        Assert.Equal(0, request.RetryCount);
+    }
+
+    [Fact]
+    public async Task FailAsync_WithRetryableTrue_StillRequeues()
+    {
+        var request = new CrawlRequest
+        {
+            Url = "https://example.com/timeout",
+            Depth = 0,
+            Priority = 10,
+            MaxRetries = 3,
+        };
+
+        await _priorityScheduler.AddUrlAsync(request);
+        var running = await _priorityScheduler.GetNextAsync();
+        Assert.NotNull(running);
+
+        var requeued = await _priorityScheduler.FailAsync(running, "HTTP 503");
+
+        Assert.True(requeued);
+        Assert.Equal(1, _priorityScheduler.QueuedCount);
+    }
+
+    [Fact]
+    public async Task FailAsync_ShouldRequeueUntilMaxRetries()
+    {
+        // 准备
+        var request = new CrawlRequest
+        {
+            Url = "https://example.com/retry",
+            Depth = 0,
+            Priority = 10,
+            MaxRetries = 1,
+        };
+
+        await _priorityScheduler.AddUrlAsync(request);
+        var running = await _priorityScheduler.GetNextAsync();
+        Assert.NotNull(running);
+
+        // 第一次失败：回队
+        var requeued = await _priorityScheduler.FailAsync(running, "timeout");
+        Assert.True(requeued);
+        Assert.Equal(1, request.RetryCount);
+        Assert.Equal(1, _priorityScheduler.QueuedCount);
+
+        // 第二次失败：达到上限，进入死信
+        var runningAgain = await _priorityScheduler.GetNextAsync();
+        Assert.NotNull(runningAgain);
+        var requeuedAgain = await _priorityScheduler.FailAsync(runningAgain, "timeout");
+        Assert.False(requeuedAgain);
+        Assert.Equal(0, _priorityScheduler.QueuedCount);
+        Assert.Equal(1, _priorityScheduler.ErrorCount);
+
+        // 超过上限后不再接受重复入队
+        var accepted = await _priorityScheduler.AddUrlAsync(new CrawlRequest
+        {
+            Url = "https://example.com/retry",
+            Depth = 0,
+            Priority = 10,
+            MaxRetries = 1,
+        });
+        Assert.False(accepted);
+    }
+
+    [Fact]
+    public async Task AddUrlAsync_DomainCoolingDown_ShouldDelayInsteadOfDrop()
+    {
+        // 准备：域名处于冷却期
+        _mockDomainDelayManager
+            .Setup(d => d.CanProcessAsync(It.IsAny<string>(), It.IsAny<string>()))
+            .ReturnsAsync(false);
+
+        var request = new CrawlRequest
+        {
+            Url = "https://example.com/cooling",
+            Depth = 0,
+            Priority = 10,
+        };
+
+        // 执行：冷却期内仍然接受，只是延后
+        var accepted = await _priorityScheduler.AddUrlAsync(request);
+
+        // 验证
+        Assert.True(accepted);
+        Assert.Equal(1, _priorityScheduler.QueuedCount); // 计入延后队列，未丢弃
+
+        // 尚未到可处理时间，取不到
+        var immediate = await _priorityScheduler.GetNextAsync();
+        Assert.Null(immediate);
+    }
+
+    [Fact]
+    public async Task AddUrlAsync_ShouldPreserveCaseInPathAndQuery()
+    {
+        // 只有 host 大小写不同，应视为同一 URL
+        var first = await _priorityScheduler.AddUrlAsync(new CrawlRequest { Url = "https://Example.COM/Path/A?Id=AbC", Priority = 10 });
+        var duplicate = await _priorityScheduler.AddUrlAsync(new CrawlRequest { Url = "https://example.com/Path/A?Id=AbC", Priority = 10 });
+        Assert.True(first);
+        Assert.False(duplicate);
+
+        // 参数值大小写不同，应视为不同 URL，且原样保留
+        var different = new CrawlRequest { Url = "https://example.com/Path/A?Id=abc", Priority = 10 };
+        var accepted = await _priorityScheduler.AddUrlAsync(different);
+        Assert.True(accepted);
+        Assert.Contains("Id=abc", different.Url);
     }
 
     [Fact]

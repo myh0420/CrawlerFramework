@@ -12,6 +12,7 @@ namespace  CrawlerFramework.CrawlerCore.Robots
     using System.Threading.Tasks;
     using CrawlerFramework.CrawlerInterFaces.Interfaces;
     using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
     /// <summary>
     /// Robots.txt解析器，用于检查URL是否被网站robots.txt规则允许访问.
@@ -51,7 +52,7 @@ namespace  CrawlerFramework.CrawlerCore.Robots
         /// <param name="httpClient">HTTP客户端实例，用于下载robots.txt文件.</param>
         public RobotsTxtParser(ILogger<RobotsTxtParser>? logger = null, HttpClient? httpClient = null)
         {
-            this.logger = logger ?? new Logger<RobotsTxtParser>(new LoggerFactory());
+            this.logger = logger ?? NullLogger<RobotsTxtParser>.Instance;
             this.httpClient = httpClient ?? new HttpClient();
             this.httpClientCreatedInternally = httpClient == null;
         }

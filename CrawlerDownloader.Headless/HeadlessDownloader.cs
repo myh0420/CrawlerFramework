@@ -1,0 +1,233 @@
+// CrawlerDownloader.Headless/HeadlessDownloader.cs
+using System.Diagnostics;
+using CrawlerFramework.CrawlerEntity.Models;
+using CrawlerFramework.CrawlerInterFaces.Interfaces;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Playwright;
+
+namespace CrawlerFramework.CrawlerDownloader.Headless;
+
+/// <summary>
+/// 基于 Playwright 的无头浏览器下载器。
+/// </summary>
+/// <remarks>
+/// <para>作为下载器插件使用：优先级低于 AdvancedDownloader，只有在直连抓取拿不到有效内容时才会被调用。</para>
+/// <para>浏览器实例全局复用，每次请求只新建 Context/Page，避免反复启动浏览器带来的秒级开销。</para>
+/// </remarks>
+public class HeadlessDownloader : IDownloader, IPlugin
+{
+    /// <summary>
+    /// 日志记录器。
+    /// </summary>
+    private readonly ILogger<HeadlessDownloader> logger;
+
+    /// <summary>
+    /// 配置。
+    /// </summary>
+    private readonly HeadlessOptions options;
+
+    /// <summary>
+    /// 页面并发闸门。
+    /// </summary>
+    private readonly SemaphoreSlim pageGate;
+
+    /// <summary>
+    /// Playwright 实例。
+    /// </summary>
+    private IPlaywright? playwright;
+
+    /// <summary>
+    /// 复用的浏览器实例。
+    /// </summary>
+    private IBrowser? browser;
+
+    /// <summary>
+    /// 是否已初始化。
+    /// </summary>
+    private bool initialized;
+
+    /// <summary>
+    /// 初始化 <see cref="HeadlessDownloader"/> 类的新实例（供插件加载器反射创建）。
+    /// </summary>
+    public HeadlessDownloader()
+        : this(null, null)
+    {
+    }
+
+    /// <summary>
+    /// 初始化 <see cref="HeadlessDownloader"/> 类的新实例。
+    /// </summary>
+    /// <param name="logger">日志记录器。</param>
+    /// <param name="options">配置项。</param>
+    public HeadlessDownloader(ILogger<HeadlessDownloader>? logger, HeadlessOptions? options)
+    {
+        this.logger = logger ?? NullLogger<HeadlessDownloader>.Instance;
+        this.options = options ?? new HeadlessOptions();
+        this.pageGate = new SemaphoreSlim(Math.Max(1, this.options.MaxConcurrentPages));
+    }
+
+    /// <inheritdoc/>
+    public string PluginName => "HeadlessDownloader";
+
+    /// <inheritdoc/>
+    public string Version => "1.0.0";
+
+    /// <inheritdoc/>
+    public string Description => "基于 Playwright 的动态页面渲染下载器，作为直连抓取失败后的兜底";
+
+    /// <inheritdoc/>
+    public PluginType PluginType => PluginType.Downloader;
+
+    /// <inheritdoc/>
+    public string Author => "CrawlerFramework";
+
+    /// <inheritdoc/>
+    public Type EntryPointType => typeof(HeadlessDownloader);
+
+    /// <summary>
+    /// 插件优先级：低于 AdvancedDownloader(10)，保证直连优先、浏览器兜底。
+    /// </summary>
+    public int Priority => 5;
+
+    /// <inheritdoc/>
+    public int ConcurrentRequests { get; set; } = 2;
+
+    /// <inheritdoc/>
+    public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <inheritdoc/>
+    public async Task InitializeAsync()
+    {
+        if (this.initialized)
+        {
+            return;
+        }
+
+        this.playwright = await Playwright.CreateAsync();
+        this.browser = await this.playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+        {
+            Headless = this.options.Headless,
+            Args = this.options.LaunchArgs,
+        });
+
+        this.initialized = true;
+        this.logger.LogInformation(
+            "HeadlessDownloader initialized (headless: {Headless}, maxConcurrentPages: {Concurrency})",
+            this.options.Headless,
+            this.options.MaxConcurrentPages);
+    }
+
+    /// <inheritdoc/>
+    public async Task<DownloadResult> DownloadAsync(CrawlRequest request)
+    {
+        if (!this.initialized || this.browser == null)
+        {
+            throw new InvalidOperationException("HeadlessDownloader 尚未初始化，请先调用 InitializeAsync()。");
+        }
+
+        var cancellationToken = request.CancellationToken ?? CancellationToken.None;
+        var stopwatch = Stopwatch.StartNew();
+        await this.pageGate.WaitAsync(cancellationToken);
+
+        try
+        {
+            await using var context = await this.browser.NewContextAsync(new BrowserNewContextOptions
+            {
+                UserAgent = string.IsNullOrWhiteSpace(this.options.UserAgent) ? null : this.options.UserAgent,
+                Locale = this.options.Locale,
+            });
+
+            if (this.options.BlockHeavyResources)
+            {
+                await context.RouteAsync("**/*", route =>
+                {
+                    var resourceType = route.Request.ResourceType;
+                    var shouldBlock = resourceType is "image" or "media" or "font";
+                    return shouldBlock ? route.AbortAsync() : route.ContinueAsync();
+                });
+            }
+
+            var page = await context.NewPageAsync();
+            page.SetDefaultTimeout((float)this.options.NavigationTimeout.TotalMilliseconds);
+
+            var response = await page.GotoAsync(request.Url, new PageGotoOptions
+            {
+                WaitUntil = WaitUntilState.DOMContentLoaded,
+                Timeout = (float)this.options.NavigationTimeout.TotalMilliseconds,
+            });
+
+            // 等待异步渲染完成；长轮询页面不会进入 idle，超时后继续取当前 DOM
+            try
+            {
+                await page.WaitForLoadStateAsync(LoadState.NetworkIdle, new PageWaitForLoadStateOptions
+                {
+                    Timeout = (float)this.options.NetworkIdleTimeout.TotalMilliseconds,
+                });
+            }
+            catch (PlaywrightException)
+            {
+                this.logger.LogDebug("NetworkIdle 超时，使用当前 DOM 继续: {Url}", request.Url);
+            }
+
+            var html = await page.ContentAsync();
+            stopwatch.Stop();
+
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (response != null)
+            {
+                foreach (var header in response.Headers)
+                {
+                    headers[header.Key] = header.Value;
+                }
+            }
+
+            return new DownloadResult
+            {
+                Url = request.Url,
+                Content = html,
+                RawData = System.Text.Encoding.UTF8.GetBytes(html),
+                ContentType = headers.TryGetValue("content-type", out var contentType) ? contentType : "text/html",
+                StatusCode = response?.Status ?? 0,
+                DownloadTimeMs = stopwatch.ElapsedMilliseconds,
+                Headers = headers,
+                IsSuccess = response?.Ok ?? false,
+                RequestId = request.RequestId,
+            };
+        }
+        catch (Exception ex)
+        {
+            stopwatch.Stop();
+            this.logger.LogError(ex, "Headless render failed for {Url}", request.Url);
+
+            return new DownloadResult
+            {
+                Url = request.Url,
+                StatusCode = 0,
+                DownloadTimeMs = stopwatch.ElapsedMilliseconds,
+                IsSuccess = false,
+                ErrorType = "HeadlessRender",
+                ErrorMessage = ex.Message,
+                RequestId = request.RequestId,
+            };
+        }
+        finally
+        {
+            this.pageGate.Release();
+        }
+    }
+
+    /// <inheritdoc/>
+    public async Task ShutdownAsync()
+    {
+        if (this.browser != null)
+        {
+            await this.browser.CloseAsync();
+            this.browser = null;
+        }
+
+        this.playwright?.Dispose();
+        this.playwright = null;
+        this.initialized = false;
+    }
+}
