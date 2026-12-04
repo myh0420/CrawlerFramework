@@ -7,6 +7,7 @@ namespace CrawlerFramework.CrawlerStorage;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using CrawlerFramework.CrawlerEntity.Configuration;
 using CrawlerFramework.CrawlerEntity.Models;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
 using Microsoft.Extensions.Logging;
@@ -52,7 +53,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
     /// <param name="logger">日志记录器.</param>
     public FileSystemStorage(string? baseDirectory, ILogger<FileSystemStorage>? logger)
     {
-        this.baseDirectory = baseDirectory ?? "crawler_data";
+        this.baseDirectory = baseDirectory ?? CrawlerDefaults.FileSystemDirectory;
         this.contentDirectory = Path.Combine(this.baseDirectory, "content");
         this.metadataDirectory = Path.Combine(this.baseDirectory, "metadata");
         this.logger = logger ?? NullLogger<FileSystemStorage>.Instance;

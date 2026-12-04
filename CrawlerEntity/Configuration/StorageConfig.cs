@@ -21,7 +21,7 @@ namespace CrawlerFramework.CrawlerEntity.Configuration
         /// <summary>
         /// Gets or sets 文件系统存储路径，当Type为FileSystem时有效.
         /// </summary>
-        public string FileSystemPath { get; set; } = "crawler_data";
+        public string FileSystemPath { get; set; } = CrawlerDefaults.FileSystemDirectory;
 
         /// <summary>
         /// Gets or sets 数据库连接字符串，当Type为Database时有效.

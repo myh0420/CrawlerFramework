@@ -233,7 +233,7 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
         public static IServiceCollection AddStorageProvider(this IServiceCollection services, string? databasePath = null)
         {
             // 默认使用文件系统存储，避免在注册时依赖配置服务
-            return services.AddFileSystemStorage(databasePath ?? "crawler_data");
+            return services.AddFileSystemStorage(databasePath ?? CrawlerDefaults.FileSystemDirectory);
         }
 
         /// <summary>

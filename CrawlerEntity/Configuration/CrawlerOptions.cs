@@ -36,7 +36,7 @@ namespace  CrawlerFramework.CrawlerEntity.Configuration
         /// <summary>
         /// 基础目录，用于文件系统存储
         /// </summary>
-        public string BaseDirectory { get; set; } = "crawler_data";
+        public string BaseDirectory { get; set; } = CrawlerDefaults.FileSystemDirectory;
     }
 
     /// <summary>

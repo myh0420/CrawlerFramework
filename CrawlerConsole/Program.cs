@@ -168,7 +168,7 @@ namespace CrawlerFramework.CrawlerConsole
 
             if (string.Equals(storageType, "SQLite", StringComparison.OrdinalIgnoreCase))
             {
-                services.AddSQLiteStorage(Environment.GetEnvironmentVariable("CRAWLER_SQLITE_PATH") ?? "crawler_data.db");
+                services.AddSQLiteStorage(Environment.GetEnvironmentVariable("CRAWLER_SQLITE_PATH") ?? CrawlerDefaults.SqliteDatabasePath);
             }
             else if (string.Equals(storageType, "MySQL", StringComparison.OrdinalIgnoreCase))
             {
@@ -180,7 +180,7 @@ namespace CrawlerFramework.CrawlerConsole
             }
             else
             {
-                services.AddFileSystemStorage(Environment.GetEnvironmentVariable("CRAWLER_FS_PATH") ?? "crawler_data");
+                services.AddFileSystemStorage(Environment.GetEnvironmentVariable("CRAWLER_FS_PATH") ?? CrawlerDefaults.FileSystemDirectory);
             }
 
             // 配置下载器
