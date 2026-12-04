@@ -157,92 +157,9 @@ using Microsoft.Extensions.Logging.Abstractions;
 
             try
             {
-                // 批量保存爬取结果
-                var tasks = new List<Task>();
-
-                foreach (var result in results)
-                {
-                    // 保存主结果
-                    tasks.Add(this.crawlResultsCollection.ReplaceOneAsync(
-                        Builders<CrawlResult>.Filter.Eq(cr => cr.Request.Url, result.Request.Url),
-                        result,
-                        new ReplaceOptions { IsUpsert = true }));
-
-                    // 保存提取的数据
-                    if (result.ParseResult?.ExtractedData != null)
-                    {
-                        // 删除旧数据
-                        tasks.Add(this.extractedDataCollection.DeleteManyAsync(ed => ed.Url == result.Request.Url));
-
-                        // 添加新数据
-                        foreach (var data in result.ParseResult.ExtractedData)
-                        {
-                            var extractedData = new ExtractedData
-                            {
-                                Url = result.Request.Url,
-                                DataKey = data.Key,
-                                DataValue = data.Value?.ToString() ?? string.Empty,
-                                DataType = data.Value?.GetType().Name ?? "String",
-                            };
-                            tasks.Add(this.extractedDataCollection.InsertOneAsync(extractedData));
-                        }
-                    }
-
-                    // 保存链接
-                    if (result.ParseResult?.Links != null)
-                    {
-                        // 删除旧链接
-                        tasks.Add(this.linksCollection.DeleteManyAsync(l => l.SourceUrl == result.Request.Url));
-
-                        // 添加新链接
-                        foreach (var link in result.ParseResult.Links)
-                        {
-                            var linkDocument = new Link
-                            {
-                                SourceUrl = result.Request.Url,
-                                TargetUrl = link,
-                                LinkText = string.Empty,
-                            };
-                            tasks.Add(this.linksCollection.InsertOneAsync(linkDocument));
-                        }
-                    }
-
-                    // 保存图片
-                    if (result.ParseResult?.Images != null)
-                    {
-                        // 删除旧图片
-                        tasks.Add(this.imagesCollection.DeleteManyAsync(i => i.Url == result.Request.Url));
-
-                        // 添加新图片
-                        foreach (var imageUrl in result.ParseResult.Images)
-                        {
-                            var imageDocument = new Image
-                            {
-                                Url = result.Request.Url,
-                                ImageUrl = imageUrl,
-                                AltText = string.Empty,
-                            };
-                            tasks.Add(this.imagesCollection.InsertOneAsync(imageDocument));
-                        }
-                    }
-
-                    // 保存URL状态
-                    var urlState = new UrlState
-                    {
-                        Url = result.Request.Url,
-                        DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
-                        ProcessedAt = result.ProcessedAt,
-                        StatusCode = result.DownloadResult.StatusCode,
-                        ContentLength = result.DownloadResult.RawData?.Length ?? 0,
-                        ContentType = result.DownloadResult.ContentType,
-                        DownloadTime = TimeSpan.FromMilliseconds(result.DownloadResult.DownloadTimeMs),
-                        ErrorMessage = result.DownloadResult.ErrorMessage ?? string.Empty,
-                    };
-                    tasks.Add(this.urlStatesCollection.ReplaceOneAsync(
-                        Builders<UrlState>.Filter.Eq(us => us.Url, urlState.Url),
-                        urlState,
-                        new ReplaceOptions { IsUpsert = true }));
-                }
+                // 每个结果内部按"先删后插"顺序执行：原来删除和插入被塞进同一个 Task.WhenAll 并发跑，
+                // 删除可能在插入之后落地，把刚写入的链接/图片/提取数据一起删掉。
+                var tasks = results.Select(this.SaveResultAsync).ToList();
 
                 // 等待所有任务完成
                 await Task.WhenAll(tasks);
@@ -253,6 +170,99 @@ using Microsoft.Extensions.Logging.Abstractions;
                 this.logger.LogError(ex, "Failed to batch save crawl results");
                 throw;
             }
+        }
+
+        /// <summary>
+        /// 保存单个爬取结果：主记录 upsert 之后，按"先删后插"的顺序重建子集合数据.
+        /// </summary>
+        /// <param name="result">爬取结果.</param>
+        /// <returns>任务.</returns>
+        private async Task SaveResultAsync(CrawlResult result)
+        {
+            // 保存主结果
+            await this.crawlResultsCollection.ReplaceOneAsync(
+                Builders<CrawlResult>.Filter.Eq(cr => cr.Request.Url, result.Request.Url),
+                result,
+                new ReplaceOptions { IsUpsert = true });
+
+            // 保存提取的数据
+            if (result.ParseResult?.ExtractedData != null)
+            {
+                await this.extractedDataCollection.DeleteManyAsync(ed => ed.Url == result.Request.Url);
+
+                var documents = result.ParseResult.ExtractedData
+                    .Select(data => new ExtractedData
+                    {
+                        Url = result.Request.Url,
+                        DataKey = data.Key,
+                        DataValue = data.Value?.ToString() ?? string.Empty,
+                        DataType = data.Value?.GetType().Name ?? "String",
+                    })
+                    .ToList();
+
+                if (documents.Count > 0)
+                {
+                    await this.extractedDataCollection.InsertManyAsync(documents);
+                }
+            }
+
+            // 保存链接
+            if (result.ParseResult?.Links != null)
+            {
+                await this.linksCollection.DeleteManyAsync(l => l.SourceUrl == result.Request.Url);
+
+                var documents = result.ParseResult.Links
+                    .Select(link => new Link
+                    {
+                        SourceUrl = result.Request.Url,
+                        TargetUrl = link,
+                        LinkText = string.Empty,
+                    })
+                    .ToList();
+
+                if (documents.Count > 0)
+                {
+                    await this.linksCollection.InsertManyAsync(documents);
+                }
+            }
+
+            // 保存图片
+            if (result.ParseResult?.Images != null)
+            {
+                await this.imagesCollection.DeleteManyAsync(i => i.Url == result.Request.Url);
+
+                var documents = result.ParseResult.Images
+                    .Select(imageUrl => new Image
+                    {
+                        Url = result.Request.Url,
+                        ImageUrl = imageUrl,
+                        AltText = string.Empty,
+                    })
+                    .ToList();
+
+                if (documents.Count > 0)
+                {
+                    await this.imagesCollection.InsertManyAsync(documents);
+                }
+            }
+
+            // 保存URL状态
+            var urlState = new UrlState
+            {
+                Url = result.Request.Url,
+                DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
+                ProcessedAt = result.ProcessedAt,
+                StatusCode = result.DownloadResult.StatusCode,
+                ContentLength = result.DownloadResult.RawData?.Length ?? 0,
+                ContentType = result.DownloadResult.ContentType,
+                DownloadTime = TimeSpan.FromMilliseconds(result.DownloadResult.DownloadTimeMs),
+                ErrorMessage = result.DownloadResult.ErrorMessage ?? string.Empty,
+            };
+
+            await this.urlStatesCollection.ReplaceOneAsync(
+                Builders<UrlState>.Filter.Eq(us => us.Url, urlState.Url),
+                urlState,
+                new ReplaceOptions { IsUpsert = true });
         }
 
         /// <summary>
