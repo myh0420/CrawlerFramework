@@ -548,6 +548,19 @@ namespace CrawlerFramework.CrawlerDownloader
                     }
                     else
                     {
+                        // 4xx 中的确定性失败（404/410 等）重试不会改变结果，直接返回省掉两轮空转
+                        if (HttpStatusPolicy.IsPermanentFailure(result.StatusCode))
+                        {
+                            this.logger.LogWarning(
+                                "Permanent HTTP {Status} for {Url}, skip remaining retries (attempt {Attempt})",
+                                result.StatusCode,
+                                request.Url,
+                                retryCount + 1);
+
+                            this.metrics?.RecordUrlFailed(new Uri(request.Url).Host, $"http_{result.StatusCode}");
+                            return result;
+                        }
+
                         // 下载失败，使用重试策略
                         lastException = new DownloadException(request.Url, result.ErrorMessage, result.StatusCode);
                     }

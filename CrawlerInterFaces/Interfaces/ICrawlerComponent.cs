@@ -89,8 +89,9 @@ public interface IScheduler : ICrawlerComponent
     /// </summary>
     /// <param name="request">处理失败的请求</param>
     /// <param name="reason">失败原因</param>
+    /// <param name="retryable">是否允许重试；确定性失败（如 HTTP 404）传 false 直接进死信</param>
     /// <returns>是否已重新入队等待重试</returns>
-    Task<bool> FailAsync(CrawlRequest request, string reason);
+    Task<bool> FailAsync(CrawlRequest request, string reason, bool retryable = true);
     /// <summary>
     /// 等待队列中的请求数量
     /// </summary>

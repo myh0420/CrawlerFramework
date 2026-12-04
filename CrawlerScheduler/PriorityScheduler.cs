@@ -459,11 +459,24 @@ public class PriorityScheduler : IScheduler
     /// </summary>
     /// <param name="request">失败的请求</param>
     /// <param name="reason">失败原因</param>
+    /// <param name="retryable">是否允许重试</param>
     /// <returns>是否已重新入队</returns>
-    public Task<bool> FailAsync(CrawlRequest request, string reason)
+    public Task<bool> FailAsync(CrawlRequest request, string reason, bool retryable = true)
     {
         if (request == null || string.IsNullOrEmpty(request.Url))
         {
+            return Task.FromResult(false);
+        }
+
+        if (!retryable)
+        {
+            // 确定性失败（404/410 等）重试也不会有不同结果，直接进死信
+            _urlStates[request.Url] = UrlState.Failed;
+            Interlocked.Increment(ref _errorCount);
+            _logger.LogWarning(
+                "URL failed permanently (non-retryable): {Url}, reason: {Reason}",
+                request.Url,
+                reason);
             return Task.FromResult(false);
         }
 

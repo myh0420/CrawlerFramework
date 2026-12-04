@@ -1092,6 +1092,23 @@ public class CrawlerEngine : IDisposable, IAsyncDisposable
                 return;
             }
 
+            // 下载失败的结果不该继续交给解析器：错误页会被当成正文入库
+            if (!downloadResult.IsSuccess)
+            {
+                var retryable = !HttpStatusPolicy.IsPermanentFailure(downloadResult.StatusCode);
+                this.logger.LogWarning(
+                    "Download failed for {Url} with HTTP {Status} (retryable: {Retryable})",
+                    request.Url,
+                    downloadResult.StatusCode,
+                    retryable);
+                this.metrics?.RecordUrlFailed(request.Url);
+                await this.scheduler.FailAsync(
+                    request,
+                    $"HTTP {downloadResult.StatusCode}: {downloadResult.ErrorMessage}",
+                    retryable);
+                return;
+            }
+
             // 记录域名性能数据用于动态调整任务优先级
             try
             {

@@ -163,6 +163,50 @@ public class PrioritySchedulerTests
     }
 
     [Fact]
+    public async Task FailAsync_WithRetryableFalse_GoesToDeadLetterImmediately()
+    {
+        var request = new CrawlRequest
+        {
+            Url = "https://example.com/missing",
+            Depth = 0,
+            Priority = 10,
+            MaxRetries = 3,
+        };
+
+        await _priorityScheduler.AddUrlAsync(request);
+        var running = await _priorityScheduler.GetNextAsync();
+        Assert.NotNull(running);
+
+        var requeued = await _priorityScheduler.FailAsync(running, "HTTP 404", retryable: false);
+
+        Assert.False(requeued);
+        Assert.Equal(0, _priorityScheduler.QueuedCount);
+        Assert.Equal(1, _priorityScheduler.ErrorCount);
+        Assert.Equal(0, request.RetryCount);
+    }
+
+    [Fact]
+    public async Task FailAsync_WithRetryableTrue_StillRequeues()
+    {
+        var request = new CrawlRequest
+        {
+            Url = "https://example.com/timeout",
+            Depth = 0,
+            Priority = 10,
+            MaxRetries = 3,
+        };
+
+        await _priorityScheduler.AddUrlAsync(request);
+        var running = await _priorityScheduler.GetNextAsync();
+        Assert.NotNull(running);
+
+        var requeued = await _priorityScheduler.FailAsync(running, "HTTP 503");
+
+        Assert.True(requeued);
+        Assert.Equal(1, _priorityScheduler.QueuedCount);
+    }
+
+    [Fact]
     public async Task FailAsync_ShouldRequeueUntilMaxRetries()
     {
         // 准备

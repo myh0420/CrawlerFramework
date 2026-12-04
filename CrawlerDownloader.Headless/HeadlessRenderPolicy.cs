@@ -50,14 +50,6 @@ public static class HeadlessRenderPolicy
     ];
 
     /// <summary>
-    /// 这些状态码表示资源本身不存在或请求不合法，用浏览器重放也不会变好，直接放弃渲染。
-    /// </summary>
-    /// <remarks>
-    /// 401/403/429 不在其中：它们通常是反爬或限流造成的拦截，真实浏览器往往能通过，值得重试。
-    /// </remarks>
-    private static readonly HashSet<int> NonRenderableStatusCodes = [400, 404, 405, 410, 422];
-
-    /// <summary>
     /// 判断是否需要用无头浏览器重新渲染。
     /// </summary>
     /// <param name="httpResult">HTTP 直连抓取结果；为 null 表示未抓到。</param>
@@ -71,7 +63,7 @@ public static class HeadlessRenderPolicy
         }
 
         // 404/410 这类状态码说明资源不在，渲染只会白烧一次浏览器
-        if (httpResult.StatusCode > 0 && NonRenderableStatusCodes.Contains(httpResult.StatusCode))
+        if (HttpStatusPolicy.IsPermanentFailure(httpResult.StatusCode))
         {
             return false;
         }
