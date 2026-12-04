@@ -147,6 +147,41 @@ using Microsoft.Extensions.Logging.Abstractions;
                     this.connection,
                     transaction);
 
+                // 准备参数：SQL Server 式占位符必须显式声明，否则参数集合为空，索引器取值直接抛 ArgumentOutOfRange
+                crawlResultsCommand.Parameters.Add("@Url", DbType.String);
+                crawlResultsCommand.Parameters.Add("@Content", DbType.String);
+                crawlResultsCommand.Parameters.Add("@RawData", DbType.Binary);
+                crawlResultsCommand.Parameters.Add("@ContentType", DbType.String);
+                crawlResultsCommand.Parameters.Add("@StatusCode", DbType.Int32);
+                crawlResultsCommand.Parameters.Add("@DownloadTimeMs", DbType.Int64);
+                crawlResultsCommand.Parameters.Add("@Depth", DbType.Int32);
+                crawlResultsCommand.Parameters.Add("@Referrer", DbType.String);
+                crawlResultsCommand.Parameters.Add("@Title", DbType.String);
+                crawlResultsCommand.Parameters.Add("@TextContent", DbType.String);
+                crawlResultsCommand.Parameters.Add("@ErrorMessage", DbType.String);
+                crawlResultsCommand.Parameters.Add("@IsSuccess", DbType.Int32);
+
+                extractedDataCommand.Parameters.Add("@Url", DbType.String);
+                extractedDataCommand.Parameters.Add("@Key", DbType.String);
+                extractedDataCommand.Parameters.Add("@Value", DbType.String);
+                extractedDataCommand.Parameters.Add("@Type", DbType.String);
+
+                linksCommand.Parameters.Add("@SourceUrl", DbType.String);
+                linksCommand.Parameters.Add("@TargetUrl", DbType.String);
+
+                imagesCommand.Parameters.Add("@Url", DbType.String);
+                imagesCommand.Parameters.Add("@ImageUrl", DbType.String);
+
+                urlStatesCommand.Parameters.Add("@Url", DbType.String);
+                urlStatesCommand.Parameters.Add("@DiscoveredAt", DbType.DateTime);
+                urlStatesCommand.Parameters.Add("@ProcessedAt", DbType.DateTime);
+                urlStatesCommand.Parameters.Add("@StatusCode", DbType.Int32);
+                urlStatesCommand.Parameters.Add("@ContentLength", DbType.Int64);
+                urlStatesCommand.Parameters.Add("@ContentType", DbType.String);
+                urlStatesCommand.Parameters.Add("@DownloadTimeMs", DbType.Double);
+                urlStatesCommand.Parameters.Add("@ErrorMessage", DbType.String);
+                urlStatesCommand.Parameters.Add("@RetryCount", DbType.Int32);
+
                 // 准备参数
                 var crawlResultsParams = new SQLiteParameterCollectionWrapper(crawlResultsCommand.Parameters);
                 var extractedDataParams = new SQLiteParameterCollectionWrapper(extractedDataCommand.Parameters);
