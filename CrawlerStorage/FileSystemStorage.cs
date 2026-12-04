@@ -438,6 +438,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
             long totalDownloadTime = 0;
             int successCount = 0;
             int errorCount = 0;
+            int analyzedCount = 0;
             var domainStats = new Dictionary<string, DomainStatistics>();
 
             foreach (var file in contentFiles.Take(1000)) // 限制分析的文件数量以避免性能问题
@@ -445,12 +446,14 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                 try
                 {
                     var content = await File.ReadAllTextAsync(file);
-                    var contentInfo = JsonConvert.DeserializeObject<dynamic>(content);
+                    var contentInfo = JsonConvert.DeserializeObject<ContentFile>(content);
 
-                    if (contentInfo?.Metadata != null)
+                    if (contentInfo != null)
                     {
+                        analyzedCount++;
+
                         // 获取状态码
-                        int statusCode = contentInfo.Metadata.StatusCode ?? 0;
+                        int statusCode = contentInfo.Metadata.StatusCode;
                         bool isSuccess = statusCode >= 200 && statusCode < 400;
 
                         if (isSuccess)
@@ -463,14 +466,14 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                         }
 
                         // 累计下载大小和时间
-                        long contentLength = contentInfo.Metadata.ContentLength ?? 0;
-                        long downloadTime = contentInfo.Metadata.DownloadTimeMs ?? 0;
+                        long contentLength = contentInfo.Metadata.ContentLength;
+                        long downloadTime = contentInfo.Metadata.DownloadTimeMs;
 
                         totalDownloadSize += contentLength;
                         totalDownloadTime += downloadTime;
 
                         // 域名统计
-                        string url = contentInfo?.Url?.ToString() ?? string.Empty;
+                        string url = contentInfo.Url ?? string.Empty;
                         if (!string.IsNullOrEmpty(url))
                         {
                             var domain = GetDomainFromUrl(url);
@@ -508,7 +511,8 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
             stats.SuccessCount = successCount;
             stats.ErrorCount = errorCount;
             stats.TotalDownloadSize = totalDownloadSize;
-            stats.AverageDownloadTimeMs = contentFiles.Length > 0 ? (double)totalDownloadTime / contentFiles.Length : 0;
+            // 分母应是真正分析过的文件数：原来除以全部文件数，文件超过 1000 个时平均值被稀释
+            stats.AverageDownloadTimeMs = analyzedCount > 0 ? (double)totalDownloadTime / analyzedCount : 0;
             stats.DomainStats = domainStats;
             stats.LastUpdateTime = DateTime.UtcNow;
 

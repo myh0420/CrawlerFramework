@@ -99,6 +99,23 @@ public sealed class FileSystemStorageTests : IAsyncLifetime
         Assert.Null(await this.storage.GetUrlStateAsync("https://example.com/gone"));
     }
 
+    [Fact]
+    public async Task GetStatisticsAsync_CountsAnalyzedFilesAverage()
+    {
+        await this.storage.BatchSaveAsync([
+            BuildResult("https://example.com/st1"),
+            BuildResult("https://example.com/st2"),
+        ]);
+
+        var stats = await this.storage.GetStatisticsAsync();
+
+        Assert.Equal(2L, stats.TotalUrlsProcessed);
+        Assert.Equal(2L, stats.SuccessCount);
+        Assert.Equal(0L, stats.ErrorCount);
+        Assert.Equal(5d, stats.AverageDownloadTimeMs, 3);
+        Assert.Contains("example.com", stats.DomainStats.Keys);
+    }
+
     private int CountContentFiles()
     {
         var dir = Path.Combine(this.root, "content");

@@ -189,6 +189,14 @@ using Microsoft.Extensions.Logging.Abstractions;
                 var imagesParams = new SQLiteParameterCollectionWrapper(imagesCommand.Parameters);
                 var urlStatesParams = new SQLiteParameterCollectionWrapper(urlStatesCommand.Parameters);
 
+                // 子表清理命令在循环外只建一次：原来每条结果都 new 三个 SQLiteCommand
+                var deleteExtractedDataCommand = new SQLiteCommand("DELETE FROM ExtractedData WHERE Url = @Url", this.connection, transaction);
+                deleteExtractedDataCommand.Parameters.Add("@Url", DbType.String);
+                var deleteLinksCommand = new SQLiteCommand("DELETE FROM Links WHERE SourceUrl = @SourceUrl", this.connection, transaction);
+                deleteLinksCommand.Parameters.Add("@SourceUrl", DbType.String);
+                var deleteImagesCommand = new SQLiteCommand("DELETE FROM Images WHERE Url = @Url", this.connection, transaction);
+                deleteImagesCommand.Parameters.Add("@Url", DbType.String);
+
                 foreach (var result in results)
                 {
                     // 插入CrawlResults
@@ -210,8 +218,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                     if (result.ParseResult?.ExtractedData != null)
                     {
                         // 先删除旧数据
-                        var deleteExtractedDataCommand = new SQLiteCommand("DELETE FROM ExtractedData WHERE Url = @Url", this.connection, transaction);
-                        deleteExtractedDataCommand.Parameters.AddWithValue("@Url", result.Request.Url);
+                        deleteExtractedDataCommand.Parameters["@Url"].Value = result.Request.Url;
                         await deleteExtractedDataCommand.ExecuteNonQueryAsync();
 
                         foreach (var data in result.ParseResult.ExtractedData)
@@ -228,8 +235,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                     if (result.ParseResult?.Links != null)
                     {
                         // 先删除旧数据
-                        var deleteLinksCommand = new SQLiteCommand("DELETE FROM Links WHERE SourceUrl = @SourceUrl", this.connection, transaction);
-                        deleteLinksCommand.Parameters.AddWithValue("@SourceUrl", result.Request.Url);
+                        deleteLinksCommand.Parameters["@SourceUrl"].Value = result.Request.Url;
                         await deleteLinksCommand.ExecuteNonQueryAsync();
 
                         foreach (var link in result.ParseResult.Links)
@@ -244,8 +250,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                     if (result.ParseResult?.Images != null)
                     {
                         // 先删除旧数据
-                        var deleteImagesCommand = new SQLiteCommand("DELETE FROM Images WHERE Url = @Url", this.connection, transaction);
-                        deleteImagesCommand.Parameters.AddWithValue("@Url", result.Request.Url);
+                        deleteImagesCommand.Parameters["@Url"].Value = result.Request.Url;
                         await deleteImagesCommand.ExecuteNonQueryAsync();
 
                         foreach (var imageUrl in result.ParseResult.Images)

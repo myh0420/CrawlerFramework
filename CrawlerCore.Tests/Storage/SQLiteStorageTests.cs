@@ -101,7 +101,60 @@ public sealed class SQLiteStorageTests : IAsyncLifetime
         Assert.Equal(0L, await ReadScalarAsync<long>("SELECT COUNT(*) FROM CrawlResults"));
     }
 
-    private static CrawlResult BuildResult(string url, DateTime? queuedAt, DateTime? processedAt = null)
+    [Fact]
+    public async Task GetByUrlAsync_RoundTripsSavedResult()
+    {
+        await this.storage.SaveAsync(BuildResult("https://example.com/rt"));
+
+        var loaded = await this.storage.GetByUrlAsync("https://example.com/rt");
+
+        Assert.NotNull(loaded);
+        Assert.Equal("https://example.com/rt", loaded!.Request.Url);
+        Assert.Equal(200, loaded.DownloadResult.StatusCode);
+    }
+
+    [Fact]
+    public async Task GetByDomainAsync_FiltersByHost()
+    {
+        await this.storage.BatchSaveAsync([
+            BuildResult("https://a.example.com/1"),
+            BuildResult("https://b.other.org/2"),
+        ]);
+
+        var results = (await this.storage.GetByDomainAsync("example.com")).ToList();
+
+        Assert.Single(results);
+        Assert.Contains("example.com", results[0].Request.Url, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GetStatisticsAsync_CountsSavedResults()
+    {
+        await this.storage.BatchSaveAsync([
+            BuildResult("https://example.com/s1"),
+            BuildResult("https://example.com/s2"),
+        ]);
+
+        var stats = await this.storage.GetStatisticsAsync();
+
+        Assert.Equal(2L, stats.TotalUrlsProcessed);
+        Assert.Equal(2L, stats.SuccessCount);
+        Assert.Equal(0L, stats.ErrorCount);
+    }
+
+    [Fact]
+    public async Task DeleteAsync_RemovesContentAndState()
+    {
+        await this.storage.SaveAsync(BuildResult("https://example.com/del"));
+
+        var deleted = await this.storage.DeleteAsync("https://example.com/del");
+
+        Assert.True(deleted);
+        Assert.Null(await this.storage.GetByUrlAsync("https://example.com/del"));
+        Assert.Equal(0L, await this.storage.GetTotalCountAsync());
+    }
+
+    private static CrawlResult BuildResult(string url, DateTime? queuedAt = null, DateTime? processedAt = null)
     {
         var processed = processedAt ?? new DateTime(2026, 1, 2, 3, 5, 0, DateTimeKind.Utc);
         return new CrawlResult
