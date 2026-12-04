@@ -711,6 +711,31 @@ string jsonData = parseResult.ExtractedData["json"] as string; // JSON数据
 
 **注**：AI辅助解析功能目前处于计划阶段，尚未实现。
 
+### 运行时数据目录
+
+文件系统存储、SQLite 数据库的默认位置不再是当前工作目录下的 `crawler_data`，而是：
+
+- Windows：`%LOCALAPPDATA%\CrawlerFramework\`
+- Linux / macOS：`~/.local/share/CrawlerFramework/`（由 `Environment.SpecialFolder.LocalApplicationData` 决定）
+
+原因是相对路径的默认值会让"在仓库目录里跑一次"直接产生一堆运行时状态文件，历史上这些文件曾被 git 跟踪。需要固定到别处时用环境变量覆盖，无需改代码：
+
+```bash
+setx CRAWLER_DATA_DIR "D:\crawler-data"
+```
+
+`CrawlerDefaults.DataDirectory` / `SqliteDatabasePath` / `FileSystemDirectory` 可直接在代码里引用；显式传入路径的调用（如 `AddFileSystemStorage("my_dir")`）不受影响。
+
+示例程序 `CrawlerConsole` 还读取以下环境变量：
+
+| 变量 | 作用 |
+| --- | --- |
+| `CRAWLER_STORAGE` | 存储后端：`FileSystem`（默认）/ `SQLite` / `MySQL` / `MongoDB` |
+| `CRAWLER_MYSQL_CONN` | MySQL 连接串；`CRAWLER_STORAGE=MySQL` 时必填，缺省会打印警告并回退到文件存储 |
+| `CRAWLER_SQLITE_PATH` | SQLite 文件路径，默认数据目录下的 `crawler_data.db` |
+| `CRAWLER_MONGO_URL` | MongoDB 连接串，默认 `mongodb://localhost:27017` |
+| `CRAWLER_FS_PATH` | 文件存储根目录，默认数据目录下的 `crawler_data` |
+
 ### 敏感配置加密
 
 配置文件中的代理地址等敏感字段由 `AesSecurityService` 加密保存。自本版本起**不再内置默认密钥**，启用加密前必须提供密钥，否则首次加解密会抛出 `InvalidOperationException`：
