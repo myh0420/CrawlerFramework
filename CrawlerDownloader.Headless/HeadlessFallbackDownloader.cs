@@ -1,0 +1,121 @@
+// CrawlerDownloader.Headless/HeadlessFallbackDownloader.cs
+using CrawlerFramework.CrawlerEntity.Models;
+using CrawlerFramework.CrawlerInterFaces.Interfaces;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace CrawlerFramework.CrawlerDownloader.Headless;
+
+/// <summary>
+/// 直连优先、浏览器兜底的下载器装饰器。
+/// </summary>
+/// <remarks>
+/// <para>先走 <see cref="primary"/>（通常是 AdvancedDownloader），再用 <see cref="HeadlessRenderPolicy"/> 判断内容是否为 JS 渲染壳；
+/// 判定为壳时才调用 <see cref="fallback"/>（通常是 <see cref="HeadlessDownloader"/>）。</para>
+/// <para>之所以用装饰器而不是纯插件：引擎的插件链优先于默认下载器，若直接把浏览器下载器注册为插件，会变成"浏览器优先"，
+/// 与本意相反。把它注册为容器中的 IDownloader 即可得到 HTTP 优先的顺序。</para>
+/// </remarks>
+public class HeadlessFallbackDownloader : IDownloader
+{
+    /// <summary>
+    /// 主下载器（直连）。
+    /// </summary>
+    private readonly IDownloader primary;
+
+    /// <summary>
+    /// 兜底下载器（浏览器渲染）。
+    /// </summary>
+    private readonly IDownloader fallback;
+
+    /// <summary>
+    /// 日志记录器。
+    /// </summary>
+    private readonly ILogger<HeadlessFallbackDownloader> logger;
+
+    /// <summary>
+    /// 判定为"内容过短"的阈值。
+    /// </summary>
+    private readonly int minContentLength;
+
+    /// <summary>
+    /// 初始化 <see cref="HeadlessFallbackDownloader"/> 类的新实例。
+    /// </summary>
+    /// <param name="primary">主下载器，负责常规直连抓取。</param>
+    /// <param name="fallback">兜底下载器，负责动态页面渲染。</param>
+    /// <param name="logger">日志记录器。</param>
+    /// <param name="minContentLength">内容长度阈值，低于该值视为壳页面。</param>
+    public HeadlessFallbackDownloader(
+        IDownloader primary,
+        IDownloader fallback,
+        ILogger<HeadlessFallbackDownloader>? logger = null,
+        int minContentLength = HeadlessRenderPolicy.DefaultMinContentLength)
+    {
+        this.primary = primary ?? throw new ArgumentNullException(nameof(primary));
+        this.fallback = fallback ?? throw new ArgumentNullException(nameof(fallback));
+        this.logger = logger ?? NullLogger<HeadlessFallbackDownloader>.Instance;
+        this.minContentLength = minContentLength;
+    }
+
+    /// <summary>
+    /// 并发请求数，交由主下载器决定。
+    /// </summary>
+    public int ConcurrentRequests
+    {
+        get => this.primary.ConcurrentRequests;
+        set => this.primary.ConcurrentRequests = value;
+    }
+
+    /// <summary>
+    /// 超时时间，交由主下载器决定。
+    /// </summary>
+    public TimeSpan Timeout
+    {
+        get => this.primary.Timeout;
+        set => this.primary.Timeout = value;
+    }
+
+    /// <inheritdoc/>
+    public async Task InitializeAsync()
+    {
+        await this.primary.InitializeAsync();
+    }
+
+    /// <inheritdoc/>
+    public async Task<DownloadResult> DownloadAsync(CrawlRequest request)
+    {
+        var httpResult = await this.primary.DownloadAsync(request);
+
+        if (!HeadlessRenderPolicy.ShouldRender(httpResult, this.minContentLength))
+        {
+            return httpResult;
+        }
+
+        this.logger.LogInformation(
+            "Content looks JS-rendered ({Length} chars), falling back to headless: {Url}",
+            httpResult?.Content?.Length ?? 0,
+            request.Url);
+
+        var rendered = await this.fallback.DownloadAsync(request);
+
+        if (rendered != null && rendered.IsSuccess && !string.IsNullOrWhiteSpace(rendered.Content))
+        {
+            // 保留原始状态码便于排障：渲染成功时以浏览器返回的状态码为准
+            rendered.Url = request.Url;
+            return rendered;
+        }
+
+        this.logger.LogWarning("Headless fallback failed, returning original HTTP result: {Url}", request.Url);
+        return httpResult ?? rendered;
+    }
+
+    /// <inheritdoc/>
+    public async Task ShutdownAsync()
+    {
+        await this.primary.ShutdownAsync();
+
+        if (!ReferenceEquals(this.primary, this.fallback))
+        {
+            await this.fallback.ShutdownAsync();
+        }
+    }
+}

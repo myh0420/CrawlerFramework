@@ -21,6 +21,7 @@
     <ProjectReference Include="../CrawlerScheduler/CrawlerScheduler.csproj" />
     <ProjectReference Include="../CrawlerInterFaces/CrawlerInterFaces.csproj" />
     <ProjectReference Include="../CrawlerEntity/CrawlerEntity.csproj" />
+    <ProjectReference Include="../CrawlerDownloader.Headless/CrawlerDownloader.Headless.csproj" />
   </ItemGroup>
 
 </Project>

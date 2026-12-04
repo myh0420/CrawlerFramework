@@ -757,6 +757,58 @@ public class CustomDownloader : IDownloader
 }
 ```
 
+### 7.4 动态页面渲染（无头浏览器兜底）
+
+有些站点首屏 HTML 只有一个空壳（`<div id="app"></div>`），正文由 JS 渲染后再请求接口填充，直连抓取只能拿到几百字节的空页面。`CrawlerDownloader.Headless` 用 Playwright 补上这一段：**直连优先，内容判定为壳页面时才启动浏览器**。
+
+安装浏览器（只需一次，约 90MB）：
+
+```powershell
+dotnet build
+pwsh .\CrawlerCore.Tests\bin\Debug\net9.0\playwright.ps1 install chromium
+```
+
+接入方式是装饰器，而不是把它注册成插件：
+
+```csharp
+// httpDownloader 取容器里原有的下载器（例如 AdvancedDownloader）
+var httpDownloader = serviceProvider.GetRequiredService<IDownloader>();
+
+var headless = new HeadlessDownloader(
+    loggerFactory.CreateLogger<HeadlessDownloader>(),
+    new HeadlessOptions
+    {
+        MaxConcurrentPages = 2,                          // Chromium 单页约 150-300MB，别开太大
+        NetworkIdleTimeout = TimeSpan.FromSeconds(5),    // 长轮询站点不会 idle，超时即取当前 DOM
+        BlockHeavyResources = true,                      // 阻断图片/字体/媒体
+    });
+
+var downloader = new HeadlessFallbackDownloader(httpDownloader, headless);
+
+var engine = new CrawlerEngine(scheduler, downloader, parser, storage, logger);
+```
+
+渲染判定规则（`HeadlessRenderPolicy.ShouldRender`）：
+
+- 请求本身失败，或 `Content` 为空 / 短于 2048 字符 → 需要渲染；
+- 页面出现 "enable JavaScript" 之类提示 → 需要渲染；
+- 存在空挂载节点（`#app`、`#root`、`#__next`）且没有 `__NEXT_DATA__`、`__NUXT__` 等 hydration 数据 → 需要渲染；
+- 服务端已输出正文的页面 → 直接返回直连结果，不启动浏览器。
+
+实现细节与代价：
+
+- 浏览器实例在 `InitializeAsync` 启动一次并全局复用，每次请求只新建 `Context`/`Page`，避免每次几百毫秒的启动开销；
+- `MaxConcurrentPages` 用信号量限制并行页面数，超出的请求排队；
+- 渲染失败时返回直连的原始结果，由引擎的失败重投与死信逻辑接管，不会因为浏览器崩溃而丢 URL；
+- 注意引擎的插件链优先于构造注入的下载器：若把 `HeadlessDownloader` 纯当插件注册（优先级 5），它会先于默认下载器执行，反而变成"浏览器优先"，所以推荐上面的装饰器写法。
+
+可选的真实浏览器冒烟测试（默认跳过，避免 CI 缺浏览器失败）：
+
+```powershell
+$env:CRAWLER_HEADLESS_TEST='1'
+dotnet test --filter FullyQualifiedName~HeadlessBrowserSmokeTests
+```
+
 ## 8. Web监控界面
 
 **注**：Web监控界面已实现基本功能，包括实时状态监控、爬虫控制和数据可视化。
