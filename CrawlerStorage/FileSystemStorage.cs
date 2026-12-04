@@ -92,7 +92,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
             var urlState = new UrlState
             {
                 Url = result.Request.Url,
-                DiscoveredAt = DateTime.UtcNow.AddMinutes(-5), // 假设5分钟前发现
+                DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
                 ProcessedAt = result.ProcessedAt,
                 StatusCode = result.DownloadResult.StatusCode,
                 ContentLength = result.DownloadResult.RawData?.Length ?? 0,
@@ -256,7 +256,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                     var urlState = new UrlState
                     {
                         Url = result.Request.Url,
-                        DiscoveredAt = DateTime.UtcNow.AddMinutes(-5), // 假设5分钟前发现
+                        DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
                         ProcessedAt = result.ProcessedAt,
                         StatusCode = result.DownloadResult.StatusCode,
                         ContentLength = result.DownloadResult.RawData?.Length ?? 0,
