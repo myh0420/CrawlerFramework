@@ -216,8 +216,20 @@ public class CrawlerEngine : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// 是否正在运行，用于判断爬虫是否正在工作.
+    /// 后台统计/监控任务在其它线程读它，标 volatile 避免读到过期值.
     /// </summary>
-    private bool isRunning;
+    private volatile bool isRunning;
+
+    /// <summary>
+    /// 启动/停止互斥：两者都持有它，保证"停止"不会插进"启动"中途，
+    /// 也不会出现两个启动同时初始化组件、各建一套工作线程.
+    /// </summary>
+    private readonly SemaphoreSlim lifecycleGate = new(1, 1);
+
+    /// <summary>
+    /// 组件是否已由 DisposeAsync 异步释放；为真时同步 Dispose 不再重复释放.
+    /// </summary>
+    private bool componentsReleased;
 
     /// <summary>
     /// 是否正在停止。用于让后台统计任务在组件释放前主动退出，避免往已关闭的连接写数据。
@@ -582,49 +594,64 @@ public class CrawlerEngine : IDisposable, IAsyncDisposable
     /// </remarks>
     public async Task StartAsync(int workerCount = 5, string? jobId = null)
     {
-        if (this.isRunning)
-        {
-            this.logger.LogWarning("Crawler is already running.");
-            return;
-        }
-
+        // 与 StopAsync 互斥：否则停止可以插进初始化中途（存储已关、工作线程后建），
+        // 两个启动也可能各建一套工作线程。
+        await this.lifecycleGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            this.isRunning = true;
-            this.currentJobId = jobId ?? Guid.NewGuid().ToString();
-            this.startTime = DateTime.UtcNow;
-            this.CurrentStatus = CrawlerStatus.Running;
-
-            // 初始化组件必须先于写状态：存储未初始化时连接尚未打开，
-            // 先写状态会得到 "Connection must be valid and open"（MySQL 实测）
-            await this.InitializeComponentsAsync();
-
-            // 保存初始爬取状态
-            await this.SaveInitialCrawlStateAsync();
-
-            // 启动工作线程
-            this.cancellationTokenSource = new CancellationTokenSource();
-            Volatile.Write(ref this.targetWorkerCount, workerCount);
-            for (int i = 0; i < workerCount; i++)
+            if (this.disposed || this.componentsReleased)
             {
-                this.workerTasks.Add(this.WorkerLoopAsync(Interlocked.Increment(ref this.nextWorkerId), this.cancellationTokenSource.Token));
+                throw new ObjectDisposedException(nameof(CrawlerEngine));
             }
 
-            // 启动线程池监控任务
-            this.threadMonitoringTask = Task.Run(() => this.MonitorAndAdjustThreadPoolAsync(this.cancellationTokenSource.Token));
+            if (this.isRunning)
+            {
+                this.logger.LogWarning("Crawler is already running.");
+                return;
+            }
 
-            // 初始化统计信息并启动更新任务
-            this.currentStatistics = new CrawlStatistics();
-            this.statisticsUpdateTask = Task.Run(() => this.UpdateStatisticsPeriodicallyAsync(this.cancellationTokenSource.Token));
+            try
+            {
+                this.isRunning = true;
+                this.currentJobId = jobId ?? Guid.NewGuid().ToString();
+                this.startTime = DateTime.UtcNow;
+                this.CurrentStatus = CrawlerStatus.Running;
 
-            this.logger.LogInformation("Crawler started with {WorkerCount} workers. Job ID: {JobId}", workerCount, this.currentJobId);
+                // 初始化组件必须先于写状态：存储未初始化时连接尚未打开，
+                // 先写状态会得到 "Connection must be valid and open"（MySQL 实测）
+                await this.InitializeComponentsAsync();
+
+                // 保存初始爬取状态
+                await this.SaveInitialCrawlStateAsync();
+
+                // 启动工作线程
+                this.cancellationTokenSource = new CancellationTokenSource();
+                Volatile.Write(ref this.targetWorkerCount, workerCount);
+                for (int i = 0; i < workerCount; i++)
+                {
+                    this.workerTasks.Add(this.WorkerLoopAsync(Interlocked.Increment(ref this.nextWorkerId), this.cancellationTokenSource.Token));
+                }
+
+                // 启动线程池监控任务
+                this.threadMonitoringTask = Task.Run(() => this.MonitorAndAdjustThreadPoolAsync(this.cancellationTokenSource.Token));
+
+                // 初始化统计信息并启动更新任务
+                this.currentStatistics = new CrawlStatistics();
+                this.statisticsUpdateTask = Task.Run(() => this.UpdateStatisticsPeriodicallyAsync(this.cancellationTokenSource.Token));
+
+                this.logger.LogInformation("Crawler started with {WorkerCount} workers. Job ID: {JobId}", workerCount, this.currentJobId);
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogError(ex, "Failed to start crawler");
+                this.CurrentStatus = CrawlerStatus.Error;
+                this.isRunning = false;
+                throw;
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            this.logger.LogError(ex, "Failed to start crawler");
-            this.CurrentStatus = CrawlerStatus.Error;
-            this.isRunning = false;
-            throw;
+            this.lifecycleGate.Release();
         }
     }
 
@@ -638,12 +665,33 @@ public class CrawlerEngine : IDisposable, IAsyncDisposable
     /// </remarks>
     public async Task StopAsync(bool saveState = true)
     {
-        if (!this.isRunning)
+        // 与 StartAsync 互斥：启动进行到一半时来的停止请求会在这里排队，
+        // 等启动真正完成后再停，不会出现"存储已关、工作线程才建出来"。
+        await this.lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            this.logger.LogWarning("Crawler is not running.");
-            return;
-        }
+            if (!this.isRunning)
+            {
+                this.logger.LogWarning("Crawler is not running.");
+                return;
+            }
 
+            await this.StopCoreAsync(saveState).ConfigureAwait(false);
+        }
+        finally
+        {
+            this.lifecycleGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 停止流程本体。调用方必须先持有 <see cref="lifecycleGate"/>，
+    /// 否则 <see cref="DisposeAsync"/> 与 <see cref="StopAsync"/> 会互相等待对方释放。
+    /// </summary>
+    /// <param name="saveState">是否保存最终状态.</param>
+    /// <returns>任务完成时的任务.</returns>
+    private async Task StopCoreAsync(bool saveState)
+    {
         try
         {
             this.isStopping = true;
@@ -657,10 +705,19 @@ public class CrawlerEngine : IDisposable, IAsyncDisposable
             if (this.workerTasks.Count > 0)
             {
                 await Task.WhenAll(this.workerTasks.Select(t => Task.WhenAny(t, Task.Delay(30000))));
+
+                var stuckWorkers = this.workerTasks.Count(t => !t.IsCompleted);
+                if (stuckWorkers > 0)
+                {
+                    this.logger.LogWarning(
+                        "{StuckCount}/{TotalCount} workers did not exit within 30s; components will be shut down anyway",
+                        stuckWorkers,
+                        this.workerTasks.Count);
+                }
             }
 
             // 统计任务必须先退出：它会在后台写存储，若拖到 ShutdownComponentsAsync 之后仍在跑，
-// 就会在已释放的连接上写数据（实测 MySQL 报 "Connection must be valid and open"）
+            // 就会在已释放的连接上写数据（实测 MySQL 报 "Connection must be valid and open"）
             if (this.statisticsUpdateTask != null)
             {
                 try
@@ -886,28 +943,41 @@ public class CrawlerEngine : IDisposable, IAsyncDisposable
     /// </remarks>
     public async ValueTask DisposeAsync()
     {
-        if (this.disposed)
-        {
-            return;
-        }
-
+        // 整个释放过程持有生命周期锁：既不会和进行中的启动/停止交叉，
+        // 也不会出现"先判 isRunning 为假、随后启动把组件又用起来"。
+        await this.lifecycleGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (this.isRunning)
+            if (this.disposed)
             {
-                await this.StopAsync().ConfigureAwait(false);
+                return;
             }
-        }
-        catch (Exception ex)
-        {
-            this.logger.LogWarning(ex, "停止爬虫时发生异常，继续释放资源");
-        }
 
-        // 优先异步释放实现了 IAsyncDisposable 的组件（存储、下载器等）
-        await DisposeComponentAsync(this.storage).ConfigureAwait(false);
-        await DisposeComponentAsync(this.downloader).ConfigureAwait(false);
-        await DisposeComponentAsync(this.scheduler).ConfigureAwait(false);
-        await DisposeComponentAsync(this.parser).ConfigureAwait(false);
+            try
+            {
+                if (this.isRunning)
+                {
+                    await this.StopCoreAsync(saveState: true).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogWarning(ex, "停止爬虫时发生异常，继续释放资源");
+            }
+
+            // 优先异步释放实现了 IAsyncDisposable 的组件（存储、下载器等）
+            await DisposeComponentAsync(this.storage).ConfigureAwait(false);
+            await DisposeComponentAsync(this.downloader).ConfigureAwait(false);
+            await DisposeComponentAsync(this.scheduler).ConfigureAwait(false);
+            await DisposeComponentAsync(this.parser).ConfigureAwait(false);
+
+            // 已异步释放过的组件不再走同步 Dispose，避免同一个存储被释放两次
+            this.componentsReleased = true;
+        }
+        finally
+        {
+            this.lifecycleGate.Release();
+        }
 
         this.Dispose();
         GC.SuppressFinalize(this);
@@ -946,15 +1016,20 @@ public class CrawlerEngine : IDisposable, IAsyncDisposable
             this.pauseSemaphore?.Dispose();
             this.cancellationTokenSource?.Dispose();
 
-            // 释放组件资源
-            (this.scheduler as IDisposable)?.Dispose();
-            (this.downloader as IDisposable)?.Dispose();
-            (this.parser as IDisposable)?.Dispose();
-            (this.storage as IDisposable)?.Dispose();
-            (this.metadataStore as IDisposable)?.Dispose();
-            (this.antiBotService as IDisposable)?.Dispose();
-            (this.retryStrategy as IDisposable)?.Dispose();
-            (this.robotsTxtParser as IDisposable)?.Dispose();
+            // DisposeAsync 已经按 IAsyncDisposable 释放过组件，这里不能再来一遍
+            if (!this.componentsReleased)
+            {
+                (this.scheduler as IDisposable)?.Dispose();
+                (this.downloader as IDisposable)?.Dispose();
+                (this.parser as IDisposable)?.Dispose();
+                (this.storage as IDisposable)?.Dispose();
+                (this.metadataStore as IDisposable)?.Dispose();
+                (this.antiBotService as IDisposable)?.Dispose();
+                (this.retryStrategy as IDisposable)?.Dispose();
+                (this.robotsTxtParser as IDisposable)?.Dispose();
+            }
+
+            this.lifecycleGate.Dispose();
         }
 
         this.disposed = true;
