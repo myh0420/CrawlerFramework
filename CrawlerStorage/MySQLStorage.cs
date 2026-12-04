@@ -37,6 +37,16 @@ using Microsoft.Extensions.Logging.Abstractions;
         private readonly ILogger<MySQLStorage> logger;
 
         /// <summary>
+        /// 带索引的 URL 列长度上限（utf8mb4 下 768*4=3072 字节，InnoDB 索引硬限制）.
+        /// </summary>
+        private const int MaxIndexedUrlLength = 768;
+
+        /// <summary>
+        /// 不带索引的长 URL 列长度上限（Referrer/TargetUrl/ImageUrl）.
+        /// </summary>
+        private const int MaxLongUrlLength = 2048;
+
+        /// <summary>
         /// 连接字符串.
         /// </summary>
         private readonly string connectionString;
@@ -119,6 +129,40 @@ using Microsoft.Extensions.Logging.Abstractions;
                 return;
             }
 
+            // 超长 URL 不能进库：Url 列是 VARCHAR(768)（utf8mb4 索引上限），超长会抛 ERROR 1406，
+            // 而整批写入在一个事务里，一条超长 URL 会把同批数据全部回滚。这里先剔除并显式告警。
+            var persistableResults = new List<CrawlResult>(results.Count);
+            var skippedForLength = 0;
+            foreach (var result in results)
+            {
+                if (result.Request.Url.Length > MaxIndexedUrlLength)
+                {
+                    skippedForLength++;
+                    this.logger.LogWarning(
+                        "Skip persisting URL longer than {MaxLength} chars ({ActualLength}): {Url}",
+                        MaxIndexedUrlLength,
+                        result.Request.Url.Length,
+                        result.Request.Url);
+                    continue;
+                }
+
+                persistableResults.Add(result);
+            }
+
+            if (skippedForLength > 0)
+            {
+                this.logger.LogWarning(
+                    "{Skipped} of {Total} results skipped because the URL exceeds the {MaxLength}-char column limit",
+                    skippedForLength,
+                    results.Count,
+                    MaxIndexedUrlLength);
+            }
+
+            if (persistableResults.Count == 0)
+            {
+                return;
+            }
+
             // MySqlConnection 非线程安全：同一连接上的写入必须串行，避免多 worker 并发时互相覆盖事务
             await this.dbLock.WaitAsync();
             try
@@ -185,19 +229,19 @@ using Microsoft.Extensions.Logging.Abstractions;
                     this.connection,
                     transaction as MySqlTransaction);
 
-                foreach (var result in results)
+                foreach (var result in persistableResults)
                 {
                     // 插入CrawlResults
                     crawlResultsCommand.Parameters.Clear();
                     crawlResultsCommand.Parameters.AddWithValue("@Url", result.Request.Url);
                     crawlResultsCommand.Parameters.AddWithValue("@Content", result.DownloadResult.Content);
                     crawlResultsCommand.Parameters.AddWithValue("@RawData", result.DownloadResult.RawData);
-                    crawlResultsCommand.Parameters.AddWithValue("@ContentType", result.DownloadResult.ContentType);
+                    crawlResultsCommand.Parameters.AddWithValue("@ContentType", Truncate(result.DownloadResult.ContentType, 255) is { } contentType ? (object)contentType : DBNull.Value);
                     crawlResultsCommand.Parameters.AddWithValue("@StatusCode", result.DownloadResult.StatusCode);
                     crawlResultsCommand.Parameters.AddWithValue("@DownloadTimeMs", result.DownloadResult.DownloadTimeMs);
                     crawlResultsCommand.Parameters.AddWithValue("@Depth", result.Request.Depth);
-                    crawlResultsCommand.Parameters.AddWithValue("@Referrer", string.IsNullOrEmpty(result.Request.Referrer) ? DBNull.Value : (object)result.Request.Referrer);
-                    crawlResultsCommand.Parameters.AddWithValue("@Title", result.ParseResult?.Title == null ? DBNull.Value : (object)result.ParseResult.Title);
+                    crawlResultsCommand.Parameters.AddWithValue("@Referrer", string.IsNullOrEmpty(result.Request.Referrer) || result.Request.Referrer.Length > MaxLongUrlLength ? DBNull.Value : (object)result.Request.Referrer);
+                    crawlResultsCommand.Parameters.AddWithValue("@Title", Truncate(result.ParseResult?.Title, 1024) is { } title ? (object)title : DBNull.Value);
                     crawlResultsCommand.Parameters.AddWithValue("@TextContent", result.ParseResult?.TextContent == null ? DBNull.Value : (object)result.ParseResult.TextContent);
                     crawlResultsCommand.Parameters.AddWithValue("@ErrorMessage", string.IsNullOrEmpty(result.DownloadResult.ErrorMessage) ? DBNull.Value : (object)result.DownloadResult.ErrorMessage);
                     crawlResultsCommand.Parameters.AddWithValue("@IsSuccess", result.DownloadResult.IsSuccess);
@@ -215,9 +259,9 @@ using Microsoft.Extensions.Logging.Abstractions;
                         {
                             extractedDataCommand.Parameters.Clear();
                             extractedDataCommand.Parameters.AddWithValue("@Url", result.Request.Url);
-                            extractedDataCommand.Parameters.AddWithValue("@Key", data.Key);
+                            extractedDataCommand.Parameters.AddWithValue("@Key", Truncate(data.Key, 255) ?? string.Empty);
                             extractedDataCommand.Parameters.AddWithValue("@Value", data.Value?.ToString() ?? string.Empty);
-                            extractedDataCommand.Parameters.AddWithValue("@Type", data.Value?.GetType().Name ?? "String");
+                            extractedDataCommand.Parameters.AddWithValue("@Type", Truncate(data.Value?.GetType().Name, 100) ?? "String");
                             await extractedDataCommand.ExecuteNonQueryAsync();
                         }
                     }
@@ -232,6 +276,11 @@ using Microsoft.Extensions.Logging.Abstractions;
 
                         foreach (var link in result.ParseResult.Links)
                         {
+                            if (string.IsNullOrEmpty(link) || link.Length > MaxLongUrlLength)
+                            {
+                                continue;
+                            }
+
                             linksCommand.Parameters.Clear();
                             linksCommand.Parameters.AddWithValue("@SourceUrl", result.Request.Url);
                             linksCommand.Parameters.AddWithValue("@TargetUrl", link);
@@ -249,6 +298,11 @@ using Microsoft.Extensions.Logging.Abstractions;
 
                         foreach (var imageUrl in result.ParseResult.Images)
                         {
+                            if (string.IsNullOrEmpty(imageUrl) || imageUrl.Length > MaxLongUrlLength)
+                            {
+                                continue;
+                            }
+
                             imagesCommand.Parameters.Clear();
                             imagesCommand.Parameters.AddWithValue("@Url", result.Request.Url);
                             imagesCommand.Parameters.AddWithValue("@ImageUrl", imageUrl);
@@ -275,7 +329,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                     urlStatesCommand.Parameters.AddWithValue("@ProcessedAt", urlState.ProcessedAt.HasValue ? (object)urlState.ProcessedAt.Value : DBNull.Value);
                     urlStatesCommand.Parameters.AddWithValue("@StatusCode", urlState.StatusCode);
                     urlStatesCommand.Parameters.AddWithValue("@ContentLength", urlState.ContentLength);
-                    urlStatesCommand.Parameters.AddWithValue("@ContentType", string.IsNullOrEmpty(urlState.ContentType) ? DBNull.Value : (object)urlState.ContentType);
+                    urlStatesCommand.Parameters.AddWithValue("@ContentType", Truncate(urlState.ContentType, 255) is { Length: > 0 } urlContentType ? (object)urlContentType : DBNull.Value);
                     urlStatesCommand.Parameters.AddWithValue("@DownloadTimeMs", urlState.DownloadTime.TotalMilliseconds);
                     urlStatesCommand.Parameters.AddWithValue("@ErrorMessage", string.IsNullOrEmpty(urlState.ErrorMessage) ? DBNull.Value : (object)urlState.ErrorMessage);
                     urlStatesCommand.Parameters.AddWithValue("@RetryCount", urlState.RetryCount);
@@ -602,6 +656,20 @@ using Microsoft.Extensions.Logging.Abstractions;
         /// <returns>已完成任务.</returns>
         public async Task SaveUrlStateAsync(UrlState state)
         {
+            if (state.Url.Length > MaxIndexedUrlLength)
+            {
+                this.logger.LogWarning(
+                    "Skip persisting URL state longer than {MaxLength} chars ({ActualLength}): {Url}",
+                    MaxIndexedUrlLength,
+                    state.Url.Length,
+                    state.Url);
+                return;
+            }
+
+            // 与批量写入共用同一把锁：MySqlConnection 非线程安全，单条写入也不能与批处理并发
+            await this.dbLock.WaitAsync();
+            try
+            {
             var command = new MySqlCommand(
                 @"INSERT INTO UrlStates 
                   (Url, DiscoveredAt, ProcessedAt, StatusCode, ContentLength, ContentType, DownloadTimeMs, ErrorMessage, RetryCount)
@@ -628,6 +696,11 @@ using Microsoft.Extensions.Logging.Abstractions;
             command.Parameters.AddWithValue("@RetryCount", state.RetryCount);
 
             await command.ExecuteNonQueryAsync();
+            }
+            finally
+            {
+                this.dbLock.Release();
+            }
         }
 
         /// <summary>
@@ -728,10 +801,16 @@ using Microsoft.Extensions.Logging.Abstractions;
                     Content = reader.IsDBNull("Content") ? string.Empty : reader.GetString("Content"),
                     RawData = reader.IsDBNull("RawData") ? [] : (byte[])reader["RawData"],
                     ContentType = reader.IsDBNull("ContentType") ? string.Empty : reader.GetString("ContentType"),
-                    StatusCode = reader.GetInt32("StatusCode"),
-                    DownloadTimeMs = reader.GetInt32("DownloadTimeMs"),
+                    StatusCode = reader.IsDBNull("StatusCode") ? 0 : reader.GetInt32("StatusCode"),
+                    DownloadTimeMs = reader.IsDBNull("DownloadTimeMs") ? 0 : reader.GetInt64("DownloadTimeMs"),
                     ErrorMessage = reader.IsDBNull("ErrorMessage") ? string.Empty : reader.GetString("ErrorMessage"),
                     IsSuccess = reader.GetBoolean("IsSuccess"),
+                },
+                // 之前漏填 ParseResult：标题和正文写进了库却读不回来，读接口永远返回空标题/空正文
+                ParseResult = new ParseResult
+                {
+                    Title = reader.IsDBNull("Title") ? string.Empty : reader.GetString("Title"),
+                    TextContent = reader.IsDBNull("TextContent") ? string.Empty : reader.GetString("TextContent"),
                 },
                 ProcessedAt = reader.GetDateTime("ProcessedAt"),
             };
@@ -872,6 +951,17 @@ using Microsoft.Extensions.Logging.Abstractions;
             start += marker.Length;
             var end = commandText.IndexOfAny([' ', '(', '\r', '\n'], start);
             return end < 0 ? commandText[start..] : commandText[start..end];
+        }
+
+        /// <summary>
+        /// 把字符串裁剪到列宽以内，避免严格模式下 ERROR 1406 打断整批写入.
+        /// </summary>
+        /// <param name="value">原值.</param>
+        /// <param name="maxLength">列的最大字符数.</param>
+        /// <returns>裁剪后的值，null 原样返回.</returns>
+        private static string? Truncate(string? value, int maxLength)
+        {
+            return value == null || value.Length <= maxLength ? value : value[..maxLength];
         }
 
         /// <summary>

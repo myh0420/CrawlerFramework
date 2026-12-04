@@ -87,6 +87,53 @@ public sealed class MySQLStorageTests
         Assert.Equal(1L, await storage.GetTotalCountAsync());
     }
 
+    [Fact]
+    public async Task BatchSave_WithOverlongUrl_SkipsItButKeepsTheRest()
+    {
+        var connectionString = ConnectionString;
+        if (string.IsNullOrEmpty(connectionString))
+        {
+            return;
+        }
+
+        using var storage = new MySQLStorage(connectionString, null);
+        await storage.InitializeAsync();
+        await storage.ClearAllAsync();
+
+        // 768 是 Url 列的字符上限（utf8mb4 索引限制）；超长 URL 原来会让整批事务回滚，
+        // 现在是剔除这一条并告警，同批的正常数据必须完整落库。
+        var tooLongUrl = "https://example.com/mysql/long/" + new string('a', 800);
+        await storage.BatchSaveAsync([BuildResult("https://example.com/mysql/short"), BuildResult(tooLongUrl)]);
+
+        Assert.Equal(1L, await storage.GetTotalCountAsync());
+        Assert.NotNull(await storage.GetByUrlAsync("https://example.com/mysql/short"));
+        Assert.Null(await storage.GetByUrlAsync(tooLongUrl));
+    }
+
+    [Fact]
+    public async Task BatchSave_OverlongTitleAndContentType_AreTruncatedNotFatal()
+    {
+        var connectionString = ConnectionString;
+        if (string.IsNullOrEmpty(connectionString))
+        {
+            return;
+        }
+
+        using var storage = new MySQLStorage(connectionString, null);
+        await storage.InitializeAsync();
+        await storage.ClearAllAsync();
+
+        var result = BuildResult("https://example.com/mysql/long-fields");
+        result.ParseResult!.Title = new string('T', 1500);
+        result.DownloadResult.ContentType = "text/html;" + new string('x', 400);
+
+        await storage.BatchSaveAsync([result]);
+
+        var loaded = await storage.GetByUrlAsync("https://example.com/mysql/long-fields");
+        Assert.NotNull(loaded);
+        Assert.Equal(1024, loaded!.ParseResult!.Title!.Length);
+    }
+
     private static async Task<List<T>> QueryAsync<T>(string connectionString, string sql)
     {
         var values = new List<T>();
