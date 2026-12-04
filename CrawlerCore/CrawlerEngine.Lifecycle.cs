@@ -1,0 +1,537 @@
+// <copyright file="CrawlerEngine.cs" company="PlaceholderCompany">
+// Copyright (c) PlaceholderCompany. All rights reserved.
+// </copyright>
+
+namespace CrawlerFramework.CrawlerCore;
+
+using System.IO;
+using System.Diagnostics;
+using System.Threading.Tasks;
+using CrawlerCore.AntiBot;
+using CrawlerCore.ErrorHandling;
+using CrawlerCore.Metrics;
+using CrawlerCore.Plugins;
+using CrawlerCore.Retry;
+using CrawlerCore.Robots;
+using CrawlerFramework.CrawlerEntity.Configuration;
+using CrawlerFramework.CrawlerEntity.Enums;
+using CrawlerFramework.CrawlerEntity.Events;
+using CrawlerFramework.CrawlerEntity.Models;
+using CrawlerFramework.CrawlerInterFaces.Interfaces;
+using Microsoft.Extensions.Logging;
+using CrawlerFramework.CrawlerCore.Exceptions;
+using System.Collections.Concurrent;
+
+public partial class CrawlerEngine
+{
+    /// <summary>
+    /// 开始爬虫（带配置）.
+    /// </summary>
+    /// <param name="config">高级爬取配置.</param>
+    /// <param name="jobId">任务ID.</param>
+    /// <returns>任务完成时的任务.</returns>
+    /// <remarks>
+    /// 开始新的爬取任务，使用提供的高级配置。.
+    /// </remarks>
+    public async Task StartAsync(AdvancedCrawlConfiguration config, string? jobId = null)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        this.currentConfig = config;
+
+        // 使用配置中的并发任务数，或默认值
+        int workerCount = config.MaxConcurrentTasks > 0 ? config.MaxConcurrentTasks : 5;
+        await this.StartAsync(workerCount, jobId);
+    }
+
+    /// <summary>
+    /// 开始爬虫.
+    /// </summary>
+    /// <param name="workerCount">并发任务数.</param>
+    /// <param name="jobId">任务ID.</param>
+    /// <returns>任务完成时的任务.</returns>
+    /// <remarks>
+    /// 开始新的爬取任务，使用提供的并发任务数。.
+    /// </remarks>
+    public async Task StartAsync(int workerCount = 5, string? jobId = null)
+    {
+        // 与 StopAsync 互斥：否则停止可以插进初始化中途（存储已关、工作线程后建），
+        // 两个启动也可能各建一套工作线程。
+        await this.lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (this.disposed || this.componentsReleased)
+            {
+                throw new ObjectDisposedException(nameof(CrawlerEngine));
+            }
+
+            if (this.isRunning)
+            {
+                this.logger.LogWarning("Crawler is already running.");
+                return;
+            }
+
+            try
+            {
+                this.isRunning = true;
+                this.currentJobId = jobId ?? Guid.NewGuid().ToString();
+                this.startTime = DateTime.UtcNow;
+                this.CurrentStatus = CrawlerStatus.Running;
+
+                // 初始化组件必须先于写状态：存储未初始化时连接尚未打开，
+                // 先写状态会得到 "Connection must be valid and open"（MySQL 实测）
+                await this.InitializeComponentsAsync();
+
+                // 保存初始爬取状态
+                await this.SaveInitialCrawlStateAsync();
+
+                // 启动工作线程
+                this.cancellationTokenSource = new CancellationTokenSource();
+                Volatile.Write(ref this.targetWorkerCount, workerCount);
+                for (int i = 0; i < workerCount; i++)
+                {
+                    this.workerTasks.Add(this.WorkerLoopAsync(Interlocked.Increment(ref this.nextWorkerId), this.cancellationTokenSource.Token));
+                }
+
+                // 启动线程池监控任务
+                this.threadMonitoringTask = Task.Run(() => this.MonitorAndAdjustThreadPoolAsync(this.cancellationTokenSource.Token));
+
+                // 初始化统计信息并启动更新任务
+                this.currentStatistics = new CrawlStatistics();
+                this.statisticsUpdateTask = Task.Run(() => this.UpdateStatisticsPeriodicallyAsync(this.cancellationTokenSource.Token));
+
+                this.logger.LogInformation("Crawler started with {WorkerCount} workers. Job ID: {JobId}", workerCount, this.currentJobId);
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogError(ex, "Failed to start crawler");
+                this.CurrentStatus = CrawlerStatus.Error;
+                this.isRunning = false;
+                throw;
+            }
+        }
+        finally
+        {
+            this.lifecycleGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 停止爬虫.
+    /// </summary>
+    /// <param name="saveState">是否保存最终状态.</param>
+    /// <returns>任务完成时的任务.</returns>
+    /// <remarks>
+    /// 停止当前运行的爬取任务，可选是否保存最终状态。.
+    /// </remarks>
+    public async Task StopAsync(bool saveState = true)
+    {
+        // 与 StartAsync 互斥：启动进行到一半时来的停止请求会在这里排队，
+        // 等启动真正完成后再停，不会出现"存储已关、工作线程才建出来"。
+        await this.lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (!this.isRunning)
+            {
+                this.logger.LogWarning("Crawler is not running.");
+                return;
+            }
+
+            await this.StopCoreAsync(saveState).ConfigureAwait(false);
+        }
+        finally
+        {
+            this.lifecycleGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 停止流程本体。调用方必须先持有 <see cref="lifecycleGate"/>，
+    /// 否则 <see cref="DisposeAsync"/> 与 <see cref="StopAsync"/> 会互相等待对方释放。
+    /// </summary>
+    /// <param name="saveState">是否保存最终状态.</param>
+    /// <returns>任务完成时的任务.</returns>
+    private async Task StopCoreAsync(bool saveState)
+    {
+        try
+        {
+            this.isStopping = true;
+            this.CurrentStatus = CrawlerStatus.Stopping;
+            this.logger.LogInformation("Stopping crawler...");
+
+            // 取消所有工作线程
+            this.cancellationTokenSource?.Cancel();
+
+            // 等待所有工作线程完成
+            if (this.workerTasks.Count > 0)
+            {
+                await Task.WhenAll(this.workerTasks.Select(t => Task.WhenAny(t, Task.Delay(30000))));
+
+                var stuckWorkers = this.workerTasks.Count(t => !t.IsCompleted);
+                if (stuckWorkers > 0)
+                {
+                    this.logger.LogWarning(
+                        "{StuckCount}/{TotalCount} workers did not exit within 30s; components will be shut down anyway",
+                        stuckWorkers,
+                        this.workerTasks.Count);
+                }
+            }
+
+            // 统计任务必须先退出：它会在后台写存储，若拖到 ShutdownComponentsAsync 之后仍在跑，
+            // 就会在已释放的连接上写数据（实测 MySQL 报 "Connection must be valid and open"）
+            if (this.statisticsUpdateTask != null)
+            {
+                try
+                {
+                    await Task.WhenAny(this.statisticsUpdateTask, Task.Delay(5000));
+                }
+                catch (Exception ex)
+                {
+                    this.logger.LogDebug(ex, "Statistics task ended with exception during stop");
+                }
+            }
+
+            // 保存最终状态
+            if (saveState)
+            {
+                try
+                {
+                    await this.PersistStatisticsAsync();
+                }
+                catch (Exception ex)
+                {
+                    this.logger.LogWarning(ex, "Failed to persist final statistics");
+                }
+
+                await this.SaveFinalCrawlStateAsync();
+            }
+
+            // 关闭组件
+            await this.ShutdownComponentsAsync();
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Error stopping crawler");
+            this.CurrentStatus = CrawlerStatus.Error;
+        }
+        finally
+        {
+            this.isRunning = false;
+            this.isStopping = false;
+            this.CurrentStatus = CrawlerStatus.Idle;
+            this.workerTasks.Clear();
+            this.cancellationTokenSource?.Dispose();
+            this.cancellationTokenSource = null;
+            this.logger.LogInformation("Crawler stopped");
+        }
+    }
+
+    /// <summary>
+    /// 释放所有资源.
+    /// </summary>
+    public void Dispose()
+    {
+        this.Dispose(true);
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>
+    /// 异步释放所有资源：先停爬让工作线程收尾，再释放组件.
+    /// </summary>
+    /// <returns>释放完成的任务.</returns>
+    /// <remarks>
+    /// 同步 Dispose 会直接取消令牌并释放信号量，正在执行的请求可能拿到已释放对象；
+    /// 容器或 using await 场景应优先走这里。
+    /// </remarks>
+    public async ValueTask DisposeAsync()
+    {
+        // 整个释放过程持有生命周期锁：既不会和进行中的启动/停止交叉，
+        // 也不会出现"先判 isRunning 为假、随后启动把组件又用起来"。
+        await this.lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (this.disposed)
+            {
+                return;
+            }
+
+            try
+            {
+                if (this.isRunning)
+                {
+                    await this.StopCoreAsync(saveState: true).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogWarning(ex, "停止爬虫时发生异常，继续释放资源");
+            }
+
+            // 优先异步释放实现了 IAsyncDisposable 的组件（存储、下载器等）
+            await DisposeComponentAsync(this.storage).ConfigureAwait(false);
+            await DisposeComponentAsync(this.downloader).ConfigureAwait(false);
+            await DisposeComponentAsync(this.scheduler).ConfigureAwait(false);
+            await DisposeComponentAsync(this.parser).ConfigureAwait(false);
+
+            // 已异步释放过的组件不再走同步 Dispose，避免同一个存储被释放两次
+            this.componentsReleased = true;
+        }
+        finally
+        {
+            this.lifecycleGate.Release();
+        }
+
+        this.Dispose();
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>
+    /// 释放单个组件，异步接口优先于同步接口.
+    /// </summary>
+    /// <param name="component">待释放的组件.</param>
+    /// <returns>释放完成的任务.</returns>
+    private static async ValueTask DisposeComponentAsync(object? component)
+    {
+        if (component is IAsyncDisposable asyncDisposable)
+        {
+            await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+        }
+        else if (component is IDisposable disposable)
+        {
+            disposable.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 释放所有资源.
+    /// </summary>
+    /// <param name="disposing">是否释放托管资源.</param>
+    protected virtual void Dispose(bool disposing)
+    {
+        if (this.disposed)
+        {
+            return;
+        }
+
+        if (disposing)
+        {
+            this.pauseSemaphore?.Dispose();
+            this.cancellationTokenSource?.Dispose();
+
+            // DisposeAsync 已经按 IAsyncDisposable 释放过组件，这里不能再来一遍
+            if (!this.componentsReleased)
+            {
+                (this.scheduler as IDisposable)?.Dispose();
+                (this.downloader as IDisposable)?.Dispose();
+                (this.parser as IDisposable)?.Dispose();
+                (this.storage as IDisposable)?.Dispose();
+                (this.metadataStore as IDisposable)?.Dispose();
+                (this.antiBotService as IDisposable)?.Dispose();
+                (this.retryStrategy as IDisposable)?.Dispose();
+                (this.robotsTxtParser as IDisposable)?.Dispose();
+            }
+
+            this.lifecycleGate.Dispose();
+        }
+
+        this.disposed = true;
+    }
+
+    /// <summary>
+    /// 初始化组件.
+    /// </summary>
+    /// <returns>任务完成时的任务.</returns>
+    /// <remarks>
+    /// 初始化所有必要的组件，包括调度器、下载器、解析器、存储和其他服务。.
+    /// </remarks>
+    private async Task InitializeComponentsAsync()
+    {
+        try
+        {
+            // 初始化各个组件
+            await this.scheduler.InitializeAsync();
+            await this.downloader.InitializeAsync();
+            await this.parser.InitializeAsync();
+            await this.storage.InitializeAsync();
+
+            // 元数据存储若不是同一个实例（外部自行注入），也必须初始化，否则连接未打开就写状态
+            if (this.metadataStore != null && !ReferenceEquals(this.metadataStore, this.storage))
+            {
+                await ((this.metadataStore as ICrawlerComponent)?.InitializeAsync() ?? Task.CompletedTask);
+            }
+
+            // 初始化其他组件
+            if (this.robotsTxtParser != null)
+            {
+                await this.robotsTxtParser.InitializeAsync();
+            }
+
+            if (this.antiBotService != null)
+            {
+                await this.antiBotService.InitializeAsync();
+            }
+
+            if (this.retryStrategy != null)
+            {
+                await ((this.retryStrategy as ICrawlerComponent)?.InitializeAsync() ?? Task.CompletedTask);
+            }
+
+            // 加载插件
+            if (this.pluginLoader != null)
+            {
+                // 使用配置中的插件目录，如果没有配置则使用默认目录
+                string pluginsDirectory = this.currentConfig?.PluginsDirectory ?? Path.Combine(AppContext.BaseDirectory, "Plugins");
+                var loadedPlugins = await this.pluginLoader.LoadPluginsAsync(pluginsDirectory);
+                this.logger.LogInformation("Loaded {PluginCount} plugins from directory: {PluginsDirectory}", loadedPlugins.Count(), pluginsDirectory);
+
+                // 将插件按类型分类存储
+                foreach (var plugin in loadedPlugins)
+                {
+                    if (!this.pluginsByType.TryGetValue(plugin.PluginType, out List<IPlugin>? value))
+                    {
+                        value = [];
+                        this.pluginsByType[plugin.PluginType] = value;
+                    }
+
+                    value.Add(plugin);
+                    this.logger.LogInformation("Added plugin '{Name}' (v{Version}) of type {Type}", plugin.PluginName, plugin.Version, plugin.PluginType);
+
+                    // 预创建插件实例并初始化，确保生命周期管理完整
+                    try
+                    {
+                        var instance = (ICrawlerComponent)Activator.CreateInstance(plugin.EntryPointType) !;
+                        await instance.InitializeAsync();
+                        this.pluginInstanceCache[plugin.EntryPointType] = instance;
+                        this.logger.LogInformation("Initialized plugin instance for '{Name}'", plugin.PluginName);
+                    }
+                    catch (Exception ex)
+                    {
+                        this.logger.LogError(ex, "Failed to initialize plugin instance for '{Name}'", plugin.PluginName);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Error initializing components");
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// 关闭组件.
+    /// </summary>
+    /// <returns>任务完成时的任务.</returns>
+    /// <remarks>
+    /// 关闭所有初始化的组件，释放资源。.
+    /// </remarks>
+    private async Task ShutdownComponentsAsync()
+    {
+        try
+        {
+            // 卸载插件
+            if (this.pluginLoader != null)
+            {
+                await this.pluginLoader.UnloadAllPluginsAsync();
+                this.logger.LogInformation("Unloaded all plugins");
+            }
+
+            // 关闭并清理缓存中的插件实例
+            foreach (var instance in this.pluginInstanceCache.Values)
+            {
+                try
+                {
+                    await instance.ShutdownAsync();
+                    this.logger.LogInformation("Shutdown cached plugin instance of type {Type}", instance.GetType().FullName);
+                }
+                catch (Exception ex)
+                {
+                    this.logger.LogError(ex, "Failed to shutdown cached plugin instance of type {Type}", instance.GetType().FullName);
+                }
+            }
+
+            this.pluginInstanceCache.Clear();
+
+            // 关闭各个组件 - 按相反顺序关闭
+            if (this.retryStrategy != null)
+            {
+                await ((this.retryStrategy as ICrawlerComponent)?.ShutdownAsync() ?? Task.CompletedTask);
+            }
+
+            if (this.antiBotService != null)
+            {
+                await this.antiBotService.ShutdownAsync();
+            }
+
+            if (this.robotsTxtParser != null)
+            {
+                await this.robotsTxtParser.ShutdownAsync();
+            }
+
+            await this.storage.ShutdownAsync();
+            await this.parser.ShutdownAsync();
+            await this.downloader.ShutdownAsync();
+            await this.scheduler.ShutdownAsync();
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Error shutting down components");
+        }
+    }
+
+    /// <summary>
+    /// 保存初始爬取状态.
+    /// </summary>
+    /// <returns>任务完成时的任务.</returns>
+    /// <remarks>
+    /// 保存当前爬取的初始状态，包括作业ID、开始时间和当前状态。.
+    /// </remarks>
+    private async Task SaveInitialCrawlStateAsync()
+    {
+        try
+        {
+            if (this.metadataStore != null)
+            {
+                var state = new CrawlState
+                {
+                    JobId = this.currentJobId ?? string.Empty,
+                    StartTime = this.startTime,
+                    Status = this.CurrentStatus,
+                };
+                await this.metadataStore.SaveCrawlStateAsync(state);
+            }
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Error saving initial crawl state");
+        }
+    }
+
+    /// <summary>
+    /// 保存最终爬取状态.
+    /// </summary>
+    /// <returns>任务完成时的任务.</returns>
+    /// <remarks>
+    /// 保存当前爬取的最终状态，包括作业ID、开始时间、结束时间和当前状态。.
+    /// </remarks>
+    private async Task SaveFinalCrawlStateAsync()
+    {
+        try
+        {
+            if (this.metadataStore != null)
+            {
+                var state = new CrawlState
+                {
+                    JobId = this.currentJobId ?? string.Empty,
+                    StartTime = this.startTime,
+                    EndTime = DateTime.UtcNow,
+                    Status = this.CurrentStatus,
+                };
+                await this.metadataStore.SaveCrawlStateAsync(state);
+            }
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Error saving final crawl state");
+        }
+    }
+}

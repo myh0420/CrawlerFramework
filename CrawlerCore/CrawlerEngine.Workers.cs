@@ -1,0 +1,933 @@
+// <copyright file="CrawlerEngine.cs" company="PlaceholderCompany">
+// Copyright (c) PlaceholderCompany. All rights reserved.
+// </copyright>
+
+namespace CrawlerFramework.CrawlerCore;
+
+using System.IO;
+using System.Diagnostics;
+using System.Threading.Tasks;
+using CrawlerCore.AntiBot;
+using CrawlerCore.ErrorHandling;
+using CrawlerCore.Metrics;
+using CrawlerCore.Plugins;
+using CrawlerCore.Retry;
+using CrawlerCore.Robots;
+using CrawlerFramework.CrawlerEntity.Configuration;
+using CrawlerFramework.CrawlerEntity.Enums;
+using CrawlerFramework.CrawlerEntity.Events;
+using CrawlerFramework.CrawlerEntity.Models;
+using CrawlerFramework.CrawlerInterFaces.Interfaces;
+using Microsoft.Extensions.Logging;
+using CrawlerFramework.CrawlerCore.Exceptions;
+using System.Collections.Concurrent;
+
+public partial class CrawlerEngine
+{
+    /// <summary>
+    /// 工作线程循环.
+    /// </summary>
+    /// <param name="workerId">工作线程ID.</param>
+    /// <param name="cancellationToken">取消令牌，用于请求停止工作线程.</param>
+    /// <returns>任务完成时的任务.</returns>
+    /// <remarks>
+    /// 工作线程循环，用于持续处理爬取请求。每个工作线程：.
+    /// <list type="bullet">
+    /// <item>从调度器获取下一个待处理的爬取请求</item>
+    /// <item>处理暂停状态，等待恢复信号</item>
+    /// <item>执行爬取流程：下载内容、解析内容、存储结果</item>
+    /// <item>处理取消请求，安全退出线程</item>
+    /// </list>
+    /// </remarks>
+    private async Task WorkerLoopAsync(int workerId, CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref this.liveWorkerCount);
+        this.logger.LogInformation("Worker {WorkerId} started", workerId);
+
+        // 退出时是否已提前占用了缩容名额（占用时已在 TryReserveWorkerExit 中扣减存活数）
+        bool exitSlotConsumed = false;
+
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                if (this.CurrentStatus == CrawlerStatus.Paused)
+                {
+                    try
+                    {
+                        // 等待恢复信号或取消
+                        if (await this.pauseSemaphore.WaitAsync(100, cancellationToken))
+                        {
+                            this.pauseSemaphore.Release(); // 立即释放，保持运行状态
+                            continue;
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+
+                    continue;
+                }
+
+                // 获取下一个请求
+                var request = await this.scheduler.GetNextAsync();
+                if (request == null)
+                {
+                    // 队列为空：只有在存活线程数高于目标数时才退出，避免空闲轮询反复抢名额
+                    if (this.TryReserveWorkerExit())
+                    {
+                        exitSlotConsumed = true;
+                        this.logger.LogInformation("Worker {WorkerId} exiting as part of thread reduction", workerId);
+                        break;
+                    }
+
+                    // 短暂休息后继续检查
+                    await Task.Delay(500, cancellationToken);
+                    continue;
+                }
+
+                // 设置取消令牌
+                request.CancellationToken = cancellationToken;
+
+                // 处理请求
+                await this.ProcessRequestAsync(request, cancellationToken);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            this.logger.LogInformation("Worker {WorkerId} was canceled", workerId);
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Error in worker {WorkerId}", workerId);
+        }
+        finally
+        {
+            if (!exitSlotConsumed)
+            {
+                Interlocked.Decrement(ref this.liveWorkerCount);
+            }
+
+            this.logger.LogInformation("Worker {WorkerId} stopped", workerId);
+        }
+    }
+
+    /// <summary>
+    /// 尝试为当前线程占用一个缩容名额.
+    /// </summary>
+    /// <returns>true 表示可以退出，且存活线程数已扣减；false 表示仍需继续工作.</returns>
+    /// <remarks>
+    /// 用 CAS 把"判断存活数大于目标数"和"扣减存活数"合成一步，避免多个空闲线程同时判断通过、
+    /// 一次性退出过多线程。
+    /// </remarks>
+    private bool TryReserveWorkerExit()
+    {
+        while (true)
+        {
+            int live = Volatile.Read(ref this.liveWorkerCount);
+            int target = Volatile.Read(ref this.targetWorkerCount);
+
+            if (live <= target)
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref this.liveWorkerCount, live - 1, live) == live)
+            {
+                return true;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 处理单个爬取请求.
+    /// </summary>
+    /// <param name="request">要处理的爬取请求.</param>
+    /// <param name="cancellationToken">取消令牌，用于中断爬取过程.</param>
+    /// <returns>任务完成时的任务.</returns>
+    /// <remarks>
+    /// 处理单个爬取请求的完整流程：.
+    /// <list type="bullet">
+    /// <item>检查请求是否为空</item>
+    /// <item>检查是否超过最大爬取深度</item>
+    /// <item>下载网页内容</item>
+    /// <item>解析下载的内容，提取信息和新的URL</item>
+    /// <item>存储解析后的结果</item>
+    /// <item>将新发现的URL添加到爬取队列</item>
+    /// <item>记录域名性能数据</item>
+    /// <item>触发相应的事件（如URL发现、爬取完成、错误发生等）</item>
+    /// </list>
+    /// </remarks>
+    /// <exception cref="OperationCanceledException">当爬取过程被取消时抛出.</exception>
+    private async Task ProcessRequestAsync(CrawlRequest request, CancellationToken cancellationToken)
+    {
+        if (request == null)
+        {
+            return;
+        }
+
+        this.logger.LogDebug("Processing URL: {Url} (Depth: {Depth})", request.Url, request.Depth);
+
+        try
+        {
+            // 检查是否超过最大深度
+            var crawlConfig = request.Configuration as CrawlConfiguration;
+            if (crawlConfig != null && request.Depth > crawlConfig.MaxDepth)
+            {
+                this.logger.LogDebug("URL {Url} exceeds max depth ({Depth})", request.Url, request.Depth);
+                this.metrics?.RecordUrlFailed(request.Url);
+                await this.scheduler.CompleteAsync(request);
+                return;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // 下载阶段
+            var downloadResult = await this.DownloadContentAsync(request);
+            if (downloadResult == null)
+            {
+                this.logger.LogWarning("Failed to download {Url}", request.Url);
+                this.metrics?.RecordUrlFailed(request.Url);
+                await this.scheduler.FailAsync(request, "download returned no result");
+                return;
+            }
+
+            // 下载失败的结果不该继续交给解析器：错误页会被当成正文入库
+            if (!downloadResult.IsSuccess)
+            {
+                var retryable = !HttpStatusPolicy.IsPermanentFailure(downloadResult.StatusCode);
+                this.logger.LogWarning(
+                    "Download failed for {Url} with HTTP {Status} (retryable: {Retryable})",
+                    request.Url,
+                    downloadResult.StatusCode,
+                    retryable);
+                this.metrics?.RecordUrlFailed(request.Url);
+                await this.scheduler.FailAsync(
+                    request,
+                    $"HTTP {downloadResult.StatusCode}: {downloadResult.ErrorMessage}",
+                    retryable);
+                return;
+            }
+
+            // 记录域名性能数据用于动态调整任务优先级
+            try
+            {
+                var domain = new Uri(request.Url).Host;
+                this.scheduler.RecordDomainPerformance(domain, downloadResult.DownloadTimeMs, downloadResult.IsSuccess);
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogError(ex, "Failed to record domain performance for {Url}", request.Url);
+            }
+
+            // 解析阶段
+            var parseResult = await this.ParseContentAsync(downloadResult, request);
+            if (parseResult == null)
+            {
+                this.logger.LogWarning("Failed to parse {Url}", request.Url);
+                this.metrics?.RecordUrlFailed(request.Url);
+                await this.scheduler.FailAsync(request, "parse returned no result");
+                return;
+            }
+
+            // 存储阶段
+            var storageStartTime = Stopwatch.GetTimestamp();
+            await this.StoreResultAsync(parseResult, request);
+            var storageDurationMs = (double)(Stopwatch.GetTimestamp() - storageStartTime) * 1000 / Stopwatch.Frequency;
+
+            // 记录成功处理的URL和各个阶段的指标
+            if (this.metrics != null)
+            {
+                try
+                {
+                    var domain = new Uri(request.Url).Host;
+                    var contentLength = downloadResult.Content?.Length ?? 0;
+                    var statusCode = downloadResult.StatusCode;
+
+                    this.metrics.RecordUrlProcessed(
+                        domain,
+                        statusCode,
+                        contentLength,
+                        downloadResult.DownloadTimeMs,
+                        parseResult.ParseTimeMs,
+                        storageDurationMs);
+
+                    // 记录下载的字节数
+                    this.metrics.RecordBytesDownloaded(contentLength);
+
+                    // 记录HTTP状态码
+                    this.metrics.RecordHttpStatusCode(statusCode, domain);
+                }
+                catch (Exception ex)
+                {
+                    this.logger.LogError(ex, "Failed to record metrics for {Url}", request.Url);
+                }
+            }
+
+            // 批量添加发现的链接
+            if (parseResult.Links?.Count > 0 && crawlConfig != null && request.Depth < crawlConfig.MaxDepth)
+            {
+                var discoveredRequests = parseResult.Links.Select(url => new CrawlRequest
+                {
+                    Url = url,
+                    Depth = request.Depth + 1,
+                    Priority = request.Priority - 1, // 优先级递减
+                    Configuration = request.Configuration,
+                }).ToList();
+
+                var addedCount = await this.scheduler.AddUrlsAsync(discoveredRequests);
+                this.logger.LogDebug(
+                    "Discovered {TotalUrls} URLs from {SourceUrl}, added {AddedUrls} to scheduler",
+                    parseResult.Links.Count,
+                    request.Url,
+                    addedCount);
+
+                // 触发URL发现事件
+                this.OnUrlDiscovered?.Invoke(this, new UrlDiscoveredEventArgs
+                {
+                    SourceUrl = request.Url,
+                    DiscoveredUrls = [.. parseResult.Links],
+                    AddedUrls = addedCount,
+                });
+            }
+
+            // 触发爬取完成事件
+            await this.scheduler.CompleteAsync(request);
+            this.OnCrawlCompleted?.Invoke(this, new CrawlCompletedEventArgs
+            {
+                Url = request.Url,
+                Depth = request.Depth,
+                ContentType = parseResult.ContentType,
+                ContentLength = parseResult.Content?.Length ?? 0,
+                DiscoveredUrls = parseResult.DiscoveredUrls?.Count ?? 0,
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            this.logger.LogDebug("Request processing canceled for {Url}", request.Url);
+            this.metrics?.RecordUrlFailed(request.Url);
+            await this.scheduler.FailAsync(request, "request canceled");
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Error processing {Url}", request.Url);
+
+            // 记录错误
+            try
+            {
+                var domain = new Uri(request.Url).Host;
+                this.metrics?.RecordError(domain, ex.GetType().Name, ex.Message);
+            }
+            catch (UriFormatException)
+            {
+                // 如果URL格式无效，使用"unknown"作为域名
+                this.metrics?.RecordError("unknown", ex.GetType().Name, ex.Message);
+            }
+
+            this.metrics?.RecordUrlFailed(request.Url);
+
+            // 交回调度器：未超过重试上限时自动回队，避免失败即永久丢失
+            await this.scheduler.FailAsync(request, ex.Message);
+
+            // 触发爬取错误事件
+            this.OnCrawlError?.Invoke(this, new CrawlErrorEventArgs
+            {
+                Url = request.Url,
+                Depth = request.Depth,
+                ErrorMessage = ex.Message,
+                Exception = ex,
+            });
+        }
+    }
+
+    /// <summary>
+    /// 下载内容.
+    /// </summary>
+    /// <param name="request">要下载的爬取请求.</param>
+    /// <returns>下载结果.</returns>
+    /// <remarks>
+    /// 下载指定URL的内容，包括检查robots.txt规则、防机器人检查和重试逻辑。.
+    /// </remarks>
+    private async Task<DownloadResult?> DownloadContentAsync(CrawlRequest request)
+    {
+        try
+        {
+            string? domain = null;
+            try
+            {
+                domain = new Uri(request.Url).Host;
+            }
+            catch (UriFormatException)
+            {
+                domain = "invalid_url";
+            }
+
+            // 检查robots.txt规则
+            if (this.robotsTxtParser != null && !await this.robotsTxtParser.IsAllowedAsync(request.Url))
+            {
+                var robotsEx = new RobotsTxtException(request.Url, $"URL {request.Url} is disallowed by robots.txt");
+                this.logger.LogDebug("URL {Url} is disallowed by robots.txt", request.Url);
+
+                // 使用错误处理服务处理robots.txt禁止访问的情况
+                if (this.errorHandlingService != null)
+                {
+                    return this.errorHandlingService.HandleDownloadException(request.Url, robotsEx);
+                }
+                else
+                {
+                    // 回退处理
+                    this.metrics?.RecordUrlFailed(domain, "robots_txt_disallowed");
+                    return null;
+                }
+            }
+
+            // 防机器人检查
+            if (this.antiBotService != null && !this.antiBotService.ShouldProcess(request.Url))
+            {
+                this.logger.LogDebug("URL {Url} is skipped due to anti-bot rules", request.Url);
+                this.metrics?.RecordUrlFailed(domain, "anti_bot_skipped");
+                return null;
+            }
+
+            // 获取Downloader类型的插件，并按优先级排序（降序）
+            var downloaderPlugins = this.GetPluginsByType(PluginType.Downloader)
+                .Where(p => p.EntryPointType.IsAssignableTo(typeof(IDownloader)))
+                .OrderByDescending(p => p.Priority)
+                .ToList();
+
+            DownloadResult? downloadResult = null;
+
+            // 如果有下载器插件
+            if (downloaderPlugins.Count != 0)
+            {
+                // 实现简单的链式调用：使用优先级最高的插件，如果失败则回退到下一个插件
+                foreach (var plugin in downloaderPlugins)
+                {
+                    try
+                    {
+                        var pluginDownloader = await this.GetOrCreatePluginInstanceAsync<IDownloader>(plugin);
+                        this.logger.LogInformation("Using plugin downloader '{Name}' (priority: {Priority}) for {Url}", plugin.PluginName, plugin.Priority, request.Url);
+                        downloadResult = await pluginDownloader.DownloadAsync(request);
+
+                        // 如果下载成功，跳出循环
+                        if (downloadResult != null && !string.IsNullOrEmpty(downloadResult.Content))
+                        {
+                            break;
+                        }
+
+                        this.logger.LogWarning("Plugin downloader '{Name}' returned empty content for {Url}", plugin.PluginName, request.Url);
+                    }
+                    catch (Exception ex)
+                    {
+                        this.logger.LogError(ex, "Plugin downloader '{Name}' failed for {Url}", plugin.PluginName, request.Url);
+
+                        // 继续尝试下一个插件
+                        continue;
+                    }
+                }
+
+                // 如果所有插件都失败，使用默认下载器
+                if (downloadResult == null || string.IsNullOrEmpty(downloadResult.Content))
+                {
+                    this.logger.LogInformation("All plugin downloaders failed, using default downloader for {Url}", request.Url);
+                    downloadResult = await this.downloader.DownloadAsync(request);
+                }
+            }
+            else
+            {
+                // 否则使用默认下载器
+                downloadResult = await this.downloader.DownloadAsync(request);
+            }
+
+            // 记录下载结果指标
+            if (downloadResult != null && this.metrics != null)
+            {
+                try
+                {
+                    var bytesDownloaded = downloadResult.Content?.Length ?? 0;
+                    var statusCode = downloadResult.StatusCode;
+
+                    // 记录下载字节数
+                    this.metrics.RecordBytesDownloaded(bytesDownloaded, domain);
+
+                    // 记录HTTP状态码
+                    this.metrics.RecordHttpStatusCode(statusCode, domain);
+
+                    // 记录下载持续时间
+                    this.metrics.RecordDownloadDuration(domain, downloadResult.DownloadTimeMs);
+                }
+                catch (Exception ex)
+                {
+                    this.logger.LogError(ex, "Failed to record download metrics for {Url}", request.Url);
+                }
+            }
+
+            return downloadResult;
+        }
+        catch (Exception ex)
+        {
+            // 使用错误处理服务处理下载异常
+            DownloadResult? downloadResult = null;
+            if (this.errorHandlingService != null)
+            {
+                downloadResult = this.errorHandlingService.HandleDownloadException(request.Url, ex);
+            }
+            else
+            {
+                // 回退到传统日志记录
+                this.logger.LogError(ex, "Download error for {Url}", request.Url);
+            }
+
+            // 记录下载失败指标
+            try
+            {
+                string? host = null;
+                try
+                {
+                    host = new Uri(request.Url).Host;
+                }
+                catch (UriFormatException)
+                {
+                    host = "invalid_url";
+                }
+
+                this.metrics?.RecordUrlFailed(host, "download_exception");
+                this.metrics?.RecordError(host, ex.GetType().Name);
+
+                // 重试逻辑
+                if (!string.IsNullOrEmpty(host) && this.retryStrategy != null && await this.retryStrategy.ShouldRetryAsync(host, ex, request.RetryCount))
+                {
+                    request.RetryCount++;
+                    await this.scheduler.AddUrlAsync(request);
+                    this.logger.LogInformation("Retrying {Url} ({RetryCount})", request.Url, request.RetryCount);
+
+                    // 记录重试尝试
+                    this.metrics?.RecordRetryAttempt(host, ex.GetType().Name);
+                }
+            }
+            catch (UriFormatException)
+            { /* URL格式错误，不重试 */
+            }
+
+            return downloadResult;
+        }
+    }
+
+    /// <summary>
+    /// 解析内容.
+    /// </summary>
+    /// <param name="downloadResult">要解析的下载结果.</param>
+    /// <param name="request">对应的爬取请求.</param>
+    /// <returns>解析结果.</returns>
+    /// <remarks>
+    /// 解析下载的内容，提取出有用的信息。.
+    /// </remarks>
+    private async Task<ParseResult?> ParseContentAsync(DownloadResult downloadResult, CrawlRequest request)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        try
+        {
+            // 获取Parser类型的插件，并按优先级排序（降序）
+            var parserPlugins = this.GetPluginsByType(PluginType.Parser)
+                .Where(p => p.EntryPointType.IsAssignableTo(typeof(IParser)))
+                .OrderByDescending(p => p.Priority)
+                .ToList();
+
+            ParseResult? parseResult = null;
+
+            // 如果有解析器插件
+            if (parserPlugins.Count != 0)
+            {
+                // 实现简单的链式调用：使用优先级最高的插件，如果失败则回退到下一个插件
+                foreach (var plugin in parserPlugins)
+                {
+                    try
+                    {
+                        var pluginParser = await this.GetOrCreatePluginInstanceAsync<IParser>(plugin);
+                        this.logger.LogInformation("Using plugin parser '{Name}' (priority: {Priority}) for {Url}", plugin.PluginName, plugin.Priority, downloadResult.Url);
+                        parseResult = await pluginParser.ParseAsync(downloadResult);
+
+                        // 如果解析成功，跳出循环
+                        if (parseResult != null)
+                        {
+                            break;
+                        }
+
+                        this.logger.LogWarning("Plugin parser '{Name}' returned null result for {Url}", plugin.PluginName, downloadResult.Url);
+                    }
+                    catch (Exception ex)
+                    {
+                        this.logger.LogError(ex, "Plugin parser '{Name}' failed for {Url}", plugin.PluginName, downloadResult.Url);
+
+                        // 继续尝试下一个插件
+                        continue;
+                    }
+                }
+
+                // 如果所有插件都失败，使用默认解析器
+                if (parseResult == null)
+                {
+                    this.logger.LogInformation("All plugin parsers failed, using default parser for {Url}", downloadResult.Url);
+                    parseResult = await this.parser.ParseAsync(downloadResult);
+                }
+            }
+            else
+            {
+                // 否则使用默认解析器
+                parseResult = await this.parser.ParseAsync(downloadResult);
+            }
+
+            // 记录解析持续时间
+            stopwatch.Stop();
+            if (this.metrics != null)
+            {
+                try
+                {
+                    string? domain = null;
+                    try
+                    {
+                        domain = new Uri(request.Url).Host;
+                    }
+                    catch (UriFormatException)
+                    {
+                        domain = "invalid_url";
+                    }
+
+                    this.metrics.RecordParseDuration(domain, stopwatch.Elapsed.TotalMilliseconds, downloadResult.ContentType ?? "html");
+                }
+                catch (Exception ex)
+                {
+                    this.logger.LogError(ex, "Failed to record parse metrics for {Url}", request.Url);
+                }
+            }
+
+            return parseResult;
+        }
+        catch (Exception ex)
+        {
+            // 记录解析失败指标
+            stopwatch.Stop();
+
+            // 使用错误处理服务处理解析异常
+            ParseResult? parseResult = null;
+            if (this.errorHandlingService != null)
+            {
+                parseResult = this.errorHandlingService.HandleParseException(request.Url, ex);
+            }
+            else
+            {
+                // 回退到传统日志记录
+                this.logger.LogError(ex, "Parse error for {Url}", request.Url);
+            }
+
+            try
+            {
+                string? domain = null;
+                try
+                {
+                    domain = new Uri(request.Url).Host;
+                }
+                catch (UriFormatException)
+                {
+                    domain = "invalid_url";
+                }
+
+                this.metrics?.RecordUrlFailed(domain, "parse_exception");
+                this.metrics?.RecordError(domain, ex.GetType().Name);
+                this.metrics?.RecordParseDuration(domain, stopwatch.Elapsed.TotalMilliseconds, "error");
+
+                // 解析错误重试逻辑
+                if (!string.IsNullOrEmpty(domain) && this.retryStrategy != null && await this.retryStrategy.ShouldRetryAsync(domain, ex, request.RetryCount))
+                {
+                    request.RetryCount++;
+                    await this.scheduler.AddUrlAsync(request);
+                    this.logger.LogInformation("Retrying parsing {Url} ({RetryCount})", request.Url, request.RetryCount);
+
+                    // 记录重试尝试
+                    this.metrics?.RecordRetryAttempt(domain, ex.GetType().Name);
+                }
+            }
+            catch (Exception metricsEx)
+            {
+                this.logger.LogError(metricsEx, "Failed to record parse error metrics for {Url}", request.Url);
+            }
+
+            return parseResult;
+        }
+    }
+
+    /// <summary>
+    /// 存储结果.
+    /// </summary>
+    /// <param name="parseResult">要存储的解析结果.</param>
+    /// <param name="request">对应的爬取请求.</param>
+    /// <returns>任务完成时的任务.</returns>
+    /// <remarks>
+    /// 将解析结果和爬取请求存储到数据库中。.
+    /// </remarks>
+    private async Task StoreResultAsync(ParseResult parseResult, CrawlRequest request)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        try
+        {
+            var result = new CrawlResult
+            {
+                Request = request,
+                ParseResult = parseResult,
+                ProcessedAt = DateTime.UtcNow,
+            };
+
+            // 获取Storage类型的插件，并按优先级排序（降序）
+            var storagePlugins = this.GetPluginsByType(PluginType.Storage)
+                .Where(p => p.EntryPointType.IsAssignableTo(typeof(IStorageProvider)))
+                .OrderByDescending(p => p.Priority)
+                .ToList();
+
+            bool storageSuccess = false;
+
+            // 如果有存储插件
+            if (storagePlugins.Count != 0)
+            {
+                // 实现简单的链式调用：使用优先级最高的插件，如果失败则回退到下一个插件
+                foreach (var plugin in storagePlugins)
+                {
+                    try
+                    {
+                        var pluginStorage = await this.GetOrCreatePluginInstanceAsync<IStorageProvider>(plugin);
+                        this.logger.LogInformation("Using plugin storage '{Name}' (priority: {Priority}) for {Url}", plugin.PluginName, plugin.Priority, request.Url);
+                        await pluginStorage.SaveAsync(result);
+                        storageSuccess = true;
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        this.logger.LogError(ex, "Plugin storage '{Name}' failed for {Url}", plugin.PluginName, request.Url);
+
+                        // 继续尝试下一个插件
+                        continue;
+                    }
+                }
+
+                // 如果所有插件都失败，使用默认存储提供器
+                if (!storageSuccess)
+                {
+                    this.logger.LogInformation("All plugin storages failed, using default storage for {Url}", request.Url);
+                    await this.storage.SaveAsync(result);
+                }
+            }
+            else
+            {
+                // 否则使用默认存储提供器
+                await this.storage.SaveAsync(result);
+            }
+
+            // 记录存储持续时间
+            stopwatch.Stop();
+            if (this.metrics != null)
+            {
+                try
+                {
+                    string? domain = null;
+                    try
+                    {
+                        domain = new Uri(request.Url).Host;
+                    }
+                    catch (UriFormatException)
+                    {
+                        domain = "invalid_url";
+                    }
+
+                    this.metrics.RecordStorageDuration(domain, stopwatch.Elapsed.TotalMilliseconds, "database");
+                }
+                catch (Exception ex)
+                {
+                    this.logger.LogError(ex, "Failed to record storage metrics for {Url}", request.Url);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            // 记录存储失败指标
+            stopwatch.Stop();
+            this.logger.LogError(ex, "Storage error for {Url}", request.Url);
+            try
+            {
+                string? domain = null;
+                try
+                {
+                    domain = new Uri(request.Url).Host;
+                }
+                catch (UriFormatException)
+                {
+                    domain = "invalid_url";
+                }
+
+                this.metrics?.RecordUrlFailed(domain, "storage_exception");
+                this.metrics?.RecordError(domain, ex.GetType().Name);
+                this.metrics?.RecordStorageDuration(domain, stopwatch.Elapsed.TotalMilliseconds, "error");
+            }
+            catch (Exception metricsEx)
+            {
+                this.logger.LogError(metricsEx, "Failed to record storage error metrics for {Url}", request.Url);
+            }
+
+            throw; // 存储错误应该被上层捕获并处理
+        }
+    }
+
+    /// <summary>
+    /// 监控并调整线程池大小.
+    /// </summary>
+    /// <param name="cancellationToken">取消令牌.</param>
+    /// <returns>任务完成时的任务.</returns>
+    private async Task MonitorAndAdjustThreadPoolAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested && this.isRunning)
+            {
+                await Task.Delay(this.threadAdjustIntervalMs, cancellationToken);
+
+                // 获取当前队列长度和工作线程数
+                int queueLength = this.scheduler.QueuedCount;
+
+                // 用存活线程数而不是任务列表长度：已退出的任务仍留在列表里，会把并发数算高
+                int currentWorkerCount = Volatile.Read(ref this.liveWorkerCount);
+
+                // 保存当前队列长度到历史记录
+                this.queueLengthHistory.Add(queueLength);
+                if (this.queueLengthHistory.Count > MaxHistoryPoints)
+                {
+                    this.queueLengthHistory.TryTake(out _);
+                }
+
+                // 调用自适应阈值管理器，根据历史数据动态调整队列阈值
+                this.AdaptiveThresholdManager();
+
+                // 动态调整线程数
+                if (queueLength > this.queueThresholdHigh && currentWorkerCount < this.maxWorkerCount)
+                {
+                    // 队列堆积，智能增加线程数
+                    int newWorkersToAdd = Math.Min(this.maxWorkerCount - currentWorkerCount, Math.Max(1, queueLength / 10));
+                    this.AddWorkerThreads(newWorkersToAdd);
+                    this.logger.LogInformation(
+                        "Increased worker count to {NewCount} due to high queue length ({QueueLength})",
+                        currentWorkerCount + newWorkersToAdd,
+                        queueLength);
+                }
+                else if (queueLength < this.queueThresholdLow && currentWorkerCount > this.minWorkerCount)
+                {
+                    // 队列较空，减少线程数
+                    int workersToRemove = Math.Min(2, currentWorkerCount - this.minWorkerCount);
+                    this.RemoveWorkerThreads(workersToRemove);
+                    this.logger.LogInformation(
+                        "Decreased worker count to {NewCount} due to low queue length ({QueueLength})",
+                        currentWorkerCount - workersToRemove,
+                        queueLength);
+                }
+
+                // 自动停止逻辑
+                if (this.enableAutoStop)
+                {
+                    if (queueLength == 0)
+                    {
+                        // 任务队列为空，记录起始时间
+                        if (this.queueEmptyStartTime == null)
+                        {
+                            this.queueEmptyStartTime = DateTime.UtcNow;
+                            this.logger.LogInformation("Task queue became empty. Auto-stop timer started.");
+                        }
+                        else
+                        {
+                            // 检查是否超过超时时间
+                            if (DateTime.UtcNow - this.queueEmptyStartTime >= this.autoStopTimeout)
+                            {
+                                this.logger.LogInformation(
+                                    "Auto-stop timeout reached. Queue has been empty for {Duration}. Stopping crawler.",
+                                    DateTime.UtcNow - this.queueEmptyStartTime);
+                                await this.StopAsync();
+                                break;
+                            }
+                            else
+                            {
+                                this.logger.LogDebug(
+                                    "Queue remains empty. Auto-stop timer: {Elapsed} / {Timeout}",
+                                    DateTime.UtcNow - this.queueEmptyStartTime,
+                                    this.autoStopTimeout);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // 任务队列不为空，重置计时器
+                        if (this.queueEmptyStartTime != null)
+                        {
+                            this.queueEmptyStartTime = null;
+                            this.logger.LogInformation("Task queue is no longer empty. Auto-stop timer reset.");
+                        }
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            this.logger.LogInformation("Thread pool monitoring task was canceled");
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Error in thread pool monitoring task");
+        }
+    }
+
+    /// <summary>
+    /// 添加工作线程.
+    /// </summary>
+    /// <param name="count">要添加的线程数.</param>
+    private void AddWorkerThreads(int count)
+    {
+        if (this.cancellationTokenSource?.IsCancellationRequested == true || count <= 0)
+        {
+            return;
+        }
+
+        lock (this.workerTasksLock)
+        {
+            // 清掉已结束的任务，避免列表只增不减
+            this.workerTasks.RemoveAll(task => task.IsCompleted);
+
+            // 抬高目标数，否则新线程进队列后会被空闲判定立刻劝退
+            int newTarget = Math.Min(this.maxWorkerCount, Volatile.Read(ref this.liveWorkerCount) + count);
+            Volatile.Write(ref this.targetWorkerCount, newTarget);
+
+            for (int i = 0; i < count; i++)
+            {
+                int workerId = Interlocked.Increment(ref this.nextWorkerId);
+                this.workerTasks.Add(this.WorkerLoopAsync(workerId, this.cancellationTokenSource!.Token));
+            }
+        }
+    }
+
+    /// <summary>
+    /// 移除工作线程.
+    /// </summary>
+    /// <param name="count">要移除的线程数.</param>
+    private void RemoveWorkerThreads(int count)
+    {
+        if (count <= 0)
+        {
+            return;
+        }
+
+        // 只下调目标数：空闲线程在下一轮取不到任务时自行退出，避免直接从外部中断线程
+        int live = Volatile.Read(ref this.liveWorkerCount);
+        int newTarget = Math.Max(this.minWorkerCount, live - count);
+        Volatile.Write(ref this.targetWorkerCount, newTarget);
+
+        this.logger.LogInformation(
+            "Lowered target worker count to {Target} (live: {Live})",
+            newTarget,
+            live);
+    }
+
+}
