@@ -5,6 +5,7 @@ using  CrawlerFramework.CrawlerEntity.Events;
 using  CrawlerFramework.CrawlerEntity.Models;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using System;
 using System.Collections.Generic;
@@ -208,6 +209,82 @@ public class CrawlerEngineTests
         Assert.Equal(25, state.TotalUrlsProcessed);
         Assert.Equal(25, state.TotalUrlsDiscovered); // 0 + 25 = 25
         Assert.Equal(0, state.TotalErrors);
+    }
+
+    [Fact]
+    public async Task StartAsync_ShouldInitializeStorageBeforeWritingInitialState()
+    {
+        // 回归用例：原来先写初始状态、后初始化组件，MySQL 连接还没打开就写库，
+        // 实测会抛 "Connection must be valid and open"。
+        var order = new List<string>();
+        var scheduler = new Mock<IScheduler>();
+        scheduler.Setup(s => s.GetNextAsync()).ReturnsAsync((CrawlRequest)null!);
+
+        var storage = new Mock<IStorageProvider>();
+        storage.Setup(s => s.InitializeAsync())
+            .Callback(() => order.Add("storage.init"))
+            .Returns(Task.CompletedTask);
+
+        var metadataStore = new Mock<IMetadataStore>();
+        metadataStore.Setup(m => m.SaveCrawlStateAsync(It.IsAny<CrawlState>()))
+            .Callback(() => order.Add("state.save"))
+            .Returns(Task.CompletedTask);
+
+        await using var engine = new CrawlerEngine(
+            scheduler.Object,
+            new Mock<IDownloader>().Object,
+            new Mock<IParser>().Object,
+            storage.Object,
+            NullLogger<CrawlerEngine>.Instance,
+            metadataStore: metadataStore.Object,
+            enableAutoStop: false);
+
+        await engine.StartAsync(1);
+        await engine.StopAsync(false);
+
+        Assert.Contains("storage.init", order);
+        Assert.Contains("state.save", order);
+        Assert.True(
+            order.IndexOf("storage.init") < order.IndexOf("state.save"),
+            $"存储必须先初始化，实际顺序：{string.Join(" -> ", order)}");
+    }
+
+    [Fact]
+    public async Task StopAsync_WithSaveState_ShouldWriteFinalStateBeforeShuttingDownStorage()
+    {
+        // 回归用例：停止时统计/状态写入必须发生在存储关闭之前，
+        // 否则后台任务会往已释放的连接上写（MySQL 实测 "Connection must be valid and open"）。
+        var order = new List<string>();
+        var scheduler = new Mock<IScheduler>();
+        scheduler.Setup(s => s.GetNextAsync()).ReturnsAsync((CrawlRequest)null!);
+
+        var storage = new Mock<IStorageProvider>();
+        storage.Setup(s => s.ShutdownAsync())
+            .Callback(() => order.Add("storage.shutdown"))
+            .Returns(Task.CompletedTask);
+
+        var metadataStore = new Mock<IMetadataStore>();
+        metadataStore.Setup(m => m.SaveCrawlStateAsync(It.IsAny<CrawlState>()))
+            .Callback(() => order.Add("state.save"))
+            .Returns(Task.CompletedTask);
+
+        await using var engine = new CrawlerEngine(
+            scheduler.Object,
+            new Mock<IDownloader>().Object,
+            new Mock<IParser>().Object,
+            storage.Object,
+            NullLogger<CrawlerEngine>.Instance,
+            metadataStore: metadataStore.Object,
+            enableAutoStop: false);
+
+        await engine.StartAsync(1);
+        await engine.StopAsync(true);
+
+        Assert.Contains("storage.shutdown", order);
+        var lastStateSave = order.LastIndexOf("state.save");
+        Assert.True(
+            lastStateSave >= 0 && lastStateSave < order.IndexOf("storage.shutdown"),
+            $"最终状态必须在存储关闭前落库，实际顺序：{string.Join(" -> ", order)}");
     }
 
     [Fact]
