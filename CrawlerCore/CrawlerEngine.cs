@@ -220,6 +220,11 @@ public class CrawlerEngine : IDisposable, IAsyncDisposable
     private bool isRunning;
 
     /// <summary>
+    /// 是否正在停止。用于让后台统计任务在组件释放前主动退出，避免往已关闭的连接写数据。
+    /// </summary>
+    private volatile bool isStopping;
+
+    /// <summary>
     /// 当前状态，用于记录爬虫当前的运行状态.
     /// </summary>
     private CrawlerStatus currentStatus = CrawlerStatus.Idle;
@@ -590,11 +595,12 @@ public class CrawlerEngine : IDisposable, IAsyncDisposable
             this.startTime = DateTime.UtcNow;
             this.CurrentStatus = CrawlerStatus.Running;
 
+            // 初始化组件必须先于写状态：存储未初始化时连接尚未打开，
+            // 先写状态会得到 "Connection must be valid and open"（MySQL 实测）
+            await this.InitializeComponentsAsync();
+
             // 保存初始爬取状态
             await this.SaveInitialCrawlStateAsync();
-
-            // 初始化组件
-            await this.InitializeComponentsAsync();
 
             // 启动工作线程
             this.cancellationTokenSource = new CancellationTokenSource();
@@ -640,6 +646,7 @@ public class CrawlerEngine : IDisposable, IAsyncDisposable
 
         try
         {
+            this.isStopping = true;
             this.CurrentStatus = CrawlerStatus.Stopping;
             this.logger.LogInformation("Stopping crawler...");
 
@@ -652,9 +659,32 @@ public class CrawlerEngine : IDisposable, IAsyncDisposable
                 await Task.WhenAll(this.workerTasks.Select(t => Task.WhenAny(t, Task.Delay(30000))));
             }
 
+            // 统计任务必须先退出：它会在后台写存储，若拖到 ShutdownComponentsAsync 之后仍在跑，
+// 就会在已释放的连接上写数据（实测 MySQL 报 "Connection must be valid and open"）
+            if (this.statisticsUpdateTask != null)
+            {
+                try
+                {
+                    await Task.WhenAny(this.statisticsUpdateTask, Task.Delay(5000));
+                }
+                catch (Exception ex)
+                {
+                    this.logger.LogDebug(ex, "Statistics task ended with exception during stop");
+                }
+            }
+
             // 保存最终状态
             if (saveState)
             {
+                try
+                {
+                    await this.PersistStatisticsAsync();
+                }
+                catch (Exception ex)
+                {
+                    this.logger.LogWarning(ex, "Failed to persist final statistics");
+                }
+
                 await this.SaveFinalCrawlStateAsync();
             }
 
@@ -669,6 +699,7 @@ public class CrawlerEngine : IDisposable, IAsyncDisposable
         finally
         {
             this.isRunning = false;
+            this.isStopping = false;
             this.CurrentStatus = CrawlerStatus.Idle;
             this.workerTasks.Clear();
             this.cancellationTokenSource?.Dispose();
@@ -688,7 +719,7 @@ public class CrawlerEngine : IDisposable, IAsyncDisposable
 
         try
         {
-            while (!cancellationToken.IsCancellationRequested)
+            while (!cancellationToken.IsCancellationRequested && !this.isStopping)
             {
                 await Task.Delay(this.statisticsUpdateIntervalMs, cancellationToken);
 
@@ -718,6 +749,12 @@ public class CrawlerEngine : IDisposable, IAsyncDisposable
     /// <returns>任务完成时的任务.</returns>
     private async Task UpdateStatisticsAsync()
     {
+        // 已停止或正在停止时不再落库：组件可能已经释放，继续写只会得到 ObjectDisposed/连接已关闭
+        if (!this.isRunning || this.isStopping)
+        {
+            return;
+        }
+
         lock (this.statisticsLock)
         {
             this.currentStatistics ??= new CrawlStatistics();
@@ -1691,6 +1728,12 @@ public class CrawlerEngine : IDisposable, IAsyncDisposable
             await this.downloader.InitializeAsync();
             await this.parser.InitializeAsync();
             await this.storage.InitializeAsync();
+
+            // 元数据存储若不是同一个实例（外部自行注入），也必须初始化，否则连接未打开就写状态
+            if (this.metadataStore != null && !ReferenceEquals(this.metadataStore, this.storage))
+            {
+                await ((this.metadataStore as ICrawlerComponent)?.InitializeAsync() ?? Task.CompletedTask);
+            }
 
             // 初始化其他组件
             if (this.robotsTxtParser != null)
