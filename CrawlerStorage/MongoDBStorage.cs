@@ -94,7 +94,7 @@ using Microsoft.Extensions.Logging.Abstractions;
         public MongoDBStorage(string? connectionString, ILogger<MongoDBStorage>? logger)
         {
             this.connectionString = connectionString ?? "mongodb://localhost:27017";
-            this.databaseName = "crawler";
+            this.databaseName = ResolveDatabaseName(this.connectionString);
             this.logger = logger ?? NullLogger<MongoDBStorage>.Instance;
 
             // 配置MongoDB序列化约定
@@ -541,6 +541,26 @@ using Microsoft.Extensions.Logging.Abstractions;
         }
 
         /// <summary>
+        /// 解析数据库名称：连接串里显式带了库名（mongodb://host:port/mydb）就用它，
+        /// 这样集成测试、多环境下可以各自隔离；没带时退回默认的 crawler。
+        /// </summary>
+        /// <param name="connectionString">数据库连接字符串.</param>
+        /// <returns>数据库名称.</returns>
+        private static string ResolveDatabaseName(string connectionString)
+        {
+            try
+            {
+                var databaseName = MongoUrl.Create(connectionString).DatabaseName;
+                return string.IsNullOrWhiteSpace(databaseName) ? "crawler" : databaseName;
+            }
+            catch (Exception)
+            {
+                // 连接串格式异常时不要因为解析库名把构造搞崩，交给 MongoClient 去报真正的连接错误
+                return "crawler";
+            }
+        }
+
+        /// <summary>
         /// 配置MongoDB序列化约定.
         /// </summary>
         private static void ConfigureSerialization()
@@ -550,12 +570,17 @@ using Microsoft.Extensions.Logging.Abstractions;
             ConventionRegistry.Register("CamelCase", pack, t => true);
 
             // 注册自定义类型映射
+            // 注意：CrawlResult 没有 URL 字段，_id 没法映射成 request.url（BsonClassMap 只接受本类型的成员，
+            // 映射嵌套成员会在构造时抛 ArgumentOutOfRangeException），所以 _id 交给服务端生成 ObjectId，
+            // 由 CreateIndexesAsync 里 request.url 的唯一索引保证"一个 URL 一条文档"；
+            // 同时允许 _id 这类文档里存在、实体里没有的字段，否则读回来会报
+            // "Element '_id' does not match any field or property of class CrawlResult"。
             if (!BsonClassMap.IsClassMapRegistered(typeof(CrawlResult)))
             {
                 BsonClassMap.RegisterClassMap<CrawlResult>(cm =>
                 {
                     cm.AutoMap();
-                    cm.MapIdMember(cr => cr.Request.Url);
+                    cm.SetIgnoreExtraElements(true);
                 });
             }
 
@@ -585,6 +610,13 @@ using Microsoft.Extensions.Logging.Abstractions;
         private async Task CreateIndexesAsync()
         {
             // CrawlResults 索引
+            // request.url 唯一：SaveResultAsync 用 ReplaceOne(url, IsUpsert) 做幂等写入，
+            // 没有唯一约束时并发写入同一 URL 会产生重复文档。
+            await this.crawlResultsCollection.Indexes.CreateOneAsync(
+                new CreateIndexModel<CrawlResult>(
+                    Builders<CrawlResult>.IndexKeys.Ascending(cr => cr.Request.Url),
+                    new CreateIndexOptions { Unique = true }));
+
             await this.crawlResultsCollection.Indexes.CreateOneAsync(
                 new CreateIndexModel<CrawlResult>(
                     Builders<CrawlResult>.IndexKeys.Ascending(cr => cr.Request.Depth),
