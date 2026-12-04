@@ -10,6 +10,7 @@ using System.Text;
 using CrawlerFramework.CrawlerEntity.Models;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Newtonsoft.Json;
 using OpenTelemetry.Trace;
 
@@ -54,7 +55,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
         this.baseDirectory = baseDirectory ?? "crawler_data";
         this.contentDirectory = Path.Combine(this.baseDirectory, "content");
         this.metadataDirectory = Path.Combine(this.baseDirectory, "metadata");
-        this.logger = logger ?? new Logger<FileSystemStorage>(new LoggerFactory());
+        this.logger = logger ?? NullLogger<FileSystemStorage>.Instance;
 
         this.jsonSettings = new JsonSerializerSettings
         {

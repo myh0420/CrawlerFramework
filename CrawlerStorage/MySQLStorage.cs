@@ -12,6 +12,7 @@ namespace CrawlerFramework.CrawlerStorage
     using CrawlerFramework.CrawlerEntity.Models;
     using CrawlerFramework.CrawlerInterFaces.Interfaces;
     using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
     using MySql.Data.MySqlClient;
     using Newtonsoft.Json;
 
@@ -54,7 +55,7 @@ namespace CrawlerFramework.CrawlerStorage
         public MySQLStorage(string? connectionString, ILogger<MySQLStorage>? logger)
         {
             this.connectionString = connectionString ?? "Server=localhost;Database=crawler;Uid=root;Pwd=root;";
-            this.logger = logger ?? new Logger<MySQLStorage>(new LoggerFactory());
+            this.logger = logger ?? NullLogger<MySQLStorage>.Instance;
             this.connection = new MySqlConnection(this.connectionString);
         }
 

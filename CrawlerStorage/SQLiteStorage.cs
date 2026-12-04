@@ -15,6 +15,7 @@ namespace CrawlerFramework.CrawlerStorage
     using CrawlerFramework.CrawlerEntity.Models;
     using CrawlerFramework.CrawlerInterFaces.Interfaces;
     using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
     using Newtonsoft.Json;
 
     /// <summary>
@@ -56,7 +57,7 @@ namespace CrawlerFramework.CrawlerStorage
         public SQLiteStorage(string? databasePath, ILogger<SQLiteStorage>? logger)
         {
             this.databasePath = databasePath ?? "crawler.db";
-            this.logger = logger ?? new Logger<SQLiteStorage>(new LoggerFactory());
+            this.logger = logger ?? NullLogger<SQLiteStorage>.Instance;
             this.connection = new SQLiteConnection($"Data Source={this.databasePath};Version=3;");
         }
 

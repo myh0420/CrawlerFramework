@@ -11,6 +11,7 @@ namespace CrawlerFramework.CrawlerStorage
     using CrawlerFramework.CrawlerEntity.Models;
     using CrawlerFramework.CrawlerInterFaces.Interfaces;
     using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
     using MongoDB.Bson;
     using MongoDB.Bson.Serialization;
     using MongoDB.Bson.Serialization.Conventions;
@@ -94,7 +95,7 @@ namespace CrawlerFramework.CrawlerStorage
         {
             this.connectionString = connectionString ?? "mongodb://localhost:27017";
             this.databaseName = "crawler";
-            this.logger = logger ?? new Logger<MongoDBStorage>(new LoggerFactory());
+            this.logger = logger ?? NullLogger<MongoDBStorage>.Instance;
 
             // 配置MongoDB序列化约定
             ConfigureSerialization();

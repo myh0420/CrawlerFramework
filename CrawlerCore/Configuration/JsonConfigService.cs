@@ -14,6 +14,7 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
     using CrawlerFramework.CrawlerEntity.Configuration;
     using CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration;
     using Microsoft.Extensions.Logging;
+    using Microsoft.Extensions.Logging.Abstractions;
 
     /// <summary>
     /// JSON配置服务实现，用于从JSON文件加载和保存配置.
@@ -77,13 +78,11 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
             ISecurityService? securityService,
             string defaultConfigPath = "appsettings.json")
         {
-            var loggerFactory = new LoggerFactory();
-            this.logger = logger ?? new Logger<JsonConfigService>(loggerFactory);
+            this.logger = logger ?? NullLogger<JsonConfigService>.Instance;
             this.validator = validator ?? new ConfigValidator();
 
-            // 创建AesSecurityService专用的logger实例
-            var aesLogger = loggerFactory.CreateLogger<AesSecurityService>();
-            this.securityService = securityService ?? new AesSecurityService(aesLogger);
+            // 未注入安全服务时使用静默日志，避免为空日志工厂付出创建开销
+            this.securityService = securityService ?? new AesSecurityService(NullLogger<AesSecurityService>.Instance);
             this.defaultConfigPath = defaultConfigPath;
         }
 

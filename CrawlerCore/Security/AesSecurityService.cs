@@ -10,6 +10,7 @@ namespace  CrawlerFramework.CrawlerCore.Security
     using System.Text;
     using System.Threading.Tasks;
     using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
     /// <summary>
     /// AES加密服务实现，使用AES-256算法提供加密解密功能。
@@ -63,7 +64,7 @@ namespace  CrawlerFramework.CrawlerCore.Security
             string? encryptionKey = null,
             string? initializationVector = null)
         {
-            this.logger = logger ?? new Logger<AesSecurityService>(new LoggerFactory());
+            this.logger = logger ?? NullLogger<AesSecurityService>.Instance;
 
             // 密钥来源优先级：显式参数 > 环境变量。不再内置任何默认密钥。
             this.keyMaterial = !string.IsNullOrWhiteSpace(encryptionKey)

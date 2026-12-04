@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace CrawlerFramework.CrawlerDownloader.Services
 {
@@ -33,7 +34,7 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         /// <param name="logger">ILogger 实例（可选）</param>
         public RotatingUserAgentService(ILogger<RotatingUserAgentService>? logger = null)
         {
-            _logger = logger ?? new Logger<RotatingUserAgentService>(new LoggerFactory());
+            _logger = logger ?? NullLogger<RotatingUserAgentService>.Instance;
             _userAgents = [];
             _random = new Random();
             _currentIndex = 0;

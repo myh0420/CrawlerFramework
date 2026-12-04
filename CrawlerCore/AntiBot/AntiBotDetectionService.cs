@@ -12,6 +12,7 @@ using CrawlerFramework.CrawlerInterFaces.Interfaces;
 using CrawlerFramework.CrawlerInterFaces.Interfaces.AntiBot;
 using CrawlerFramework.CrawlerInterFaces.Models;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 /// <summary>
 /// 反爬虫检测服务类，用于检测网站的反爬虫措施并提供相应的处理建议.
@@ -31,7 +32,7 @@ public class AntiBotDetectionService : ICrawlerComponent
     /// <param name="detectors">外部注入的检测器集合；为空时使用内置默认检测器，便于容器注册与测试替换.</param>
     public AntiBotDetectionService(ILogger<AntiBotDetectionService>? logger, IEnumerable<IAntiBotDetector>? detectors = null)
     {
-        this.logger = logger ?? new Logger<AntiBotDetectionService>(new LoggerFactory());
+        this.logger = logger ?? NullLogger<AntiBotDetectionService>.Instance;
 
         this.detectors = detectors?.ToList() is { Count: > 0 } injected
             ? injected

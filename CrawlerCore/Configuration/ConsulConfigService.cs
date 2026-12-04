@@ -13,6 +13,7 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
     using CrawlerFramework.CrawlerEntity.Configuration;
     using CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration;
     using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
     /// <summary>
     /// Consul配置服务实现，用于从Consul配置中心加载和保存配置.
@@ -90,7 +91,7 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         /// <param name="localConfig">本地配置实例，作为默认配置使用.</param>
         public ConsulConfigService(ILogger<ConsulConfigService>? logger, IConfigValidator? validator, AppCrawlerConfig localConfig)
         {
-            this.logger = logger ?? new Logger<ConsulConfigService>(new LoggerFactory());
+            this.logger = logger ?? NullLogger<ConsulConfigService>.Instance;
             this.validator = validator ?? new ConfigValidator();
             this.currentConfig = localConfig;
         }
