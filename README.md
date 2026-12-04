@@ -768,18 +768,28 @@ dotnet build
 pwsh .\CrawlerCore.Tests\bin\Debug\net9.0\playwright.ps1 install chromium
 ```
 
-接入方式是装饰器，而不是把它注册成插件：
+接入方式是装饰器，而不是把它注册成插件。容器里一行搞定：
 
 ```csharp
-// httpDownloader 取容器里原有的下载器（例如 AdvancedDownloader）
+services.AddCrawlerDownloader();          // 先注册原有直连下载器
+services.AddHeadlessFallback(options =>
+{
+    options.MaxConcurrentPages = 2;       // Chromium 单页约 150-300MB，别开太大
+    options.NetworkIdleTimeout = TimeSpan.FromSeconds(5);
+});
+```
+
+`AddHeadlessFallback` 会替换容器里已有的 `IDownloader` 注册（引擎只取一个下载器实例），必须放在 `AddCrawlerDownloader()` 之后，否则直接抛 `InvalidOperationException`。手工构造的等价写法：
+
+```csharp
 var httpDownloader = serviceProvider.GetRequiredService<IDownloader>();
 
 var headless = new HeadlessDownloader(
     loggerFactory.CreateLogger<HeadlessDownloader>(),
     new HeadlessOptions
     {
-        MaxConcurrentPages = 2,                          // Chromium 单页约 150-300MB，别开太大
-        NetworkIdleTimeout = TimeSpan.FromSeconds(5),    // 长轮询站点不会 idle，超时即取当前 DOM
+        MaxConcurrentPages = 2,
+        NetworkIdleTimeout = TimeSpan.FromSeconds(5),
         BlockHeavyResources = true,                      // 阻断图片/字体/媒体
     });
 
@@ -790,9 +800,11 @@ var engine = new CrawlerEngine(scheduler, downloader, parser, storage, logger);
 
 渲染判定规则（`HeadlessRenderPolicy.ShouldRender`）：
 
-- 请求本身失败，或 `Content` 为空 / 短于 2048 字符 → 需要渲染；
-- 页面出现 "enable JavaScript" 之类提示 → 需要渲染；
-- 存在空挂载节点（`#app`、`#root`、`#__next`）且没有 `__NEXT_DATA__`、`__NUXT__` 等 hydration 数据 → 需要渲染；
+- 404 / 410 / 400 / 405 / 422 → **不渲染**，资源本身不存在，重放只会白烧一次浏览器；
+- 403 / 429 / 5xx、请求异常 → 渲染，这类失败多是反爬拦截或限流，真实浏览器常能过；
+- `Content` 为空或短于 2048 字符 → 渲染；
+- 页面出现 "enable JavaScript" 之类提示 → 渲染；
+- 存在空挂载节点（`#app`、`#root`、`#__next`）且没有 `__NEXT_DATA__`、`__NUXT__` 等 hydration 数据 → 渲染；
 - 服务端已输出正文的页面 → 直接返回直连结果，不启动浏览器。
 
 实现细节与代价：

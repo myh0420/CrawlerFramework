@@ -1,6 +1,7 @@
 using CrawlerFramework.CrawlerDownloader.Headless;
 using CrawlerFramework.CrawlerEntity.Models;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
+using Microsoft.Extensions.DependencyInjection;
 using Moq;
 using Xunit;
 
@@ -83,6 +84,90 @@ public class HeadlessRenderPolicyTests
         };
 
         Assert.True(HeadlessRenderPolicy.ShouldRender(result));
+    }
+
+    [Theory]
+    [InlineData(404)]
+    [InlineData(410)]
+    [InlineData(400)]
+    [InlineData(422)]
+    public void ShouldRender_MissingResource_ReturnsFalse(int statusCode)
+    {
+        var result = new DownloadResult
+        {
+            IsSuccess = false,
+            StatusCode = statusCode,
+            Content = string.Empty,
+        };
+
+        Assert.False(HeadlessRenderPolicy.ShouldRender(result));
+    }
+
+    [Theory]
+    [InlineData(403)]
+    [InlineData(429)]
+    public void ShouldRender_BlockedOrThrottled_ReturnsTrue(int statusCode)
+    {
+        var result = new DownloadResult
+        {
+            IsSuccess = false,
+            StatusCode = statusCode,
+            Content = string.Empty,
+        };
+
+        Assert.True(HeadlessRenderPolicy.ShouldRender(result));
+    }
+}
+
+public class HeadlessServiceCollectionExtensionsTests
+{
+    [Fact]
+    public void AddHeadlessFallback_WrapsExistingDownloader()
+    {
+        var primary = new Mock<IDownloader>();
+        primary.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult { IsSuccess = true, Content = string.Empty, StatusCode = 200 });
+
+        var services = new ServiceCollection();
+        services.AddSingleton(primary.Object);
+        services.AddHeadlessFallback();
+
+        using var provider = services.BuildServiceProvider();
+        var resolved = provider.GetRequiredService<IDownloader>();
+
+        Assert.IsType<HeadlessFallbackDownloader>(resolved);
+        Assert.Same(resolved, provider.GetRequiredService<IDownloader>());
+        Assert.NotNull(provider.GetRequiredService<HeadlessDownloader>());
+    }
+
+    [Fact]
+    public async Task AddHeadlessFallback_ResolvedDownloader_StillCallsOriginalFirst()
+    {
+        var primary = new Mock<IDownloader>();
+        var richHtml = "<html><body>" + new string('p', 3000) + "</body></html>";
+
+        primary.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult { IsSuccess = true, Content = richHtml, StatusCode = 200 });
+
+        var services = new ServiceCollection();
+        services.AddSingleton(primary.Object);
+        services.AddHeadlessFallback();
+
+        using var provider = services.BuildServiceProvider();
+        var downloader = provider.GetRequiredService<IDownloader>();
+
+        var result = await downloader.DownloadAsync(new CrawlRequest { Url = "https://example.com/list" });
+
+        Assert.Equal(richHtml, result.Content);
+        primary.Verify(d => d.DownloadAsync(It.IsAny<CrawlRequest>()), Times.Once);
+    }
+
+    [Fact]
+    public void AddHeadlessFallback_WithoutDownloader_Throws()
+    {
+        var services = new ServiceCollection();
+
+        Assert.Throws<InvalidOperationException>(() => services.AddHeadlessFallback());
     }
 }
 
