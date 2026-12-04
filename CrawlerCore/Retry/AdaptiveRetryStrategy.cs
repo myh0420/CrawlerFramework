@@ -272,7 +272,7 @@ namespace CrawlerFramework.CrawlerCore.Retry
         {
             // 基础指数退避
             var baseDelay = Math.Pow(2, currentRetryCount) * 1000; // 1s, 2s, 4s...
-            var jitter = new Random().Next(0, 500); // 最多500ms抖动
+            var jitter = Random.Shared.Next(0, 500); // 最多500ms抖动
 
             // 基于连续错误次数和总错误次数调整延迟
             var errorMultiplier = 1.0;

@@ -25,9 +25,9 @@ CrawlerFramework/
 - 🔌 **可扩展**：模块化设计，易于扩展新功能
 - 📝 **内容解析**：支持HTML、纯文本、JSON等多种内容类型，安全的HTML文档处理
 - ⏱️ **域名请求节流**：基于域名的动态延迟调整，支持请求类型感知节流
-- 📡 **分布式任务调度**：支持多节点部署，防止重复处理
+- 📡 **多线程并发调度**：单进程内多 worker 并发抓取，任务 ID 全局唯一（跨节点去重尚未实现）
 - 🎯 **优先级队列优化**：基于深度、内容类型、域重要性和等待时间的智能优先级计算
-- 🔄 **URL归一化**：（计划实现）URL标准化处理，避免重复处理相同内容
+- 🔄 **URL归一化**：scheme 与 host 小写、查询参数排序去重、去除锚点，path 与参数值保持原样
 - 📈 **动态延迟调整**：根据服务器响应自动调整延迟，防止服务器压力过大
 
 ## 2. 快速开始
@@ -280,27 +280,14 @@ services.AddCrawlerCore()
     .AddFileSystemStorage("throttled_crawler_data")
     .AddCrawlerDownloader()
     .AddCrawlerParser()
-    .AddCrawlerScheduler()
-    .AddDomainDelayManager(options =>
-    {
-        // 设置默认延迟
-        options.DefaultDelay = TimeSpan.FromSeconds(1);
-        // 设置最小和最大延迟限制
-        options.MinDelay = TimeSpan.FromMilliseconds(100);
-        options.MaxDelay = TimeSpan.FromSeconds(10);
-        // 设置请求类型特定延迟
-        options.RequestTypeDelays = new Dictionary<string, TimeSpan>
-        {
-            { "html", TimeSpan.FromSeconds(1) },
-            { "pdf", TimeSpan.FromSeconds(2) },
-            { "image", TimeSpan.FromMilliseconds(500) },
-            { "api", TimeSpan.FromSeconds(0.5) }
-        };
-    });
+    .AddCrawlerScheduler();
 
-var serviceProvider = serviceProvider = services.BuildServiceProvider();
+var serviceProvider = services.BuildServiceProvider();
 var crawler = serviceProvider.GetRequiredService<CrawlerEngine>();
 var delayManager = serviceProvider.GetRequiredService<IDomainDelayManager>();
+
+// 域名延迟由 IDomainDelayManager（默认实现 SimpleDomainDelayManager）统一管理，
+// 可通过 SetDelay / IncreaseDelay / DecreaseDelay 在运行时调整：
 
 // 手动调整特定域名的延迟
 delayManager.SetDelay("example.com", TimeSpan.FromSeconds(3));
@@ -320,27 +307,18 @@ services.AddLogging(builder => builder.AddConsole());
 // 添加带优化功能的爬虫服务
 services.AddAdvancedCrawler(config =>
 {
-    config.EnableUrlNormalization = true;
     config.RespectRobotsTxt = true;
 })
 .AddCrawlerHttpClient()
 .AddFileSystemStorage("optimized_crawler_data")
 .AddCrawlerDownloader()
 .AddCrawlerParser()
-.AddCrawlerScheduler(options =>
-{
-    // 设置优先级队列选项
-    options.HighPriorityDomains = new[] { "example.com", "news.example.com" };
-    options.ContentTypePriorities = new Dictionary<string, int>
-    {
-        { "html", 10 },
-        { "pdf", 5 },
-        { "image", 1 },
-        { "api", 7 }
-    };
-    // 设置等待时间影响优先级的阈值
-    options.PriorityIncreaseThreshold = TimeSpan.FromMinutes(5);
-});
+.AddCrawlerScheduler();
+
+// URL 归一化与优先级由 PriorityScheduler 内置实现，无需额外开关：
+// - 归一化：scheme/host 小写、查询参数排序去重、去锚点、去默认端口
+// - 优先级：基础优先级 − 深度惩罚 + URL 模式加成 + 域名性能修正 + 等待时间补偿
+// 优先级调整参数当前为内置策略常量，如需按站点定制可继承 PriorityScheduler 覆盖 CalculatePriority
 
 var serviceProvider = services.BuildServiceProvider();
 var crawler = serviceProvider.GetRequiredService<CrawlerEngine>();
@@ -349,21 +327,19 @@ var crawler = serviceProvider.GetRequiredService<CrawlerEngine>();
 await crawler.StartAsync(config);
 ```
 
-### 4.4 分布式任务调度
+### 4.4 多 worker 并发与任务 ID
 
 ```csharp
-// 配置分布式爬虫
+// 单进程内多 worker 并发抓取
 var services = new ServiceCollection();
 services.AddLogging(builder => builder.AddConsole());
 
-// 添加分布式爬虫服务
 services.AddAdvancedCrawler(config =>
 {
-    config.EnableDistributedScheduling = true;
-    config.MachineName = "crawler-node-1"; // 唯一机器名，用于生成唯一任务ID
+    config.MaxConcurrentTasks = 10; // worker 数量
 })
 .AddCrawlerHttpClient()
-.AddFileSystemStorage("distributed_crawler_data")
+.AddFileSystemStorage("concurrent_crawler_data")
 .AddCrawlerDownloader()
 .AddCrawlerParser()
 .AddCrawlerScheduler();
@@ -374,6 +350,9 @@ var crawler = serviceProvider.GetRequiredService<CrawlerEngine>();
 // 启动爬虫
 await crawler.StartAsync(config);
 ```
+
+> 说明：当前版本为**单进程多 worker** 调度，任务 ID 由 `task_{机器名}_` 前缀 + 域名 + 时间戳 + 计数器组成，可保证单机内唯一。
+> 跨节点去重（分布式共享队列 / 全局去重表）尚未实现，多节点同时抓同一批 URL 仍会重复处理。
 
 ### 4.5 代理和User-Agent轮换
 
@@ -706,6 +685,23 @@ string jsonData = parseResult.ExtractedData["json"] as string; // JSON数据
 ```
 
 **注**：AI辅助解析功能目前处于计划阶段，尚未实现。
+
+### 敏感配置加密
+
+配置文件中的代理地址等敏感字段由 `AesSecurityService` 加密保存。自本版本起**不再内置默认密钥**，启用加密前必须提供密钥，否则首次加解密会抛出 `InvalidOperationException`：
+
+```bash
+# 通过环境变量提供（推荐）
+setx CRAWLER_AES_KEY "your-strong-key-at-least-16-chars"
+```
+
+或在代码中显式传入：
+
+```csharp
+var security = new AesSecurityService(logger, encryptionKey: "your-strong-key");
+```
+
+密钥经 PBKDF2（SHA256，10 万次迭代）派生为 256 位 Key 与 128 位 IV；更换密钥后旧密文将无法解密，需重新保存配置。
 
 ### 7.3 自定义下载器
 

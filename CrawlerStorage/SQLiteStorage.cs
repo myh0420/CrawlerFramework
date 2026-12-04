@@ -28,6 +28,11 @@ namespace CrawlerFramework.CrawlerStorage
         private readonly SQLiteConnection connection;
 
         /// <summary>
+        /// 连接访问串行锁：SQLiteConnection 非线程安全，多 worker 并发写入时必须互斥.
+        /// </summary>
+        private readonly SemaphoreSlim dbLock = new(1, 1);
+
+        /// <summary>
         /// 日志记录器.
         /// </summary>
         private readonly ILogger<SQLiteStorage> logger;
@@ -96,10 +101,14 @@ namespace CrawlerFramework.CrawlerStorage
                 return;
             }
 
-            using var transaction = this.connection.BeginTransaction();
-
+            // SQLiteConnection 非线程安全：同一连接上的写入必须串行，避免多 worker 并发时 "database is locked"
+            await this.dbLock.WaitAsync();
             try
             {
+                using var transaction = this.connection.BeginTransaction();
+
+                try
+                {
                 // 批量插入CrawlResults
                 var crawlResultsCommand = new SQLiteCommand(
                     @"INSERT OR REPLACE INTO CrawlResults 
@@ -238,12 +247,17 @@ namespace CrawlerFramework.CrawlerStorage
 
                 transaction.Commit();
                 this.logger.LogDebug("Batch saved {Count} crawl results to SQLite", results.Count);
+                }
+                catch (Exception ex)
+                {
+                    transaction.Rollback();
+                    this.logger.LogError(ex, "Failed to batch save crawl results");
+                    throw;
+                }
             }
-            catch (Exception ex)
+            finally
             {
-                transaction.Rollback();
-                this.logger.LogError(ex, "Failed to batch save crawl results");
-                throw;
+                this.dbLock.Release();
             }
         }
 

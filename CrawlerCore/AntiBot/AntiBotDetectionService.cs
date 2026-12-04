@@ -28,23 +28,28 @@ public class AntiBotDetectionService : ICrawlerComponent
     /// 初始化 <see cref="AntiBotDetectionService"/> 类的新实例.
     /// </summary>
     /// <param name="logger">日志记录器实例，用于记录反爬虫检测相关的日志信息.如果为null，则使用默认的LoggerFactory创建新实例.</param>
-    public AntiBotDetectionService(ILogger<AntiBotDetectionService>? logger)
+    /// <param name="detectors">外部注入的检测器集合；为空时使用内置默认检测器，便于容器注册与测试替换.</param>
+    public AntiBotDetectionService(ILogger<AntiBotDetectionService>? logger, IEnumerable<IAntiBotDetector>? detectors = null)
     {
         this.logger = logger ?? new Logger<AntiBotDetectionService>(new LoggerFactory());
+
+        this.detectors = detectors?.ToList() is { Count: > 0 } injected
+            ? injected
+            : [
+                new CaptchaDetector(),
+                new RateLimitDetector(),
+                new IpBlockDetector(),
+                new JsChallengeDetector(),
+                new CookieTrackingDetector(),
+                new UserAgentDetector(),
+                new RequestDelayDetector(),
+            ];
     }
 
     /// <summary>
-    /// 反爬虫检测器列表，包含多种类型的反爬虫检测实现.
+    /// 反爬虫检测器列表，默认内置多种检测实现，可由容器注入覆盖.
     /// </summary>
-    private readonly List<IAntiBotDetector> detectors = [
-            new CaptchaDetector(),
-            new RateLimitDetector(),
-            new IpBlockDetector(),
-            new JsChallengeDetector(),
-            new CookieTrackingDetector(),
-            new UserAgentDetector(),
-            new RequestDelayDetector()
-        ];
+    private readonly List<IAntiBotDetector> detectors;
 
     /// <summary>
     /// 表示反爬虫检测服务是否已初始化.
@@ -85,6 +90,23 @@ public class AntiBotDetectionService : ICrawlerComponent
     }
 
     /// <summary>
+    /// 需要跳过的域名黑名单，可在运行时通过配置追加；默认为空，避免示例域名误伤真实站点.
+    /// </summary>
+    private readonly HashSet<string> blockedHosts = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 追加需要跳过的域名.
+    /// </summary>
+    /// <param name="host">域名.</param>
+    public void AddBlockedHost(string host)
+    {
+        if (!string.IsNullOrWhiteSpace(host))
+        {
+            this.blockedHosts.Add(host.Trim());
+        }
+    }
+
+    /// <summary>
     /// 检查是否应该处理给定的URL.
     /// </summary>
     /// <param name="url">要检查的URL.</param>
@@ -94,16 +116,12 @@ public class AntiBotDetectionService : ICrawlerComponent
     /// </remarks>
     public bool ShouldProcess(string url)
     {
-        // 这里可以添加基于URL的过滤规则
-        // 例如：检查是否是已知的反爬虫严格网站
         try
         {
             var uri = new Uri(url);
             var host = uri.Host;
 
-            // 示例：添加一些简单的规则
-            var blockedHosts = new List<string> { "example.com" };
-            return !blockedHosts.Contains(host);
+            return !this.blockedHosts.Contains(host);
         }
         catch (UriFormatException ex)
         {

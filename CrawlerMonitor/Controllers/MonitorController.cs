@@ -354,23 +354,26 @@ public class MonitorController : ControllerBase
             // 从存储提供程序获取最近的URL记录，然后从中筛选错误
             var recentUrls = await this.storageProvider.GetByDomainAsync(string.Empty, count * 2);
 
-            // 这里应该从存储提供程序获取真实的错误记录
-            // 但由于我们没有实现错误记录存储，我们使用模拟数据来展示概念
-            var recentErrors = Enumerable.Range(1, count).Select(i => new
-            {
-                Id = i,
-                Url = "https://yy.suyang123.com/sample/" + i + ".html",
-                ErrorType = ErrorTypes[new Random().Next(ErrorTypes.Length)],
-                ErrorMessage = "Sample error message for URL " + i,
-                Timestamp = DateTime.UtcNow.AddMinutes(-i * 5),
-                StatusCode = StatusCodes[new Random().Next(StatusCodes.Length)],
-                RetryCount = new Random().Next(0, 3),
-            });
+            // 只返回存储中真实存在的失败记录，不再随机编造示例数据
+            var recentErrors = (recentUrls ?? Enumerable.Empty<CrawlResult>())
+                .Where(r => r?.DownloadResult != null && !r.DownloadResult.IsSuccess)
+                .Take(count)
+                .Select((r, index) => new
+                {
+                    Id = index + 1,
+                    Url = r.Request?.Url ?? string.Empty,
+                    ErrorType = ClassifyError(r),
+                    ErrorMessage = r.DownloadResult.ErrorMessage ?? string.Empty,
+                    Timestamp = r.ProcessedAt,
+                    StatusCode = r.DownloadResult.StatusCode,
+                    RetryCount = r.Request?.RetryCount ?? 0,
+                })
+                .ToList();
 
             return this.Ok(new
             {
                 Errors = recentErrors,
-                Total = count,
+                Total = recentErrors.Count,
                 Timestamp = DateTime.UtcNow,
             });
         }
@@ -402,5 +405,24 @@ public class MonitorController : ControllerBase
                 r.DownloadResult.ContentType,
                 ContentLength = r.DownloadResult.RawData?.Length ?? 0,
             });
+    }
+
+    /// <summary>
+    /// 根据状态码与错误信息归类错误类型.
+    /// </summary>
+    /// <param name="result">爬取结果.</param>
+    /// <returns>错误类型.</returns>
+    private static string ClassifyError(CrawlResult result)
+    {
+        var statusCode = result.DownloadResult.StatusCode;
+
+        return statusCode switch
+        {
+            0 => "Network",
+            403 or 429 => "AntiBot",
+            408 or 504 => "Timeout",
+            >= 400 => "Http",
+            _ => string.IsNullOrEmpty(result.DownloadResult.ErrorMessage) ? "Unknown" : "Parse",
+        };
     }
 }

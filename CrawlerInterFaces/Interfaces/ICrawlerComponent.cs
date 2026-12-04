@@ -80,6 +80,18 @@ public interface IScheduler : ICrawlerComponent
     /// <returns>下一个爬取请求</returns>
     Task<CrawlRequest?> GetNextAsync();
     /// <summary>
+    /// 标记请求处理成功，之后不再重复入队
+    /// </summary>
+    /// <param name="request">已处理完成的请求</param>
+    Task CompleteAsync(CrawlRequest request);
+    /// <summary>
+    /// 标记请求处理失败，未超过重试上限时自动回到队列
+    /// </summary>
+    /// <param name="request">处理失败的请求</param>
+    /// <param name="reason">失败原因</param>
+    /// <returns>是否已重新入队等待重试</returns>
+    Task<bool> FailAsync(CrawlRequest request, string reason);
+    /// <summary>
     /// 等待队列中的请求数量
     /// </summary>
     int QueuedCount { get; }

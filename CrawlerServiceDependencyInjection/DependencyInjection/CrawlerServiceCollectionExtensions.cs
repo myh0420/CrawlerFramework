@@ -8,6 +8,7 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
     using CrawlerFramework.CrawlerCore.Security;
     using CrawlerFramework.CrawlerCore.AI;
     using CrawlerFramework.CrawlerCore.AntiBot;
+    using CrawlerFramework.CrawlerInterFaces.Interfaces.AntiBot;
     using CrawlerFramework.CrawlerCore.Configuration;
     using CrawlerFramework.CrawlerCore.ErrorHandling;
     using CrawlerFramework.CrawlerCore.Export;
@@ -152,6 +153,15 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
             services.AddSingleton(config);
 
             // 注册高级服务
+            // 反爬检测器以接口注册，默认七件套由容器注入，便于替换与单元测试
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IAntiBotDetector, CaptchaDetector>());
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IAntiBotDetector, RateLimitDetector>());
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IAntiBotDetector, IpBlockDetector>());
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IAntiBotDetector, JsChallengeDetector>());
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IAntiBotDetector, CookieTrackingDetector>());
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IAntiBotDetector, UserAgentDetector>());
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IAntiBotDetector, RequestDelayDetector>());
+
             services.TryAddSingleton<AntiBotDetectionService>();
             services.TryAddSingleton<IAntiBotEvasionService, AntiBotEvasionService>();
             services.TryAddSingleton<AdaptiveRetryStrategy>(sp =>

@@ -26,6 +26,11 @@ namespace CrawlerFramework.CrawlerStorage
         private readonly MySqlConnection connection;
 
         /// <summary>
+        /// 连接访问串行锁：MySqlConnection 非线程安全，多 worker 并发写入时必须互斥.
+        /// </summary>
+        private readonly SemaphoreSlim dbLock = new(1, 1);
+
+        /// <summary>
         /// 日志记录器.
         /// </summary>
         private readonly ILogger<MySQLStorage> logger;
@@ -94,10 +99,14 @@ namespace CrawlerFramework.CrawlerStorage
                 return;
             }
 
-            using var transaction = await this.connection.BeginTransactionAsync();
-
+            // MySqlConnection 非线程安全：同一连接上的写入必须串行，避免多 worker 并发时互相覆盖事务
+            await this.dbLock.WaitAsync();
             try
             {
+                using var transaction = await this.connection.BeginTransactionAsync();
+
+                try
+                {
                 // 批量插入CrawlResults
                 var crawlResultsCommand = new MySqlCommand(
                     @"INSERT INTO CrawlResults 
@@ -257,10 +266,15 @@ namespace CrawlerFramework.CrawlerStorage
                 this.logger.LogDebug("Batch saved {Count} crawl results to MySQL", results.Count);
             }
             catch (Exception ex)
+                {
+                    await transaction.RollbackAsync();
+                    this.logger.LogError(ex, "Failed to batch save crawl results");
+                    throw;
+                }
+            }
+            finally
             {
-                await transaction.RollbackAsync();
-                this.logger.LogError(ex, "Failed to batch save crawl results");
-                throw;
+                this.dbLock.Release();
             }
         }
 

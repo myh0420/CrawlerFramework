@@ -975,6 +975,7 @@ public class CrawlerEngine : IDisposable
             {
                 this.logger.LogDebug("URL {Url} exceeds max depth ({Depth})", request.Url, request.Depth);
                 this.metrics?.RecordUrlFailed(request.Url);
+                await this.scheduler.CompleteAsync(request);
                 return;
             }
 
@@ -986,6 +987,7 @@ public class CrawlerEngine : IDisposable
             {
                 this.logger.LogWarning("Failed to download {Url}", request.Url);
                 this.metrics?.RecordUrlFailed(request.Url);
+                await this.scheduler.FailAsync(request, "download returned no result");
                 return;
             }
 
@@ -1006,6 +1008,7 @@ public class CrawlerEngine : IDisposable
             {
                 this.logger.LogWarning("Failed to parse {Url}", request.Url);
                 this.metrics?.RecordUrlFailed(request.Url);
+                await this.scheduler.FailAsync(request, "parse returned no result");
                 return;
             }
 
@@ -1071,6 +1074,7 @@ public class CrawlerEngine : IDisposable
             }
 
             // 触发爬取完成事件
+            await this.scheduler.CompleteAsync(request);
             this.OnCrawlCompleted?.Invoke(this, new CrawlCompletedEventArgs
             {
                 Url = request.Url,
@@ -1084,6 +1088,7 @@ public class CrawlerEngine : IDisposable
         {
             this.logger.LogDebug("Request processing canceled for {Url}", request.Url);
             this.metrics?.RecordUrlFailed(request.Url);
+            await this.scheduler.FailAsync(request, "request canceled");
         }
         catch (Exception ex)
         {
@@ -1102,6 +1107,9 @@ public class CrawlerEngine : IDisposable
             }
 
             this.metrics?.RecordUrlFailed(request.Url);
+
+            // 交回调度器：未超过重试上限时自动回队，避免失败即永久丢失
+            await this.scheduler.FailAsync(request, ex.Message);
 
             // 触发爬取错误事件
             this.OnCrawlError?.Invoke(this, new CrawlErrorEventArgs
