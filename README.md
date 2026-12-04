@@ -434,6 +434,31 @@ Console.WriteLine($"Total URLs: {statistics.TotalUrlsProcessed}");
 Console.WriteLine($"Success Rate: {(double)statistics.SuccessCount / statistics.TotalUrlsProcessed:P2}");
 ```
 
+### 4.8 断点续爬（URL 状态快照）
+
+调度器默认只在内存里记录 URL 状态，进程重启后已抓过的页面会重新入队。给 `StateFilePath` 一个路径即可落盘：
+
+```csharp
+services.AddCrawlerScheduler("crawler-state.json");
+```
+
+或手工构造：
+
+```csharp
+var scheduler = new PriorityScheduler(urlFilter, delayManager, logger)
+{
+    StateFilePath = "crawler-state.json",
+};
+await scheduler.InitializeAsync();   // 启动时回填已完成/已失败记录
+```
+
+行为说明：
+
+- 只保存 `Done` 与 `Failed` 两种终态，排队中和执行中的 URL 不保留，重启后由种子地址或链接发现重新入队；
+- 每完成 200 个 URL 落一次快照，`ShutdownAsync` 再补一次全量，避免逐条写盘；
+- 写入用临时文件加 `File.Move` 替换，进程被杀不会留下半个 JSON；
+- 快照损坏或版本不符时按"没有历史"处理，只打日志，不影响启动。
+
 ## 5. API参考文档
 
 ### 5.1 CrawlerEngine - 核心爬虫引擎

@@ -440,9 +440,20 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
         /// <remarks>
         /// 此方法默认使用文件系统存储，避免在注册时依赖配置服务。.
         /// </remarks>
-        public static IServiceCollection AddCrawlerScheduler(this IServiceCollection services)
+        public static IServiceCollection AddCrawlerScheduler(this IServiceCollection services, string? stateFilePath = null)
         {
-            services.TryAddSingleton<IScheduler, PriorityScheduler>();
+            services.TryAddSingleton<IScheduler>(provider =>
+            {
+                var scheduler = new PriorityScheduler(
+                    provider.GetRequiredService<IUrlFilter>(),
+                    provider.GetRequiredService<IDomainDelayManager>(),
+                    provider.GetRequiredService<ILogger<PriorityScheduler>>());
+
+                // 指定快照路径后，重启会跳过上次已完成的 URL
+                scheduler.StateFilePath = stateFilePath;
+                return scheduler;
+            });
+
             return services;
         }
     }

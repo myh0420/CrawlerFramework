@@ -163,6 +163,75 @@ public class PrioritySchedulerTests
     }
 
     [Fact]
+    public async Task StateFilePath_Restart_SkipsAlreadyCompletedUrls()
+    {
+        var snapshotPath = Path.Combine(Path.GetTempPath(), $"crawler-state-{Guid.NewGuid():N}.json");
+
+        try
+        {
+            var first = CreateScheduler(snapshotPath);
+            await first.InitializeAsync();
+
+            var request = new CrawlRequest
+            {
+                Url = "https://example.com/done-page",
+                Depth = 0,
+                Priority = 10,
+            };
+
+            await first.AddUrlAsync(request);
+            var running = await first.GetNextAsync();
+            Assert.NotNull(running);
+            await first.CompleteAsync(running);
+            await first.ShutdownAsync();
+
+            Assert.True(File.Exists(snapshotPath));
+
+            // 重启：同一个 URL 应被识别为已处理，不再入队
+            var second = CreateScheduler(snapshotPath);
+            await second.InitializeAsync();
+
+            var accepted = await second.AddUrlAsync(new CrawlRequest
+            {
+                Url = "https://example.com/done-page",
+                Depth = 0,
+                Priority = 10,
+            });
+
+            Assert.False(accepted);
+            Assert.Equal(1, second.ProcessedCount);
+
+            // 新 URL 仍可正常入队
+            var newAccepted = await second.AddUrlAsync(new CrawlRequest
+            {
+                Url = "https://example.com/fresh-page",
+                Depth = 0,
+                Priority = 10,
+            });
+
+            Assert.True(newAccepted);
+        }
+        finally
+        {
+            if (File.Exists(snapshotPath))
+            {
+                File.Delete(snapshotPath);
+            }
+        }
+    }
+
+    private PriorityScheduler CreateScheduler(string? snapshotPath = null)
+    {
+        return new PriorityScheduler(
+            _mockUrlFilter.Object,
+            _mockDomainDelayManager.Object,
+            _mockLogger.Object)
+        {
+            StateFilePath = snapshotPath,
+        };
+    }
+
+    [Fact]
     public async Task FailAsync_WithRetryableFalse_GoesToDeadLetterImmediately()
     {
         var request = new CrawlRequest

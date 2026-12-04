@@ -75,6 +75,34 @@ public class PriorityScheduler : IScheduler
     private readonly ILogger<PriorityScheduler> _logger;
 
     /// <summary>
+    /// 每完成多少个 URL 落一次状态快照
+    /// </summary>
+    private const int SnapshotEveryNCompletions = 200;
+
+    /// <summary>
+    /// URL 状态快照存储，仅在设置 <see cref="StateFilePath"/> 后启用
+    /// </summary>
+    private UrlStateSnapshotStore? _snapshotStore;
+
+    /// <summary>
+    /// 快照写入闸门，避免周期落盘与关闭落盘并发写同一个文件
+    /// </summary>
+    private readonly SemaphoreSlim _snapshotGate = new(1, 1);
+
+    /// <summary>
+    /// 距离上次快照完成的 URL 数量
+    /// </summary>
+    private int _completedSinceSnapshot;
+
+    /// <summary>
+    /// Gets or sets 状态快照文件路径；设置后重启时可跳过已处理 URL，为 null 表示不落盘
+    /// </summary>
+    /// <remarks>
+    /// 不需要新增构造参数，容器注册与手工 new 都不受影响。
+    /// </remarks>
+    public string? StateFilePath { get; set; }
+
+    /// <summary>
     /// 初始化 <see cref="PriorityScheduler"/> 类的新实例.
     /// </summary>
     /// <param name="urlFilter">URL过滤器，用于判断是否允许处理特定URL</param>
@@ -207,8 +235,55 @@ public class PriorityScheduler : IScheduler
     /// </summary>
     public async Task InitializeAsync()
     {
+        if (!string.IsNullOrWhiteSpace(this.StateFilePath))
+        {
+            _snapshotStore = new UrlStateSnapshotStore(this.StateFilePath);
+            var entries = await _snapshotStore.LoadAsync();
+
+            int restoredDone = 0;
+            int restoredFailed = 0;
+
+            foreach (var entry in entries)
+            {
+                if (string.IsNullOrEmpty(entry.Url) || !Enum.IsDefined(typeof(UrlState), entry.State))
+                {
+                    continue;
+                }
+
+                var state = (UrlState)entry.State;
+                if (state != UrlState.Done && state != UrlState.Failed)
+                {
+                    // 排队中与执行中的条目重启后没有意义，交给种子或链接发现重新入队
+                    continue;
+                }
+
+                if (!_urlStates.TryAdd(entry.Url, state))
+                {
+                    continue;
+                }
+
+                if (state == UrlState.Done)
+                {
+                    _completionOrder.Enqueue(entry.Url);
+                    restoredDone++;
+                }
+                else
+                {
+                    restoredFailed++;
+                }
+            }
+
+            Interlocked.Add(ref _processedCount, restoredDone);
+            Interlocked.Add(ref _errorCount, restoredFailed);
+
+            _logger.LogInformation(
+                "Restored URL state from {Path}: {Done} completed, {Failed} failed",
+                this.StateFilePath,
+                restoredDone,
+                restoredFailed);
+        }
+
         _logger.LogInformation("PriorityScheduler initialized with distributed support");
-        await Task.CompletedTask;
     }
 
     /// <summary>
@@ -451,7 +526,7 @@ public class PriorityScheduler : IScheduler
             this.TrimTrackedUrls();
         }
 
-        return Task.CompletedTask;
+        return this.MaybeSaveSnapshotAsync();
     }
 
     /// <summary>
@@ -693,8 +768,71 @@ public class PriorityScheduler : IScheduler
     /// </summary>  
     public async Task ShutdownAsync()
     {
+        // 关闭前落一次全量快照，保证下次启动能跳过已完成的 URL
+        await this.SaveSnapshotAsync();
+
         _logger.LogInformation("PriorityScheduler shutting down. Processed {Count} URLs.", ProcessedCount);
-        await Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// 每完成一定数量 URL 落一次快照，避免每条都写盘
+    /// </summary>
+    /// <returns>快照写入任务</returns>
+    private async Task MaybeSaveSnapshotAsync()
+    {
+        if (_snapshotStore == null)
+        {
+            return;
+        }
+
+        if (Interlocked.Increment(ref _completedSinceSnapshot) % SnapshotEveryNCompletions != 0)
+        {
+            return;
+        }
+
+        await this.SaveSnapshotAsync();
+    }
+
+    /// <summary>
+    /// 把已完成与最终失败的 URL 写入快照文件
+    /// </summary>
+    /// <returns>写入完成的任务</returns>
+    private async Task SaveSnapshotAsync()
+    {
+        if (_snapshotStore == null)
+        {
+            return;
+        }
+
+        await _snapshotGate.WaitAsync();
+        try
+        {
+            var entries = new List<UrlStateSnapshotStore.SnapshotEntry>();
+            foreach (var pair in _urlStates)
+            {
+                if (pair.Value is UrlState.Done or UrlState.Failed)
+                {
+                    entries.Add(new UrlStateSnapshotStore.SnapshotEntry
+                    {
+                        Url = pair.Key,
+                        State = (int)pair.Value,
+                    });
+                }
+            }
+
+            await _snapshotStore.SaveAsync(entries);
+            Interlocked.Exchange(ref _completedSinceSnapshot, 0);
+            _logger.LogDebug("Saved URL state snapshot with {Count} entries", entries.Count);
+        }
+        catch (Exception ex)
+        {
+            // 落盘失败不应影响爬取主流程
+            _logger.LogWarning(ex, "Failed to save URL state snapshot to {Path}", this.StateFilePath);
+        }
+        finally
+        {
+            _snapshotGate.Release();
+        }
     }
 
     /// <summary>
