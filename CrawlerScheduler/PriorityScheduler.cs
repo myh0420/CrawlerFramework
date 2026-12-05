@@ -61,6 +61,11 @@ public class PriorityScheduler : IScheduler
     /// 域名仍在冷却期时，默认延后多少秒重投
     /// </summary>
     private const int DelayedRequeueSeconds = 2;
+
+    /// <summary>
+    /// 单次出队最多扫描的队列条数，避免域名冷却期整队列空转.
+    /// </summary>
+    private const int MaxScanPerDequeue = 32;
     /// <summary>
     /// 域名并发许可已满时，默认延后多少毫秒重投
     /// </summary>
@@ -492,7 +497,9 @@ public class PriorityScheduler : IScheduler
 
                 if (scanBudget == 0)
                 {
-                    scanBudget = Math.Max(1, _priorityQueue.Count);
+                    // 单次调用最多扫 32 条：整批 URL 都在同一域名冷却期时，
+                    // 按队列长度扫描会让每次空转都把全队列翻一遍，白烧 CPU。
+                    scanBudget = Math.Clamp(_priorityQueue.Count, 1, MaxScanPerDequeue);
                 }
 
                 if (_priorityQueue.Count == 0 || scanBudget-- <= 0)
@@ -532,31 +539,55 @@ public class PriorityScheduler : IScheduler
 
             var requestType = GetRequestType(request);
 
-            // 入队时的 CanProcessAsync 只用于把明显过早的 URL 放进延后队列；
+            // 先拿每域名并发许可，再判域名冷却：
+            // 反过来先判冷却就会在并发已满时白占一次名额，把实际速率压到配置值以下。
+            if (!await _delayManager.TryAcquireConcurrencyPermitAsync(domain))
+            {
+                this.RequeueAfterDomainGate(request, TimeSpan.FromMilliseconds(DomainGateRequeueMilliseconds));
+
+                // 并发已满时继续扫描只会把整批 URL 反复取出再塞回去，直接让工作线程退避
+                return null;
+            }
+
             // 真正的限速必须发生在出队后、发请求前，否则同一域名的多个 URL 会在入队时
             // 同时判定“可以”，随后被多个工作线程并发打出去。
-            if (!await _delayManager.CanProcessAsync(domain, requestType))
+            // 优先用原子门控：查冷却与记录访问在同一把锁里完成，多线程不会同时放行。
+            if (_delayManager is IAtomicDomainGate atomicGate)
+            {
+                var decision = atomicGate.TryReserveSlot(domain, requestType);
+                if (!decision.Granted)
+                {
+                    _delayManager.ReleaseConcurrencyPermit(domain);
+                    this.RequeueAfterDomainGate(request, decision.Remaining);
+                    _logger.LogDebug(
+                        "Domain {Domain} still cooling down, URL delayed another {Ms}ms: {Url}",
+                        domain,
+                        (int)Math.Ceiling(decision.Remaining.TotalMilliseconds),
+                        request.Url);
+
+                    // 同域名其余 URL 仍会在冷却期，继续扫只会空转，交回工作线程退避
+                    return null;
+                }
+            }
+            else if (!await _delayManager.CanProcessAsync(domain, requestType))
             {
                 var remaining = _delayManager.GetRemainingDelay(domain, requestType);
+                _delayManager.ReleaseConcurrencyPermit(domain);
                 this.RequeueAfterDomainGate(request, remaining);
                 _logger.LogDebug(
                     "Domain {Domain} still cooling down, URL delayed another {Ms}ms: {Url}",
                     domain,
                     (int)Math.Ceiling(remaining.TotalMilliseconds),
                     request.Url);
-                continue;
+                return null;
             }
-
-            // 每域名并发上限：许可在 CompleteAsync / FailAsync 里释放
-            if (!await _delayManager.TryAcquireConcurrencyPermitAsync(domain))
+            else
             {
-                this.RequeueAfterDomainGate(request, TimeSpan.FromMilliseconds(DomainGateRequeueMilliseconds));
-                continue;
+                await _delayManager.RecordAccessAsync(domain, requestType);
             }
 
             _domainPermits[PermitKey(request)] = domain;
 
-            await _delayManager.RecordAccessAsync(domain, requestType);
             request.StartedAt = DateTime.UtcNow;
             _urlStates[request.Url] = UrlState.Running;
             return request;

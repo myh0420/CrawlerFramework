@@ -26,6 +26,7 @@
     <ProjectReference Include="../CrawlerDownloader.Headless/CrawlerDownloader.Headless.csproj" />
     <ProjectReference Include="../CrawlerStorage/CrawlerStorage.csproj" />
     <ProjectReference Include="../CrawlerParser/CrawlerParser.csproj" />
+    <ProjectReference Include="../CrawlerServiceDependencyInjection/CrawlerServiceDependencyInjection.csproj" />
   </ItemGroup>
 
 </Project>

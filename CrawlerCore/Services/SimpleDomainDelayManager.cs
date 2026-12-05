@@ -12,12 +12,17 @@ namespace  CrawlerFramework.CrawlerCore.Services
     /// <summary>
     /// 增强的域名延迟管理器，支持动态延迟调整和请求类型感知.
     /// </summary>
-    public class SimpleDomainDelayManager : IDomainDelayManager
+    public class SimpleDomainDelayManager : IDomainDelayManager, IAtomicDomainGate
     {
         /// <summary>
         /// 记录每个域名的最后访问时间.
         /// </summary>
         private readonly ConcurrentDictionary<string, DateTime> lastAccessTimes = [];
+
+        /// <summary>
+        /// 每个域名一把门控锁，保证“查冷却 + 记录访问”原子完成.
+        /// </summary>
+        private readonly ConcurrentDictionary<string, object> gateLocks = [];
 
         /// <summary>
         /// 记录每个域名的延迟时间.
@@ -151,6 +156,35 @@ namespace  CrawlerFramework.CrawlerCore.Services
         {
             this.lastAccessTimes[domain] = DateTime.UtcNow;
             return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// 原子占用一次请求名额：冷却未结束时返回剩余时间，放行时同步写入访问时间.
+        /// </summary>
+        /// <param name="domain">域名.</param>
+        /// <param name="requestType">请求类型.</param>
+        /// <returns>判定结果.</returns>
+        public DomainGateDecision TryReserveSlot(string domain, string requestType)
+        {
+            var lockObj = this.gateLocks.GetOrAdd(domain, _ => new object());
+
+            lock (lockObj)
+            {
+                var delay = this.GetDelayForRequestType(domain, requestType);
+                var now = DateTime.UtcNow;
+
+                if (this.lastAccessTimes.TryGetValue(domain, out var lastAccess))
+                {
+                    var nextAccess = lastAccess + delay;
+                    if (now < nextAccess)
+                    {
+                        return new DomainGateDecision(false, nextAccess - now);
+                    }
+                }
+
+                this.lastAccessTimes[domain] = now;
+                return new DomainGateDecision(true, TimeSpan.Zero);
+            }
         }
 
         /// <summary>

@@ -25,6 +25,16 @@ using System.Collections.Concurrent;
 public partial class CrawlerEngine
 {
     /// <summary>
+    /// 出队为空时的最短等待时长（毫秒）.
+    /// </summary>
+    private const int MinIdleWaitMs = 25;
+
+    /// <summary>
+    /// 出队为空时的最长等待时长（毫秒），连续空转按倍数退避到该值.
+    /// </summary>
+    private const int MaxIdleWaitMs = 250;
+
+    /// <summary>
     /// 工作线程循环.
     /// </summary>
     /// <param name="workerId">工作线程ID.</param>
@@ -46,6 +56,9 @@ public partial class CrawlerEngine
 
         // 退出时是否已提前占用了缩容名额（占用时已在 TryReserveWorkerExit 中扣减存活数）
         bool exitSlotConsumed = false;
+
+        // 空转等待时长：出队成功即复位，连续空转按倍数退避
+        var idleWaitMs = MinIdleWaitMs;
 
         try
         {
@@ -82,10 +95,15 @@ public partial class CrawlerEngine
                         break;
                     }
 
-                    // 短暂休息后继续检查
-                    await Task.Delay(500, cancellationToken);
+                    // 出队返回空有两种原因：真的没活了，或整批 URL 都在域名冷却期。
+                    // 原来固定睡 500ms，后一种情况下域名只冷却 100ms 也要白等 500ms，
+                    // 单域名吞吐被硬压到 ~2 页/秒。改成短等待 + 退避：先 25ms，连续空转翻倍到 250ms 封顶。
+                    await Task.Delay(idleWaitMs, cancellationToken);
+                    idleWaitMs = Math.Min(idleWaitMs * 2, MaxIdleWaitMs);
                     continue;
                 }
+
+                idleWaitMs = MinIdleWaitMs;
 
                 // 设置取消令牌
                 request.CancellationToken = cancellationToken;
@@ -168,6 +186,7 @@ public partial class CrawlerEngine
         }
 
         this.logger.LogDebug("Processing URL: {Url} (Depth: {Depth})", request.Url, request.Depth);
+        var pageStartTs = Stopwatch.GetTimestamp();
 
         try
         {
@@ -235,6 +254,15 @@ public partial class CrawlerEngine
             var storageStartTime = Stopwatch.GetTimestamp();
             await this.StoreResultAsync(parseResult, request);
             var storageDurationMs = (double)(Stopwatch.GetTimestamp() - storageStartTime) * 1000 / Stopwatch.Frequency;
+
+            var pageTotalMs = (double)(Stopwatch.GetTimestamp() - pageStartTs) * 1000 / Stopwatch.Frequency;
+            this.logger.LogDebug(
+                "PAGE_TIMING {Url} dl={Download}ms parse={Parse}ms store={Store}ms total={Total}ms",
+                request.Url,
+                (int)downloadResult.DownloadTimeMs,
+                (int)parseResult.ParseTimeMs,
+                (int)storageDurationMs,
+                (int)pageTotalMs);
 
             // 记录成功处理的URL和各个阶段的指标
             if (this.metrics != null)

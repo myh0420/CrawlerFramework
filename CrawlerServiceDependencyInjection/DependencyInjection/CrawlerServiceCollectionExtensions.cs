@@ -30,6 +30,8 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
     using Microsoft.Extensions.DependencyInjection;
     using Microsoft.Extensions.DependencyInjection.Extensions;
     using Microsoft.Extensions.Logging;
+    using Microsoft.Extensions.Configuration;
+    using System.Globalization;
     using CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration;
 
     /// <summary>
@@ -107,6 +109,21 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
 
                 // 默认 1 秒 / 5 并发是库层面的兜底值，实际以 crawlerConfig:Basic 为准：
                 // requestDelay 决定每域名最小请求间隔，perDomainMaxConcurrency 决定同域并发上限。
+                //
+                // 这里必须先读 IConfiguration，不能再只依赖 IConfigService.GetCurrentConfig()：
+                // 该单例工厂常早于配置服务初始化执行，拿到的只是 BasicConfig 的默认值
+                // （500ms / 2），appsettings 里写的 requestDelay 会被静默忽略。
+                var basicSection = sp.GetService<IConfiguration>()?.GetSection("crawlerConfig:Basic");
+                var configuredDelay = ReadRequestDelay(basicSection);
+                var configuredConcurrency = ReadPerDomainConcurrency(basicSection);
+
+                if (configuredDelay.HasValue || configuredConcurrency.HasValue)
+                {
+                    manager.Configure(
+                        configuredDelay ?? TimeSpan.FromMilliseconds(500),
+                        configuredConcurrency ?? 2);
+                }
+
                 var configService = sp.GetService<IConfigService>();
                 if (configService == null)
                 {
@@ -126,14 +143,23 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
 
                 try
                 {
-                    Apply(manager, configService.GetCurrentConfig());
+                    // IConfiguration 里没有 Basic 时（纯库调用场景）才回退到配置服务，
+                    // 否则配置服务在此刻常常还没初始化，会拿默认值把上面读到的配置覆盖掉。
+                    if (!configuredDelay.HasValue && !configuredConcurrency.HasValue)
+                    {
+                        var current = configService.GetCurrentConfig();
+                        if (current?.CrawlerConfig?.Basic != null)
+                        {
+                            Apply(manager, current);
+                        }
+                    }
 
                     // 配置热更新后同步生效，不用重启进程
                     configService.ConfigChanged += (_, e) => Apply(manager, e.NewConfig);
                 }
                 catch (Exception)
                 {
-                    // 配置读不出来时保留库默认值，限速照旧生效，不因为配置问题让爬虫起不来
+                    // 配置读不出来时保留已应用的配置，限速照旧生效，不因为配置问题让爬虫起不来
                 }
 
                 return manager;
@@ -469,6 +495,51 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
             });
 
             return services;
+        }
+
+        /// <summary>
+        /// 从配置节读取每域名请求间隔，未配置或格式错误时返回 null（交由调用方走兜底值）.
+        /// </summary>
+        /// <param name="basicSection">crawlerConfig:Basic 配置节.</param>
+        /// <returns>请求间隔，缺失时返回 null.</returns>
+        private static TimeSpan? ReadRequestDelay(IConfigurationSection? basicSection)
+        {
+            var raw = basicSection?["requestDelay"];
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return null;
+            }
+
+            if (TimeSpan.TryParse(raw, CultureInfo.InvariantCulture, out var delay))
+            {
+                return delay;
+            }
+
+            // 也接受纯毫秒数写法，例如 "500"
+            if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var ms))
+            {
+                return TimeSpan.FromMilliseconds(ms);
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// 从配置节读取每域名并发上限，未配置或格式错误时返回 null.
+        /// </summary>
+        /// <param name="basicSection">crawlerConfig:Basic 配置节.</param>
+        /// <returns>并发上限，缺失时返回 null.</returns>
+        private static int? ReadPerDomainConcurrency(IConfigurationSection? basicSection)
+        {
+            var raw = basicSection?["perDomainMaxConcurrency"];
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return null;
+            }
+
+            return int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var concurrency)
+                ? concurrency
+                : null;
         }
     }
 }

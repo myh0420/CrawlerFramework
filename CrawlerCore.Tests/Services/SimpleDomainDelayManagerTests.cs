@@ -5,6 +5,7 @@
 namespace CrawlerCore.Tests.Services;
 
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using CrawlerFramework.CrawlerCore.Services;
 using Xunit;
@@ -100,5 +101,52 @@ public class SimpleDomainDelayManagerTests
         manager.ReleaseConcurrencyPermit("f.example.com");
 
         Assert.Equal(0, manager.GetCurrentConcurrency("f.example.com"));
+    }
+
+    /// <summary>
+    /// 原子门控：首次放行即记录访问时间，紧接着的请求被拒并给出剩余时间.
+    /// </summary>
+    [Fact]
+    public void TryReserveSlot_SecondCallWithinDelay_DeniedWithRemaining()
+    {
+        var manager = new SimpleDomainDelayManager();
+        manager.Configure(TimeSpan.FromMilliseconds(300), 4);
+
+        var first = manager.TryReserveSlot("g.example.com", "default");
+        Assert.True(first.Granted);
+        Assert.Equal(TimeSpan.Zero, first.Remaining);
+
+        var second = manager.TryReserveSlot("g.example.com", "default");
+        Assert.False(second.Granted);
+        Assert.True(second.Remaining > TimeSpan.Zero);
+        Assert.True(second.Remaining <= TimeSpan.FromMilliseconds(300));
+
+        // 域名之间互不影响
+        Assert.True(manager.TryReserveSlot("h.example.com", "default").Granted);
+    }
+
+    /// <summary>
+    /// 原子门控：多线程同时抢同一域名，只有第一个放行（旧的 查冷却+记录访问 两步写法会全部放行）.
+    /// </summary>
+    [Fact]
+    public void TryReserveSlot_ConcurrentCallers_OnlyOneGranted()
+    {
+        var manager = new SimpleDomainDelayManager();
+        manager.Configure(TimeSpan.FromMilliseconds(500), 8);
+
+        var granted = 0;
+        var results = new bool[16];
+
+        Parallel.For(0, results.Length, i =>
+        {
+            var decision = manager.TryReserveSlot("i.example.com", "default");
+            results[i] = decision.Granted;
+            if (decision.Granted)
+            {
+                Interlocked.Increment(ref granted);
+            }
+        });
+
+        Assert.Equal(1, granted);
     }
 }
