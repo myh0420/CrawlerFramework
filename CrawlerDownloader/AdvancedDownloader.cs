@@ -224,6 +224,11 @@ namespace CrawlerFramework.CrawlerDownloader
         public long MaxInlineBytes { get; set; } = 1L * 1024 * 1024;
 
         /// <summary>
+        /// Gets or sets 断点分片的保留时长（默认 24 小时），超期分片在初始化时回收.
+        /// </summary>
+        public TimeSpan PartialRetention { get; set; } = TimeSpan.FromHours(24);
+
+        /// <summary>
         /// Gets 内容块存储.
         /// </summary>
         public ContentBlobStore BlobStore => this.blobStore;
@@ -332,6 +337,16 @@ namespace CrawlerFramework.CrawlerDownloader
         /// </remarks>
         public Task InitializeAsync()
         {
+            // 超期分片没人会来续，初始化时顺手回收，避免中断过的下载永久占磁盘
+            var removed = this.blobStore.CleanupStalePartials(this.PartialRetention);
+            if (removed > 0)
+            {
+                this.logger.LogInformation(
+                    "Cleaned {Count} stale partial download(s) older than {Age}",
+                    removed,
+                    this.PartialRetention);
+            }
+
             this.logger.LogInformation("AdvancedDownloader initialized with {ConcurrentRequests} concurrent requests", this.ConcurrentRequests);
             return Task.CompletedTask;
         }
@@ -1028,12 +1043,12 @@ namespace CrawlerFramework.CrawlerDownloader
                 await using var target = new FileStream(partPath, FileMode.Append, FileAccess.Write, FileShare.None, 81920, useAsync: true);
                 var buffer = new byte[81920];
                 int read;
-                while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
+                while ((read = await this.ReadWithIdleTimeoutAsync(source, buffer, cancellationToken)) > 0)
                 {
                     await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
                 }
             }
-            catch (Exception ex) when (ex is IOException or HttpRequestException or TaskCanceledException)
+            catch (Exception ex) when (ex is IOException or HttpRequestException or TaskCanceledException or TimeoutException)
             {
                 // 保留 .part，交给下一次重试续传
                 var kept = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
@@ -1078,7 +1093,7 @@ namespace CrawlerFramework.CrawlerDownloader
             while (total < limit)
             {
                 var want = (int)Math.Min(chunk.Length, limit - total);
-                var read = await contentStream.ReadAsync(chunk.AsMemory(0, want), cancellationToken);
+                var read = await this.ReadWithIdleTimeoutAsync(contentStream, chunk.AsMemory(0, want), cancellationToken);
                 if (read <= 0)
                 {
                     return (buffer.ToArray(), false);
@@ -1089,8 +1104,39 @@ namespace CrawlerFramework.CrawlerDownloader
             }
 
             // 刚好读满上限：再探一个字节，确认到底是"刚好等于上限"还是"还没读完"
-            var probe = await contentStream.ReadAsync(chunk.AsMemory(0, 1), cancellationToken);
+            var probe = await this.ReadWithIdleTimeoutAsync(contentStream, chunk.AsMemory(0, 1), cancellationToken);
             return (buffer.ToArray(), probe > 0);
+        }
+
+        /// <summary>
+        /// 带空闲超时的流读取：每读一次最多等 <see cref="Timeout"/>，超时抛 <see cref="TimeoutException"/>.
+        /// </summary>
+        /// <param name="stream">响应流.</param>
+        /// <param name="buffer">缓冲区.</param>
+        /// <param name="cancellationToken">调用方取消令牌.</param>
+        /// <returns>读到的字节数，0 表示流结束.</returns>
+        /// <remarks>
+        /// HttpClient 在 ResponseHeadersRead 模式下只保证"响应头"受 Timeout 约束，正文读多久没有上限；
+        /// 服务端发一半卡住时，原来会一直占着 worker 和并发名额，这里是补上那段缺失的超时。
+        /// </remarks>
+        private async ValueTask<int> ReadWithIdleTimeoutAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            var timeout = this.Timeout;
+            if (timeout <= TimeSpan.Zero || timeout == System.Threading.Timeout.InfiniteTimeSpan)
+            {
+                return await stream.ReadAsync(buffer, cancellationToken);
+            }
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(timeout);
+            try
+            {
+                return await stream.ReadAsync(buffer, cts.Token);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"读取响应体超过 {timeout.TotalSeconds:F0}s 没有收到数据");
+            }
         }
 
         /// <summary>

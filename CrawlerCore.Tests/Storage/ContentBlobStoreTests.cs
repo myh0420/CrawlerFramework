@@ -128,6 +128,27 @@ public sealed class ContentBlobStoreTests : IDisposable
         Assert.Null(store.TryGetResumeTicket(url));
     }
 
+    [Fact]
+    public void CleanupStalePartials_RemovesOnlyExpiredOnes()
+    {
+        var store = new ContentBlobStore(this.root);
+        var oldUrl = "https://example.com/old.bin";
+        var freshUrl = "https://example.com/fresh.bin";
+
+        var oldPart = store.GetPartialFilePath(oldUrl);
+        File.WriteAllBytes(oldPart, [1, 2, 3]);
+        File.SetLastWriteTimeUtc(oldPart, DateTime.UtcNow.AddDays(-3));
+
+        var freshPart = store.GetPartialFilePath(freshUrl);
+        File.WriteAllBytes(freshPart, [4, 5, 6]);
+
+        var removed = store.CleanupStalePartials(TimeSpan.FromHours(24));
+
+        Assert.Equal(1, removed);
+        Assert.False(File.Exists(oldPart));
+        Assert.True(File.Exists(freshPart));
+    }
+
     [Theory]
     [InlineData("text/html", true)]
     [InlineData("application/json", true)]

@@ -229,6 +229,51 @@ public sealed class ContentBlobStore
     }
 
     /// <summary>
+    /// 清理过期的断点分片（进程被强杀、服务端永久 404 等情况下分片不会有人来续，需要回收）.
+    /// </summary>
+    /// <param name="maxAge">超过这个年龄的分片会被删除。</param>
+    /// <returns>删除的分片对数（.part 计数，同名的 .meta 一并清掉）。</returns>
+    public int CleanupStalePartials(TimeSpan maxAge)
+    {
+        var dir = Path.Combine(this.RootDirectory, PartialDirectoryName);
+        if (!Directory.Exists(dir))
+        {
+            return 0;
+        }
+
+        var cutoff = DateTime.UtcNow - maxAge;
+        var removed = 0;
+
+        foreach (var file in Directory.EnumerateFiles(dir))
+        {
+            DateTime lastWrite;
+            try
+            {
+                lastWrite = File.GetLastWriteTimeUtc(file);
+            }
+            catch (IOException)
+            {
+                continue;
+            }
+
+            if (lastWrite >= cutoff)
+            {
+                continue;
+            }
+
+            if (file.EndsWith(".part", StringComparison.OrdinalIgnoreCase))
+            {
+                removed++;
+                TryDelete(Path.ChangeExtension(file, MetaExtension));
+            }
+
+            TryDelete(file);
+        }
+
+        return removed;
+    }
+
+    /// <summary>
     /// 取出某个 URL 的续传凭据。
     /// </summary>
     /// <param name="url">请求 URL。</param>

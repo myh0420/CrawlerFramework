@@ -139,7 +139,31 @@ public sealed class AdvancedDownloaderContentTests : IDisposable
         Assert.False(File.Exists(partialPath), "续传完成后分片应转正并清理");
     }
 
-    private AdvancedDownloader CreateDownloader()
+    [Fact]
+    public async Task BodyStall_TimesOutAndKeepsPartialInsteadOfHanging()
+    {
+        var body = new byte[400_000];
+        Random.Shared.NextBytes(body);
+        await using var server = new MiniHttpServer(body, "application/octet-stream")
+        {
+            StallAfterBodyBytes = 100_000,
+            StallDelay = TimeSpan.FromSeconds(5),
+        };
+        var downloader = this.CreateDownloader(TimeSpan.FromSeconds(1));
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+        stopwatch.Stop();
+
+        Assert.False(result.IsSuccess);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(4), $"应被空闲超时打断，实际耗时 {stopwatch.Elapsed}");
+
+        var partialPath = downloader.BlobStore.GetPartialFilePath(server.Url);
+        Assert.True(File.Exists(partialPath), "超时后已下的部分应保留，供下次续传");
+        Assert.InRange(new FileInfo(partialPath).Length, 1, 400_000);
+    }
+
+    private AdvancedDownloader CreateDownloader(TimeSpan? timeout = null)
     {
         var config = new AdvancedCrawlConfiguration
         {
@@ -157,7 +181,7 @@ public sealed class AdvancedDownloaderContentTests : IDisposable
             blobStore: new ContentBlobStore(this.blobRoot));
 
         config.RetryPolicy.MaxRetries = 0;
-        downloader.Timeout = TimeSpan.FromSeconds(10);
+        downloader.Timeout = timeout ?? TimeSpan.FromSeconds(10);
         return downloader;
     }
 }
@@ -175,6 +199,7 @@ internal sealed class MiniHttpServer : IAsyncDisposable
     private readonly List<string> requests = new();
     private readonly object requestLock = new();
     private int abortUsed;
+    private int stallUsed;
 
     public MiniHttpServer(byte[] body, string contentType)
     {
@@ -196,6 +221,16 @@ internal sealed class MiniHttpServer : IAsyncDisposable
     /// Gets or sets 只发这么多个正文字节就断开（模拟网络中断）；-1 表示正常发完。
     /// </summary>
     public int AbortAfterBodyBytes { get; set; } = -1;
+
+    /// <summary>
+    /// Gets or sets 发到这么多字节后卡住一段时间（模拟服务端假死），-1 表示不卡。
+    /// </summary>
+    public int StallAfterBodyBytes { get; set; } = -1;
+
+    /// <summary>
+    /// Gets or sets 卡住的时长。
+    /// </summary>
+    public TimeSpan StallDelay { get; set; } = TimeSpan.FromSeconds(2);
 
     public IReadOnlyList<string> Requests
     {
@@ -306,6 +341,17 @@ internal sealed class MiniHttpServer : IAsyncDisposable
                     await stream.WriteAsync(slice[..abortAt]);
                     await stream.FlushAsync();
                     client.Client.Close();
+                    return;
+                }
+
+                var stallAt = Interlocked.CompareExchange(ref this.stallUsed, 1, 0) == 0 ? this.StallAfterBodyBytes : -1;
+                if (stallAt >= 0 && stallAt < slice.Length)
+                {
+                    await stream.WriteAsync(slice[..stallAt]);
+                    await stream.FlushAsync();
+                    await Task.Delay(this.StallDelay);
+                    await stream.WriteAsync(slice[stallAt..]);
+                    await stream.FlushAsync();
                     return;
                 }
 
