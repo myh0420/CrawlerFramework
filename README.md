@@ -726,6 +726,23 @@ setx CRAWLER_DATA_DIR "D:\crawler-data"
 
 `CrawlerDefaults.DataDirectory` / `SqliteDatabasePath` / `FileSystemDirectory` 可直接在代码里引用；显式传入路径的调用（如 `AddFileSystemStorage("my_dir")`）不受影响。
 
+### 正文内容的落盘规则（blobs）
+
+大文件和二进制内容不再整包进数据库，而是落到数据目录下的 `blobs/`，库里只保存相对路径：
+
+| 情况 | 处理 |
+|---|---|
+| 文本类，≤ `MaxInlineBytes`（默认 1MB） | 留在内存，`DownloadResult.RawData` 有值 |
+| 文本类，1MB ～ `MaxContentBytes`（默认 8MB） | 字节落盘，`Content` 照常交给解析器，`ContentFile` 指向文件 |
+| 文本类 > `MaxContentBytes` | 读到上限即停，`IsTruncated = true` |
+| 二进制（图片/PDF/压缩包等） | 流式落盘，不占内存；支持 `Range` 断点续传 |
+
+文件按内容 SHA-256 命名（`blobs/ab/abcdef….bin`），相同内容只写一次；未下完的分片在 `blobs/.partial/`，下次请求自动带 `Range` + `If-Range` 续传。读取时用 `ContentBlobStore.ReadAllBytesAsync(relativePath)`，这个类同时校验路径不会越出 `blobs/` 根目录。
+
+MySQL / SQLite 新增了 `ContentFile`、`ContentSha256`、`ContentLength`、`IsTruncated` 四列，初始化时会自动给旧库补列，不需要手工迁移。
+
+**注意**：删记录不会删 blob 文件（内容寻址下同一个文件可能被多条记录引用）。需要清理时按"库里已无引用的 sha"离线删除，不要按单条记录删。
+
 示例程序 `CrawlerConsole` 还读取以下环境变量：
 
 | 变量 | 作用 |
