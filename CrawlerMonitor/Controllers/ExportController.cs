@@ -51,75 +51,86 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
         /// <summary>
         /// 导出URL.
         /// </summary>
-        /// <param name="format">导出格式（json或csv）.</param>
-        /// <param name="domain">要导出的域名（可选）.</param>
+        /// <param name="format">导出格式（json、csv 或 excel）.</param>
+        /// <param name="domain">要导出的域名；留空表示导出最近的记录（不再报 500）.</param>
+        /// <param name="limit">最多导出条数.</param>
         /// <returns>导出结果.</returns>
         [HttpPost("urls")]
-        public async Task<IActionResult> ExportUrls([FromQuery] string format = "json", [FromQuery] string? domain = null)
+        public async Task<IActionResult> ExportUrls(
+            [FromQuery] string format = "json",
+            [FromQuery] string? domain = null,
+            [FromQuery] int limit = 1000)
         {
+            string contentType;
+            string extension;
+
+            switch ((format ?? "json").ToLowerInvariant())
+            {
+                case "csv":
+                    contentType = "text/csv";
+                    extension = ".csv";
+                    break;
+                case "json":
+                    contentType = "application/json";
+                    extension = ".json";
+                    break;
+                case "excel":
+                case "xlsx":
+                    contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+                    extension = ".xlsx";
+                    break;
+                default:
+                    return this.BadRequest(new { success = false, error = "不支持的导出格式，请使用 json、csv 或 excel" });
+            }
+
+            var tempDir = Path.Combine(Path.GetTempPath(), "crawler-export-" + Guid.NewGuid().ToString("N"));
+
             try
             {
-                if (string.IsNullOrEmpty(domain))
-                {
-                    return this.StatusCode(500, new { success = false, error = "domain参数有误！为空或为null" });
-                }
+                limit = Math.Clamp(limit, 1, 100000);
 
-                var urls = await this.storageProvider.GetByDomainAsync(domain ?? string.Empty, 1000);
+                // domain 为空就一直导出最近记录；以前这里是 500
+                var urls = string.IsNullOrWhiteSpace(domain)
+                    ? (await this.storageProvider.GetRecentAsync(0, limit)).ToList()
+                    : (await this.storageProvider.GetByDomainAsync(domain, limit)).ToList();
 
-                var fileName = $"crawled_urls_{domain ?? "all"}_{DateTime.UtcNow:yyyyMMddHHmmss}.{format}";
-                var tempPath = Path.GetTempFileName();
+                var safeDomain = string.IsNullOrWhiteSpace(domain) ? "all" : SanitizeFileName(domain);
+                var fileName = $"crawled_urls_{safeDomain}_{DateTime.UtcNow:yyyyMMddHHmmss}{extension}";
 
-                // 使用数据导出服务实现真正的数据导出
-                byte[] exportData;
-                string contentType;
+                Directory.CreateDirectory(tempDir);
+                var tempFile = Path.Combine(tempDir, "export" + extension);
 
-                // 根据格式选择导出器并导出数据
-                var tempFilePath = Path.GetTempFileName();
-                try
-                {
-                    string finalTempPath;
-                    switch (format.ToLower())
-                    {
-                        case "csv":
-                            finalTempPath = Path.ChangeExtension(tempFilePath, ".csv");
-                            contentType = "text/csv";
-                            break;
-                        case "json":
-                            finalTempPath = Path.ChangeExtension(tempFilePath, ".json");
-                            contentType = "application/json";
-                            break;
-                        case "excel":
-                        case "xlsx":
-                            finalTempPath = Path.ChangeExtension(tempFilePath, ".xlsx");
-                            contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
-                            fileName = fileName.Replace(".excel", ".xlsx");
-                            break;
-                        default:
-                            return this.BadRequest(new { success = false, error = "不支持的导出格式，请使用json、csv或excel" });
-                    }
+                await this.exportService.ExportAsync(urls, tempFile);
+                var exportData = await System.IO.File.ReadAllBytesAsync(tempFile);
 
-                    // 导出数据到临时文件
-                    await this.exportService.ExportAsync(urls.ToList(), finalTempPath);
-                    
-                    // 读取导出文件内容
-                    exportData = await System.IO.File.ReadAllBytesAsync(finalTempPath);
-                }
-                finally
-                {
-                    // 清理临时文件
-                    if (System.IO.File.Exists(tempFilePath))
-                    {
-                        System.IO.File.Delete(tempFilePath);
-                    }
-                }
-
-                // 返回导出文件
                 return this.File(exportData, contentType, fileName);
             }
             catch (Exception ex)
             {
                 return this.StatusCode(500, new { success = false, error = ex.Message });
             }
+            finally
+            {
+                // 以前只删了 GetTempFileName 生成的空文件，.csv/.json/.xlsx 全留在临时目录
+                try
+                {
+                    if (Directory.Exists(tempDir))
+                    {
+                        Directory.Delete(tempDir, recursive: true);
+                    }
+                }
+                catch (IOException)
+                {
+                    // 清理失败不影响本次导出结果
+                }
+            }
+        }
+
+        private static string SanitizeFileName(string value)
+        {
+            var invalid = Path.GetInvalidFileNameChars();
+            var chars = value.Select(c => invalid.Contains(c) ? '_' : c).ToArray();
+            return new string(chars);
         }
 
         /// <summary>

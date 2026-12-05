@@ -8,8 +8,8 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>@ViewData["Title"]</title>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/microsoft-signalr/6.0.1/signalr.min.js"></script>
+    <script src="~/lib/chartjs/chart.umd.min.js"></script>
+    <script src="~/lib/signalr/signalr.min.js"></script>
     <style>
         /* 上面修复后的 CSS 代码 */
         body { 
@@ -305,11 +305,12 @@
             'Idle': 'status-stopped'
         };
 
-        // 初始化
-        document.addEventListener('DOMContentLoaded', function() {
+        // 初始化：先连上再请求状态，否则首次 invoke 必然失败（以前这里没 await，异常被 catch 吞掉）
+        document.addEventListener('DOMContentLoaded', async function() {
             initializeChart();
-            connectSignalR();
-            loadInitialData();
+            await connectSignalR();
+            await loadInitialData();
+            await refreshServerStatus();
             setInterval(updateStatistics, 5000);
         });
 
@@ -335,14 +336,6 @@
                             backgroundColor: 'rgba(54, 162, 235, 0.1)',
                             tension: 0.1,
                             fill: true
-                        },
-                        {
-                            label: 'Processing Time (ms)',
-                            data: statsData.processingTimes,
-                            borderColor: 'rgb(75, 192, 192)',
-                            backgroundColor: 'rgba(75, 192, 192, 0.1)',
-                            tension: 0.1,
-                            fill: true
                         }
                     ]
                 },
@@ -365,26 +358,23 @@
                 await connection.start();
                 console.log('SignalR Connected');
 
-                // 注册事件处理器
+                // 注册事件处理器（字段名必须和 CrawlerEventBroadcaster 发的一致）
                 connection.on('CrawlCompleted', (data) => {
-                    addLogEntry(`Completed: ${data.Url} (${data.StatusCode}) - ${data.LinksFound} links found`, 'success');
+                    addLogEntry(`Completed: ${data.Url} · ${formatSize(data.ContentLength)} · 发现 ${data.DiscoveredUrlCount} 个链接`, 'success');
                     updateUrlList(data);
-                    updateProgress();
                 });
 
                 connection.on('CrawlError', (data) => {
-                    addLogEntry(`Error: ${data.Url} - ${data.Message}`, 'error');
-                    updateProgress();
+                    addLogEntry(`Error[${data.ErrorType || 'Unknown'}]: ${data.Url} - ${data.ErrorMessage}`, 'error');
                 });
 
                 connection.on('UrlDiscovered', (data) => {
-                    addLogEntry(`Discovered: ${data.DiscoveredUrl} from ${data.SourceUrl || 'seed'} (Depth: ${data.Depth})`, 'info');
-                    updateProgress();
+                    addLogEntry(`Discovered: ${data.SourceUrl || 'seed'} 新增 ${data.AddedUrls} 个链接（本条共 ${data.DiscoveredUrlCount} 个）`, 'info');
                 });
 
                 connection.on('StatusChanged', (data) => {
                     updateStatusDisplay(data);
-                    addLogEntry(`Status: ${data.PreviousStatus} → ${data.CurrentStatus}: ${data.Message}`, 'warning');
+                    addLogEntry(`Status: ${data.PreviousStatus} → ${data.Status}: ${data.Message}`, 'warning');
                 });
 
                 connection.on('CurrentStatus', (data) => {
@@ -407,17 +397,49 @@
 
         async function loadInitialData() {
             try {
-                // 请求当前状态
-                await connection.invoke('RequestCurrentStatus').catch(err => console.error(err));
+                if (connection.state !== signalR.HubConnectionState.Connected) {
+                    return;
+                }
+                await connection.invoke('RequestCurrentStatus');
             } catch (error) {
                 console.error('Failed to load initial data:', error);
             }
         }
 
+        // 服务端 /api/Monitor/statistics 才有真实的进程内存，CrawlStatistics 里没有 Memory
+        async function refreshServerStatus() {
+            try {
+                const response = await fetch('/api/Monitor/statistics');
+                if (!response.ok) return;
+                const data = await response.json();
+
+                document.getElementById('totalUrls').textContent = data.TotalUrls ?? 0;
+                document.getElementById('memoryUsage').textContent = Math.round(data.Memory?.Used ?? 0);
+
+                const now = new Date().toLocaleTimeString();
+                statsData.timestamps.push(now);
+                statsData.memory.push(data.Memory?.Used ?? 0);
+                statsData.urls.push(data.TotalUrls ?? 0);
+
+                if (statsData.timestamps.length > 20) {
+                    statsData.timestamps.shift();
+                    statsData.memory.shift();
+                    statsData.urls.shift();
+                }
+
+                if (performanceChart) {
+                    performanceChart.update();
+                }
+            } catch (error) {
+                console.error('Failed to refresh server status:', error);
+            }
+        }
+
         function updateCurrentStatus(data) {
             updateStatusDisplay({
-                CurrentStatus: data.Status,
-                IsRunning: data.IsRunning
+                Status: data.Status,
+                IsRunning: data.IsRunning,
+                Uptime: data.Uptime
             });
             
             if (data.Statistics) {
@@ -447,56 +469,47 @@
 
         async function updateStatistics() {
             try {
-                await connection.invoke('RequestCurrentStatus').catch(err => console.error(err));
+                if (connection.state === signalR.HubConnectionState.Connected) {
+                    await connection.invoke('RequestCurrentStatus');
+                }
             } catch (error) {
                 console.error('Failed to update statistics:', error);
             }
+
+            await refreshServerStatus();
         }
 
         function updateStatusDisplay(status) {
             const statusText = document.getElementById('statusText');
             const statusIndicator = document.getElementById('statusIndicator');
-            
-            statusText.textContent = status.CurrentStatus || status.Status || 'Unknown';
-            
-            // 清除所有状态类
+            const currentStatus = status.CurrentStatus || status.Status || 'Unknown';
+
+            statusText.textContent = currentStatus;
+
+            // CSS 里定义的是 .status-running / .status-paused / ...，整串加，别再 split 掉前缀
             statusIndicator.className = 'status-indicator';
-            
-            // 添加当前状态类
-            const statusClass = statusClasses[status.CurrentStatus || status.Status] || 'status-stopped';
-            statusIndicator.classList.add(statusClass.split('-')[1]); // 移除 'status-' 前缀
-            
-            // 更新运行时间
-            if (status.IsRunning) {
-                const uptimeElement = document.getElementById('uptime');
-                let uptime = parseInt(uptimeElement.textContent) || 0;
-                uptimeElement.textContent = uptime + 0.5; // 每5秒更新一次，增加0.5分钟
+            statusIndicator.classList.add(statusClasses[currentStatus] || 'status-stopped');
+
+            // 运行时间以服务端 Uptime（分钟）为准，不再本地 +0.5 假自增
+            if (typeof status.Uptime === 'number') {
+                document.getElementById('uptime').textContent = status.Uptime.toFixed(1);
             }
         }
 
         function updateStatisticsDisplay(stats) {
             if (!stats) return;
-            
-            // 更新统计数据显示
+
             document.getElementById('totalUrls').textContent = stats.TotalUrlsProcessed || 0;
-            document.getElementById('memoryUsage').textContent = Math.round(stats.Memory?.Used || 0);
-            
-            // 更新图表数据
-            const now = new Date().toLocaleTimeString();
-            statsData.timestamps.push(now);
-            statsData.memory.push(stats.Memory?.Used || 0);
-            statsData.urls.push(stats.TotalUrlsProcessed || 0);
-            statsData.processingTimes.push(stats.AverageDownloadTimeMs || 0);
-
-            // 保持最近20个数据点
-            if (statsData.timestamps.length > 20) {
-                statsData.timestamps.shift();
-                statsData.memory.shift();
-                statsData.urls.shift();
-                statsData.processingTimes.shift();
+            if (stats.Memory && typeof stats.Memory.Used === 'number') {
+                document.getElementById('memoryUsage').textContent = Math.round(stats.Memory.Used);
             }
+        }
 
-            performanceChart.update();
+        function formatSize(bytes) {
+            if (!bytes) return '0 B';
+            if (bytes < 1024) return `${bytes} B`;
+            if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(2)} KB`;
+            return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
         }
 
         function addLogEntry(message, type = 'info') {
@@ -529,10 +542,11 @@
             urlCell.style.textOverflow = 'ellipsis';
             urlCell.style.whiteSpace = 'nowrap';
             
-            // 状态列
+            // 状态列：CrawlCompleted 事件里没有 StatusCode，用成功/失败标记，别再显示 "N/A"
             const statusCell = document.createElement('td');
-            statusCell.textContent = data.StatusCode || 'N/A';
-            statusCell.style.color = data.StatusCode >= 200 && data.StatusCode < 400 ? '#28a745' : '#dc3545';
+            const failed = data.IsSuccess === false;
+            statusCell.textContent = failed ? 'Fail' : 'OK';
+            statusCell.style.color = failed ? '#dc3545' : '#28a745';
             
             // 内容类型列
             const typeCell = document.createElement('td');

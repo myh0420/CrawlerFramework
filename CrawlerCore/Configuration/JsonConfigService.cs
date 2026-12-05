@@ -65,6 +65,11 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         private AppCrawlerConfig currentConfig = new ();
 
         /// <summary>
+        /// 配置文件监听器；保留字段引用，避免被 GC 回收后监听失效.
+        /// </summary>
+        private FileSystemWatcher? configWatcher;
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="JsonConfigService"/> class.
         /// 初始化 <see cref="JsonConfigService"/> 类的新实例.
         /// </summary>
@@ -219,30 +224,48 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         public void WatchConfigFile(string? configPath = null)
         {
             var path = configPath ?? this.defaultConfigPath;
-            var directory = Path.GetDirectoryName(path);
-            var fileName = Path.GetFileName(path);
 
-            if (directory == null)
+            // 裸文件名（默认的 "appsettings.json"）在 Windows 下 GetDirectoryName 返回空串而不是 null，
+            // 直接塞给 FileSystemWatcher 会抛 FileNotFoundException("Error reading the  directory")，
+            // 而这个方法是在 DI 里解析 IConfigService 时调用的——异常会一路冒到控制器构造，整个站点 500。
+            // 这里统一解析成绝对路径，目录拿不到就只告警、不监听。
+            var fullPath = Path.GetFullPath(path);
+            var directory = Path.GetDirectoryName(fullPath);
+
+            if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory))
             {
+                this.logger.LogWarning(
+                    "跳过配置文件监听：目录不存在（配置路径 {Path}）。配置仍可正常读写，只是不会热加载。",
+                    fullPath);
                 return;
             }
 
-            var watcher = new FileSystemWatcher
+            try
             {
-                Path = directory,
-                Filter = fileName,
-                NotifyFilter = NotifyFilters.LastWrite,
-            };
+                var watcher = new FileSystemWatcher
+                {
+                    Path = directory,
+                    Filter = Path.GetFileName(fullPath),
+                    NotifyFilter = NotifyFilters.LastWrite,
+                };
 
-            watcher.Changed += async (sender, e) =>
+                watcher.Changed += async (sender, e) =>
+                {
+                    this.logger.LogInformation("Config file changed, reloading...");
+                    await Task.Delay(500); // 等待文件写入完成
+                    await this.LoadConfigAsync(fullPath);
+                };
+
+                watcher.EnableRaisingEvents = true;
+
+                // 必须留一个引用：FileSystemWatcher 被 GC 回收后监听就悄悄停了，之前只在局部变量里
+                this.configWatcher = watcher;
+                this.logger.LogInformation("Started watching config file: {Path}", fullPath);
+            }
+            catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException)
             {
-                this.logger.LogInformation("Config file changed, reloading...");
-                await Task.Delay(500); // 等待文件写入完成
-                await this.LoadConfigAsync(path);
-            };
-
-            watcher.EnableRaisingEvents = true;
-            this.logger.LogInformation("Started watching config file: {Path}", path);
+                this.logger.LogWarning(ex, "无法监听配置文件 {Path}，配置变更需要重启才能生效", fullPath);
+            }
         }
 
         /// <summary>

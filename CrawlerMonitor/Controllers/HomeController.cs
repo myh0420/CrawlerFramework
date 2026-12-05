@@ -65,13 +65,12 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
         }
 
         /// <summary>
-        /// 配置页面.
+        /// 配置页面：统一跳到 <see cref="ConfigController"/>，不再维护两份一模一样的视图.
         /// </summary>
-        /// <returns>配置页面视图.</returns>
+        /// <returns>重定向结果.</returns>
         public IActionResult Config()
         {
-            var config = this.configService.GetCurrentConfig();
-            return this.View(config);
+            return this.RedirectToAction("Index", "Config");
         }
 
         /// <summary>

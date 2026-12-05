@@ -83,6 +83,21 @@ public interface IStorageProvider : ICrawlerComponent
     /// </summary>
     /// <returns>去重后的相对路径集合，空路径不返回.</returns>
     Task<IReadOnlyCollection<string>> GetReferencedContentFilesAsync();
+
+    /// <summary>
+    /// 按处理时间倒序分页读取结果（真正的 offset/limit 下推到存储，不在内存里 Skip）.
+    /// </summary>
+    /// <param name="offset">跳过多少条.</param>
+    /// <param name="limit">本页条数.</param>
+    /// <param name="onlyFailures">只返回失败记录.</param>
+    /// <returns>结果列表.</returns>
+    Task<IReadOnlyList<CrawlResult>> GetRecentAsync(int offset, int limit, bool onlyFailures = false);
+
+    /// <summary>
+    /// 异步汇总错误情况（总量、错误量、按状态码聚合出的类型分布）.
+    /// </summary>
+    /// <returns>错误汇总.</returns>
+    Task<CrawlErrorSummary> GetErrorSummaryAsync();
 }
 
 /// <summary>

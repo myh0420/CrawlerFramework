@@ -157,6 +157,43 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
     }
 
     /// <summary>
+    /// 按处理时间倒序分页读取结果.
+    /// </summary>
+    /// <param name="offset">跳过条数.</param>
+    /// <param name="limit">本页条数.</param>
+    /// <param name="onlyFailures">只返回失败记录.</param>
+    /// <returns>结果列表.</returns>
+    public async Task<IReadOnlyList<CrawlResult>> GetRecentAsync(int offset, int limit, bool onlyFailures = false)
+    {
+        var all = await this.ReadAllResultsAsync();
+
+        return all
+            .Where(r => !onlyFailures || (r.DownloadResult != null && !r.DownloadResult.IsSuccess))
+            .OrderByDescending(r => r.ProcessedAt)
+            .Skip(Math.Max(0, offset))
+            .Take(Math.Max(0, limit))
+            .ToList();
+    }
+
+    /// <summary>
+    /// 汇总错误情况：文件后端没有聚合查询，只能把结果读出来现算.
+    /// </summary>
+    /// <returns>错误汇总.</returns>
+    public async Task<CrawlErrorSummary> GetErrorSummaryAsync()
+    {
+        var all = await this.ReadAllResultsAsync();
+        var buckets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var result in all.Where(r => r.DownloadResult != null && !r.DownloadResult.IsSuccess))
+        {
+            var type = ErrorClassifier.Classify(result.DownloadResult.StatusCode, result.DownloadResult.ErrorMessage);
+            buckets[type] = buckets.TryGetValue(type, out var existing) ? existing + 1 : 1;
+        }
+
+        return CrawlErrorSummary.FromBuckets(all.Count, buckets);
+    }
+
+    /// <summary>
     /// 异步列出所有被记录引用过的内容块路径（供 blob 垃圾回收比对）.
     /// </summary>
     /// <returns>去重后的相对路径集合.</returns>
@@ -165,17 +202,36 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
         var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         // 文件后端的“引用”就在每条结果 JSON 里，逐个读 metadata 汇总即可
+        foreach (var result in await this.ReadAllResultsAsync())
+        {
+            var contentFile = result.DownloadResult?.ContentFile;
+            if (!string.IsNullOrEmpty(contentFile))
+            {
+                referenced.Add(contentFile);
+            }
+        }
+
+        return referenced;
+    }
+
+    /// <summary>
+    /// 读取全部结果 JSON；单条坏文件只告警跳过，不阻断整批.
+    /// </summary>
+    /// <returns>结果列表.</returns>
+    private async Task<List<CrawlResult>> ReadAllResultsAsync()
+    {
+        var results = new List<CrawlResult>();
         var files = Directory.GetFiles(this.contentDirectory, "*.json", SearchOption.AllDirectories);
+
         foreach (var file in files)
         {
             try
             {
                 var content = await File.ReadAllTextAsync(file);
                 var result = this.DeserializeCrawlResult(content);
-                var contentFile = result?.DownloadResult?.ContentFile;
-                if (!string.IsNullOrEmpty(contentFile))
+                if (result != null)
                 {
-                    referenced.Add(contentFile);
+                    results.Add(result);
                 }
             }
             catch (Exception ex)
@@ -184,7 +240,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
             }
         }
 
-        return referenced;
+        return results;
     }
 
     /// <summary>
@@ -693,6 +749,8 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                 DownloadTimeMs = result.DownloadResult.DownloadTimeMs,
                 ContentLength = result.DownloadResult.ContentLength,
                 LinksFound = result.ParseResult?.Links?.Count ?? 0,
+                IsSuccess = result.DownloadResult.IsSuccess,
+                ErrorMessage = result.DownloadResult.ErrorMessage,
             },
             Content = new ContentPayload
             {
@@ -798,6 +856,8 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                     ContentType = contentInfo.Metadata.ContentType ?? string.Empty,
                     StatusCode = contentInfo.Metadata.StatusCode,
                     DownloadTimeMs = contentInfo.Metadata.DownloadTimeMs,
+                    IsSuccess = contentInfo.Metadata.IsSuccess,
+                    ErrorMessage = contentInfo.Metadata.ErrorMessage ?? string.Empty,
                 },
                 ParseResult = new ParseResult
                 {
@@ -866,6 +926,16 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
         public long ContentLength { get; set; }
 
         public int LinksFound { get; set; }
+
+        /// <summary>
+        /// Gets or sets 是否成功；不落盘的话读回来永远是 false，监控页会把成功记录也算成错误.
+        /// </summary>
+        public bool IsSuccess { get; set; }
+
+        /// <summary>
+        /// Gets or sets 失败原因.
+        /// </summary>
+        public string? ErrorMessage { get; set; }
     }
 
     /// <summary>

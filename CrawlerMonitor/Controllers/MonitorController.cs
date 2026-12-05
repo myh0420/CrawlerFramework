@@ -6,10 +6,10 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers;
 
 using System.Diagnostics;
 using CrawlerFramework.CrawlerCore;
-using CrawlerFramework.CrawlerCore.Metrics;
 using CrawlerFramework.CrawlerEntity.Configuration;
 using CrawlerFramework.CrawlerEntity.Models;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
+using CrawlerFramework.CrawlerMonitor.Filters;
 using Microsoft.AspNetCore.Mvc;
 
 /// <summary>
@@ -19,17 +19,6 @@ using Microsoft.AspNetCore.Mvc;
 [Route("api/[controller]")]
 public class MonitorController : ControllerBase
 {
-    // 常量数组改为static readonly字段，避免重复创建
-
-    /// <summary>
-    /// 错误类型数组.
-    /// </summary>
-    private static readonly string[] ErrorTypes = ["Network", "Parse", "AntiBot", "Timeout", "Other"];
-
-    /// <summary>
-    /// HTTP状态码数组.
-    /// </summary>
-    private static readonly int[] StatusCodes = [404, 500, 403, 408, 502];
 
     /// <summary>
     /// 爬虫引擎.
@@ -106,9 +95,11 @@ public class MonitorController : ControllerBase
             var stats = new
             {
                 TotalUrls = await this.storageProvider.GetTotalCountAsync(),
-                RecentUrls = domain != null ?
-                    await this.storageProvider.GetByDomainAsync(domain, 10) :
-                    [],
+
+                // 以前 domain 为空就返回空数组；默认给最近 10 条，别再让首页拿不到东西
+                RecentUrls = domain != null
+                    ? await this.storageProvider.GetByDomainAsync(domain, 10)
+                    : await this.storageProvider.GetRecentAsync(0, 10),
                 Memory = new
                 {
                     Used = GC.GetTotalMemory(false) / 1024 / 1024,
@@ -137,9 +128,29 @@ public class MonitorController : ControllerBase
     {
         try
         {
-            // 这里需要实现分页逻辑
-            var urls = await this.GetRecentUrlsAsync(page, pageSize);
-            return this.Ok(new { Page = page, PageSize = pageSize, Urls = urls });
+            page = Math.Max(1, page);
+            pageSize = Math.Clamp(pageSize, 1, 500);
+
+            // 真正的分页：offset/limit 下推到存储，不再"拉 1000 条再 Skip"
+            var urls = await this.storageProvider.GetRecentAsync((page - 1) * pageSize, pageSize);
+            var total = await this.storageProvider.GetTotalCountAsync();
+
+            return this.Ok(new
+            {
+                Page = page,
+                PageSize = pageSize,
+                Total = total,
+                TotalPages = total > 0 ? (int)Math.Ceiling((double)total / pageSize) : 0,
+                Urls = urls.Select(r => new
+                {
+                    r.Request.Url,
+                    r.ProcessedAt,
+                    r.DownloadResult.StatusCode,
+                    r.DownloadResult.ContentType,
+                    ContentLength = r.DownloadResult.ContentLength,
+                    r.DownloadResult.IsSuccess,
+                }),
+            });
         }
         catch (Exception ex)
         {
@@ -179,6 +190,7 @@ public class MonitorController : ControllerBase
     /// <param name="config">高级爬取配置.</param>
     /// <returns>操作结果.</returns>
     [HttpPost("control/start")]
+    [LoopbackOnly]
     public async Task<IActionResult> StartCrawler([FromBody] AdvancedCrawlConfiguration config)
     {
         try
@@ -198,6 +210,7 @@ public class MonitorController : ControllerBase
     /// </summary>
     /// <returns>操作结果.</returns>
     [HttpPost("control/stop")]
+    [LoopbackOnly]
     public async Task<IActionResult> StopCrawler()
     {
         try
@@ -218,6 +231,7 @@ public class MonitorController : ControllerBase
     /// <param name="urls">要添加的种子URL列表.</param>
     /// <returns>操作结果.</returns>
     [HttpPost("control/add-seeds")]
+    [LoopbackOnly]
     public async Task<IActionResult> AddSeedUrls([FromBody] List<string> urls)
     {
         try
@@ -238,6 +252,7 @@ public class MonitorController : ControllerBase
     /// <param name="url">要删除的URL.</param>
     /// <returns>操作结果.</returns>
     [HttpDelete("urls/{url}")]
+    [LoopbackOnly]
     public async Task<IActionResult> DeleteUrl(string url)
     {
         try
@@ -266,25 +281,21 @@ public class MonitorController : ControllerBase
     {
         try
         {
-            // 从爬虫引擎获取指标服务
-            var metrics = this.crawlerEngine.GetMetrics();
+            // 真数据：存储层按 IsSuccess 统计并 group by StatusCode
+            var summary = await this.storageProvider.GetErrorSummaryAsync();
+            var byType = summary.Distribution.ToDictionary(b => b.ErrorType, b => b.Count, StringComparer.OrdinalIgnoreCase);
 
-            // 这里应该从metrics获取真实数据，但由于Metrics API的异步特性，
-            // 我们使用模拟数据来展示概念。在生产环境中，应该使用Prometheus等指标收集器。
-            // 从存储提供程序获取真实的已处理URL数量
-            var totalProcessed = await this.storageProvider.GetTotalCountAsync();
-
-            // 假设我们可以从指标系统获取这些数据
             var errorStats = new
             {
-                TotalErrors = 15, // 从metrics获取
-                NetworkErrors = 8, // 从metrics获取
-                ParseErrors = 3, // 从metrics获取
-                AntiBotErrors = 2, // 从metrics获取
-                TimeoutErrors = 1, // 从metrics获取
-                OtherErrors = 1, // 从metrics获取
-                TotalProcessed = totalProcessed,
-                ErrorRate = totalProcessed > 0 ? 15.0 / totalProcessed * 100 : 0,
+                TotalProcessed = summary.TotalProcessed,
+                TotalErrors = summary.TotalErrors,
+                NetworkErrors = GetCount(byType, "Network"),
+                AntiBotErrors = GetCount(byType, "AntiBot"),
+                TimeoutErrors = GetCount(byType, "Timeout"),
+                HttpErrors = GetCount(byType, "Http"),
+                ParseErrors = GetCount(byType, "Parse"),
+                OtherErrors = GetCount(byType, "Unknown"),
+                ErrorRate = summary.ErrorRate,
                 Timestamp = DateTime.UtcNow,
             };
 
@@ -306,28 +317,25 @@ public class MonitorController : ControllerBase
     {
         try
         {
-            // 从爬虫引擎获取指标服务
-            var metrics = this.crawlerEngine.GetMetrics();
+            var summary = await this.storageProvider.GetErrorSummaryAsync();
 
-            // 从存储提供程序获取真实的已处理URL数量
-            var totalProcessed = await this.storageProvider.GetTotalCountAsync();
-
-            // 这里应该从metrics获取真实数据，但由于Metrics API的特性，
-            // 我们使用模拟数据来展示概念
-            var errorDistribution = new[]
-            {
-                new { ErrorType = "Network", Count = 8, Percentage = 53.3 },
-                new { ErrorType = "Parse", Count = 3, Percentage = 20.0 },
-                new { ErrorType = "AntiBot", Count = 2, Percentage = 13.3 },
-                new { ErrorType = "Timeout", Count = 1, Percentage = 6.7 },
-                new { ErrorType = "Other", Count = 1, Percentage = 6.7 },
-            };
+            var distribution = summary.Distribution
+                .Select(b => new
+                {
+                    ErrorType = b.ErrorType,
+                    b.Count,
+                    Percentage = summary.TotalErrors > 0
+                        ? Math.Round((double)b.Count / summary.TotalErrors * 100d, 1)
+                        : 0d,
+                })
+                .ToList();
 
             return this.Ok(new
             {
-                Distribution = errorDistribution,
-                TotalProcessed = totalProcessed,
-                TotalErrors = errorDistribution.Sum(e => e.Count),
+                Distribution = distribution,
+                summary.TotalProcessed,
+                summary.TotalErrors,
+                summary.ErrorRate,
                 Timestamp = DateTime.UtcNow,
             });
         }
@@ -348,24 +356,22 @@ public class MonitorController : ControllerBase
     {
         try
         {
-            // 从爬虫引擎获取指标服务
-            var metrics = this.crawlerEngine.GetMetrics();
+            count = Math.Clamp(count, 1, 500);
 
-            // 从存储提供程序获取最近的URL记录，然后从中筛选错误
-            var recentUrls = await this.storageProvider.GetByDomainAsync(string.Empty, count * 2);
+            // 只从存储取失败记录（下推到查询），不再拉一批再内存筛
+            var failures = await this.storageProvider.GetRecentAsync(0, count, onlyFailures: true);
 
-            // 只返回存储中真实存在的失败记录，不再随机编造示例数据
-            var recentErrors = (recentUrls ?? Enumerable.Empty<CrawlResult>())
-                .Where(r => r?.DownloadResult != null && !r.DownloadResult.IsSuccess)
-                .Take(count)
+            var recentErrors = failures
                 .Select((r, index) => new
                 {
                     Id = index + 1,
                     Url = r.Request?.Url ?? string.Empty,
-                    ErrorType = ClassifyError(r),
-                    ErrorMessage = r.DownloadResult.ErrorMessage ?? string.Empty,
+                    ErrorType = ErrorClassifier.Classify(
+                        r.DownloadResult?.StatusCode ?? 0,
+                        r.DownloadResult?.ErrorMessage),
+                    ErrorMessage = r.DownloadResult?.ErrorMessage ?? string.Empty,
                     Timestamp = r.ProcessedAt,
-                    StatusCode = r.DownloadResult.StatusCode,
+                    StatusCode = r.DownloadResult?.StatusCode ?? 0,
                     RetryCount = r.Request?.RetryCount ?? 0,
                 })
                 .ToList();
@@ -384,45 +390,6 @@ public class MonitorController : ControllerBase
         }
     }
 
-    /// <summary>
-    /// 获取最近URL.
-    /// </summary>
-    /// <param name="page">页码.</param>
-    /// <param name="pageSize">每页数量.</param>
-    /// <returns>最近URL.</returns>
-    private async Task<IEnumerable<object>> GetRecentUrlsAsync(int page, int pageSize)
-    {
-        // 简化实现 - 在实际项目中应该实现真正的分页
-        var allUrls = await this.storageProvider.GetByDomainAsync(string.Empty, 1000);
-        return allUrls
-            .Skip((page - 1) * pageSize)
-            .Take(pageSize)
-            .Select(r => new
-            {
-                r.Request.Url,
-                r.ProcessedAt,
-                r.DownloadResult.StatusCode,
-                r.DownloadResult.ContentType,
-                ContentLength = r.DownloadResult.ContentLength,
-            });
-    }
-
-    /// <summary>
-    /// 根据状态码与错误信息归类错误类型.
-    /// </summary>
-    /// <param name="result">爬取结果.</param>
-    /// <returns>错误类型.</returns>
-    private static string ClassifyError(CrawlResult result)
-    {
-        var statusCode = result.DownloadResult.StatusCode;
-
-        return statusCode switch
-        {
-            0 => "Network",
-            403 or 429 => "AntiBot",
-            408 or 504 => "Timeout",
-            >= 400 => "Http",
-            _ => string.IsNullOrEmpty(result.DownloadResult.ErrorMessage) ? "Unknown" : "Parse",
-        };
-    }
+    private static int GetCount(IReadOnlyDictionary<string, int> byType, string type)
+        => byType.TryGetValue(type, out var count) ? count : 0;
 }

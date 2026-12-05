@@ -443,6 +443,55 @@ using Microsoft.Extensions.Logging.Abstractions;
         }
 
         /// <summary>
+        /// 按处理时间倒序分页读取结果.
+        /// </summary>
+        /// <param name="offset">跳过条数.</param>
+        /// <param name="limit">本页条数.</param>
+        /// <param name="onlyFailures">只返回失败记录.</param>
+        /// <returns>结果列表.</returns>
+        public async Task<IReadOnlyList<CrawlResult>> GetRecentAsync(int offset, int limit, bool onlyFailures = false)
+        {
+            var filter = onlyFailures
+                ? Builders<CrawlResult>.Filter.Eq(cr => cr.DownloadResult.IsSuccess, false)
+                : Builders<CrawlResult>.Filter.Empty;
+
+            return await this.crawlResultsCollection
+                .Find(filter)
+                .Sort(Builders<CrawlResult>.Sort.Descending(cr => cr.ProcessedAt))
+                .Skip(Math.Max(0, offset))
+                .Limit(Math.Max(0, limit))
+                .ToListAsync();
+        }
+
+        /// <summary>
+        /// 汇总错误情况：总数、失败数、按状态码聚合后再映射成错误类型.
+        /// </summary>
+        /// <returns>错误汇总.</returns>
+        public async Task<CrawlErrorSummary> GetErrorSummaryAsync()
+        {
+            var total = await this.crawlResultsCollection
+                .CountDocumentsAsync(FilterDefinition<CrawlResult>.Empty);
+
+            var failureFilter = Builders<CrawlResult>.Filter.Eq(cr => cr.DownloadResult.IsSuccess, false);
+            var grouped = await this.crawlResultsCollection
+                .Aggregate()
+                .Match(failureFilter)
+                .Group(
+                    cr => cr.DownloadResult.StatusCode,
+                    g => new { StatusCode = g.Key, Count = g.Count() })
+                .ToListAsync();
+
+            var buckets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in grouped)
+            {
+                var type = ErrorClassifier.Classify(item.StatusCode, null);
+                buckets[type] = buckets.TryGetValue(type, out var existing) ? existing + item.Count : item.Count;
+            }
+
+            return CrawlErrorSummary.FromBuckets(total, buckets);
+        }
+
+        /// <summary>
         /// 异步备份数据：把每个集合导出为 JSONL（一行一个 Extended JSON 文档）并写 manifest.
         /// </summary>
         /// <param name="backupPath">备份目录（不存在会自动创建）.</param>

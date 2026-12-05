@@ -48,4 +48,9 @@
 	  <Folder Include="Hubs\" />
 	  <Folder Include="Views\Config\" />
 	</ItemGroup>
+
+	<!-- 自包含/RID 构建不会把 wwwroot 拷到输出目录，导致 exe 直接跑时静态资源全 404 -->
+	<ItemGroup>
+	  <Content Update="wwwroot\**\*" CopyToOutputDirectory="PreserveNewest" />
+	</ItemGroup>
 </Project>

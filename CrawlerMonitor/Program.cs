@@ -7,9 +7,7 @@ using CrawlerFramework.CrawlerCore;
 using CrawlerFramework.CrawlerCore.Configuration;
 using CrawlerFramework.CrawlerMonitor.Hubs;
 using CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection;
-using Microsoft.AspNetCore.StaticFiles;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Logging;
 
 internal class Program
@@ -31,10 +29,14 @@ internal class Program
         });
 
         // 配置爬虫服务
-        ConfigureCrawlerServices(builder.Services);
+        ConfigureCrawlerServices(builder.Services, builder.Configuration);
 
         // 添加Razor页面服务（如果需要使用Razor页面）
         builder.Services.AddRazorPages();
+
+        // 引擎事件 → SignalR 的唯一订阅点（单例 + 后台服务）
+        builder.Services.AddSingleton<CrawlerEventBroadcaster>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<CrawlerEventBroadcaster>());
 
         var app = builder.Build();
 
@@ -47,24 +49,8 @@ internal class Program
 
         app.UseHttpsRedirection();
 
-        // 配置Views目录的静态文件访问
-        app.UseStaticFiles(new StaticFileOptions
-        {
-            FileProvider = new PhysicalFileProvider(
-                Path.Combine(builder.Environment.ContentRootPath, "Views")),
-            RequestPath = "/Views",
-            ContentTypeProvider = new FileExtensionContentTypeProvider
-            {
-                Mappings =
-        {
-            [".cshtml"] = "text/plain",
-            [".cs"] = "text/plain",
-        },
-            },
-            ServeUnknownFileTypes = true,
-            DefaultContentType = "application/octet-stream",
-        });
-
+        // 只暴露 wwwroot。之前把 Views 目录也挂成 /Views 并把 .cshtml/.cs 映射为 text/plain，
+        // 等于把服务端源码开放下载；而且发布目录里没有 Views 时 PhysicalFileProvider 会直接抛异常。
         app.UseStaticFiles();
         app.UseRouting();
         app.UseAuthorization();
@@ -82,26 +68,29 @@ internal class Program
         //    name: "testconfig",
         //    pattern: "{controller=TestConfig}/{action=Index}");
 
-        // 调试：列出所有路由
-        app.Use(async (context, next) =>
+        // 调试：列出所有路由（仅在 Configuration["CRAWLER_DEBUG_ROUTES"]=="1" 时开启）
+        if (string.Equals(builder.Configuration["CRAWLER_DEBUG_ROUTES"], "1", StringComparison.Ordinal))
         {
-            if (context.Request.Path == "/debug-routes")
+            app.Use(async (context, next) =>
             {
-                var endpoints = app.Services.GetService<IEnumerable<EndpointDataSource>>();
-                foreach (var endpoint in endpoints?.SelectMany(e => e.Endpoints) ?? [])
+                if (context.Request.Path == "/debug-routes")
                 {
-                    if (endpoint is RouteEndpoint routeEndpoint)
+                    var endpoints = app.Services.GetService<IEnumerable<EndpointDataSource>>();
+                    foreach (var endpoint in endpoints?.SelectMany(e => e.Endpoints) ?? [])
                     {
-                        await context.Response.WriteAsync(
-                            $"{routeEndpoint.DisplayName} : {string.Join(", ", routeEndpoint.RoutePattern.Parameters)}\n");
+                        if (endpoint is RouteEndpoint routeEndpoint)
+                        {
+                            await context.Response.WriteAsync(
+                                $"{routeEndpoint.DisplayName} : {string.Join(", ", routeEndpoint.RoutePattern.Parameters)}\n");
+                        }
                     }
+
+                    return;
                 }
 
-                return;
-            }
-
-            await next();
-        });
+                await next();
+            });
+        }
 
         // API routes
         app.MapHub<CrawlerHub>("/crawlerHub");
@@ -109,12 +98,34 @@ internal class Program
 
         app.Run();
 
-        static void ConfigureCrawlerServices(IServiceCollection services)
+        static void ConfigureCrawlerServices(IServiceCollection services, IConfiguration configuration)
         {
             // 添加配置服务
             services.AddCrawlerConfiguration();
 
-            services.AddStorageProvider();
+            // 以前这里无条件 AddStorageProvider()，直接用 CrawlerDefaults 的默认目录，
+            // 导致 appsettings 里写的 Storage.type / fileSystemPath 完全不生效（页面永远读到 0 条）。
+            var storage = configuration.GetSection("crawlerConfig:Storage");
+            var storageType = (storage["type"] ?? "FileSystem").Trim();
+            var fileSystemPath = storage["fileSystemPath"];
+            var connection = storage["databaseConnection"];
+
+            switch (storageType.ToLowerInvariant())
+            {
+                case "sqlite":
+                    services.AddSQLiteStorage(ExtractSqlitePath(connection));
+                    break;
+                case "mysql":
+                    services.AddMySQLStorage(connection);
+                    break;
+                case "mongodb":
+                case "mongo":
+                    services.AddMongoDBStorage(connection);
+                    break;
+                default:
+                    services.AddFileSystemStorage(string.IsNullOrWhiteSpace(fileSystemPath) ? null : fileSystemPath);
+                    break;
+            }
 
             // 添加爬虫核心服务
             services.AddAdvancedCrawler();
@@ -134,6 +145,20 @@ internal class Program
 
             // 添加HttpClient
             services.AddHttpClient();
+        }
+
+        // SQLiteStorage 要的是文件路径，配置里却常写成连接串
+        static string? ExtractSqlitePath(string? connection)
+        {
+            if (string.IsNullOrWhiteSpace(connection))
+            {
+                return null;
+            }
+
+            const string prefix = "Data Source=";
+            return connection.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                ? connection[prefix.Length..].Trim()
+                : connection.Trim();
         }
     }
 }

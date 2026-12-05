@@ -6,7 +6,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>@ViewData["Title"]</title>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="~/lib/chartjs/chart.umd.min.js"></script>
     <style>
         body { 
             font-family: Arial, sans-serif; 
@@ -87,6 +87,8 @@
         .error-type-config { background-color: #28a745; }
         .error-type-concurrency { background-color: #fd7e14; }
         .error-type-other { background-color: #6c757d; }
+        .error-type-http { background-color: #e83e8c; }
+        .error-type-unknown { background-color: #6c757d; }
         .status-code { 
             padding: 2px 8px; 
             border-radius: 4px; 
@@ -296,9 +298,10 @@
 
                 // 错误类型列
                 const errorTypeCell = document.createElement('td');
+                const errorType = error.ErrorType || 'Unknown';
                 const errorTypeSpan = document.createElement('span');
-                errorTypeSpan.className = `error-type error-type-${error.ErrorType.toLowerCase()}`;
-                errorTypeSpan.textContent = error.ErrorType;
+                errorTypeSpan.className = `error-type error-type-${errorType.toLowerCase()}`;
+                errorTypeSpan.textContent = errorType;
                 errorTypeCell.appendChild(errorTypeSpan);
 
                 // 状态码列

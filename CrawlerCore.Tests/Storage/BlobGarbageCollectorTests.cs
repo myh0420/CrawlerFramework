@@ -165,5 +165,10 @@ public sealed class BlobGarbageCollectorTests : IDisposable
         public Task BackupAsync(string backupPath) => throw new NotSupportedException();
 
         public Task<IReadOnlyCollection<string>> GetReferencedContentFilesAsync() => Task.FromResult(referenced);
+
+        public Task<IReadOnlyList<CrawlResult>> GetRecentAsync(int offset, int limit, bool onlyFailures = false)
+            => throw new NotSupportedException();
+
+        public Task<CrawlErrorSummary> GetErrorSummaryAsync() => throw new NotSupportedException();
     }
 }

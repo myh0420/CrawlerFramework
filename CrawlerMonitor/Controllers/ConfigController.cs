@@ -8,6 +8,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
     // using CrawlerFramework.CrawlerCore.Configuration;
     using CrawlerFramework.CrawlerEntity.Configuration;
     using CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration;
+    using CrawlerFramework.CrawlerMonitor.Filters;
     using Microsoft.AspNetCore.Mvc;
 
     // [ApiController]
@@ -80,6 +81,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
         /// <returns>更新结果.</returns>
         [HttpPost]
         [Route("/api/config")]
+        [LoopbackOnly]
         public async Task<IActionResult> UpdateConfig([FromBody] AppCrawlerConfig config)
         {
             // 验证配置
@@ -111,6 +113,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
         /// <returns>重置结果.</returns>
         [HttpPost("reset")]
         [Route("/api/config/reset")]
+        [LoopbackOnly]
         public async Task<IActionResult> ResetConfig()
         {
             try
@@ -152,6 +155,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
         [HttpPost("reload")]
 
         [Route("/api/config/reload")]
+        [LoopbackOnly]
         public async Task<IActionResult> ReloadConfig()
         {
             try

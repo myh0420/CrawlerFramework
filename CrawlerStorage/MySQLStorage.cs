@@ -636,6 +636,83 @@ using Microsoft.Extensions.Logging.Abstractions;
         }
 
         /// <summary>
+        /// 按处理时间倒序分页读取结果.
+        /// </summary>
+        /// <param name="offset">跳过条数.</param>
+        /// <param name="limit">本页条数.</param>
+        /// <param name="onlyFailures">只返回失败记录.</param>
+        /// <returns>结果列表.</returns>
+        public async Task<IReadOnlyList<CrawlResult>> GetRecentAsync(int offset, int limit, bool onlyFailures = false)
+        {
+            var results = new List<CrawlResult>();
+
+            await this.dbLock.WaitAsync();
+            try
+            {
+                using var command = new MySqlCommand(
+                    @"SELECT * FROM CrawlResults
+                      WHERE (@OnlyFailures = 0 OR IsSuccess = 0)
+                      ORDER BY ProcessedAt DESC
+                      LIMIT @Limit OFFSET @Offset",
+                    this.connection);
+                command.Parameters.AddWithValue("@OnlyFailures", onlyFailures ? 1 : 0);
+                command.Parameters.AddWithValue("@Limit", Math.Max(0, limit));
+                command.Parameters.AddWithValue("@Offset", Math.Max(0, offset));
+
+                using var reader = await command.ExecuteReaderAsync();
+                while (await reader.ReadAsync())
+                {
+                    results.Add(MapCrawlResult((MySqlDataReader)reader));
+                }
+            }
+            finally
+            {
+                this.dbLock.Release();
+            }
+
+            return results;
+        }
+
+        /// <summary>
+        /// 汇总错误情况：总数、失败数、按状态码聚合后再映射成错误类型.
+        /// </summary>
+        /// <returns>错误汇总.</returns>
+        public async Task<CrawlErrorSummary> GetErrorSummaryAsync()
+        {
+            long total = 0;
+            var buckets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+            await this.dbLock.WaitAsync();
+            try
+            {
+                using (var totalCommand = new MySqlCommand("SELECT COUNT(*) FROM CrawlResults", this.connection))
+                {
+                    total = Convert.ToInt64(await totalCommand.ExecuteScalarAsync() ?? 0L);
+                }
+
+                using var command = new MySqlCommand(
+                    @"SELECT StatusCode, COUNT(*) FROM CrawlResults
+                      WHERE IsSuccess = 0
+                      GROUP BY StatusCode",
+                    this.connection);
+                using var reader = await command.ExecuteReaderAsync();
+                while (await reader.ReadAsync())
+                {
+                    var statusCode = reader.IsDBNull(0) ? 0 : reader.GetInt32(0);
+                    var count = reader.GetInt32(1);
+                    var type = ErrorClassifier.Classify(statusCode, null);
+                    buckets[type] = buckets.TryGetValue(type, out var existing) ? existing + count : count;
+                }
+            }
+            finally
+            {
+                this.dbLock.Release();
+            }
+
+            return CrawlErrorSummary.FromBuckets(total, buckets);
+        }
+
+        /// <summary>
         /// 把数据库值转成可 JSON 序列化的形式.
         /// </summary>
         /// <param name="value">数据库原始值.</param>
