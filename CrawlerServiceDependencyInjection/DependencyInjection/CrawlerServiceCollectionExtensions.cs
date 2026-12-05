@@ -122,6 +122,25 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                     manager.Configure(
                         configuredDelay ?? TimeSpan.FromMilliseconds(500),
                         configuredConcurrency ?? 2);
+
+                    // 配置值与实际生效值不一致时给一条告警，避免以为关掉了限速其实还在 1 秒/页
+                    if (configuredDelay is { } delay)
+                    {
+                        if (delay <= TimeSpan.Zero)
+                        {
+                            sp.GetService<ILoggerFactory>()?.CreateLogger("CrawlerFramework.CrawlerCore.Services.SimpleDomainDelayManager")
+                                .LogWarning(
+                                    "requestDelay={Delay} 不是有效限速值，已按安全默认 1 秒/域名处理；要放开限速请配置 >= 100ms",
+                                    delay);
+                        }
+                        else if (delay < TimeSpan.FromMilliseconds(100))
+                        {
+                            sp.GetService<ILoggerFactory>()?.CreateLogger("CrawlerFramework.CrawlerCore.Services.SimpleDomainDelayManager")
+                                .LogWarning(
+                                    "requestDelay={Delay} 低于最小间隔，已按 100ms/域名生效",
+                                    delay);
+                        }
+                    }
                 }
 
                 var configService = sp.GetService<IConfigService>();

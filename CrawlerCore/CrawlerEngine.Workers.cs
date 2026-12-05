@@ -834,11 +834,19 @@ public partial class CrawlerEngine
                 this.AdaptiveThresholdManager();
 
                 // 动态调整线程数
-                if (queueLength > this.queueThresholdHigh && currentWorkerCount < this.maxWorkerCount)
+                // 扩容要满足两个条件：队列确实堆积，且“每个线程名下的积压”足够多。
+                // 只按队列长度扩容时，300 条同域名 URL 会把线程数一路顶到上限，
+                // 多出来的线程在域名冷却期只能空转，CPU 白烧。
+                int backlogPerWorker = currentWorkerCount > 0 ? queueLength / currentWorkerCount : queueLength;
+
+                if (queueLength > this.queueThresholdHigh && currentWorkerCount < this.maxWorkerCount && backlogPerWorker >= 4)
                 {
-                    // 队列堆积，智能增加线程数
-                    int newWorkersToAdd = Math.Min(this.maxWorkerCount - currentWorkerCount, Math.Max(1, queueLength / 10));
+                    // 队列堆积，每次最多加 4 个，避免一次性拉起几十个线程
+                    int newWorkersToAdd = Math.Min(
+                        Math.Min(4, this.maxWorkerCount - currentWorkerCount),
+                        Math.Max(1, queueLength / 20));
                     this.AddWorkerThreads(newWorkersToAdd);
+                    this.lowQueueStreak = 0;
                     this.logger.LogInformation(
                         "Increased worker count to {NewCount} due to high queue length ({QueueLength})",
                         currentWorkerCount + newWorkersToAdd,
@@ -846,13 +854,22 @@ public partial class CrawlerEngine
                 }
                 else if (queueLength < this.queueThresholdLow && currentWorkerCount > this.minWorkerCount)
                 {
-                    // 队列较空，减少线程数
-                    int workersToRemove = Math.Min(2, currentWorkerCount - this.minWorkerCount);
-                    this.RemoveWorkerThreads(workersToRemove);
-                    this.logger.LogInformation(
-                        "Decreased worker count to {NewCount} due to low queue length ({QueueLength})",
-                        currentWorkerCount - workersToRemove,
-                        queueLength);
+                    // 缩容加滞回：连续两个采样周期都偏低才动手，避免队列短暂见底就砍线程、下一轮再加回来
+                    this.lowQueueStreak++;
+                    if (this.lowQueueStreak >= 2)
+                    {
+                        int workersToRemove = Math.Min(2, currentWorkerCount - this.minWorkerCount);
+                        this.RemoveWorkerThreads(workersToRemove);
+                        this.lowQueueStreak = 0;
+                        this.logger.LogInformation(
+                            "Decreased worker count to {NewCount} due to low queue length ({QueueLength})",
+                            currentWorkerCount - workersToRemove,
+                            queueLength);
+                    }
+                }
+                else
+                {
+                    this.lowQueueStreak = 0;
                 }
 
                 // 自动停止逻辑

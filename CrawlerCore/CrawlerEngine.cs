@@ -119,6 +119,11 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
     private readonly ConcurrentBag<int> queueLengthHistory = [];
 
     /// <summary>
+    /// 连续队列偏低的采样次数，用于给缩容加滞回.
+    /// </summary>
+    private int lowQueueStreak;
+
+    /// <summary>
     /// 自动停止配置.
     /// </summary>
     private readonly bool enableAutoStop; // 是否启用自动停止
