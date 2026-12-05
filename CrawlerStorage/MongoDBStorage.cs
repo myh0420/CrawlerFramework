@@ -253,7 +253,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                 DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
                 ProcessedAt = result.ProcessedAt,
                 StatusCode = result.DownloadResult.StatusCode,
-                ContentLength = result.DownloadResult.RawData?.Length ?? 0,
+                ContentLength = result.DownloadResult.ContentLength,
                 ContentType = result.DownloadResult.ContentType,
                 DownloadTime = TimeSpan.FromMilliseconds(result.DownloadResult.DownloadTimeMs),
                 ErrorMessage = result.DownloadResult.ErrorMessage ?? string.Empty,
@@ -273,7 +273,10 @@ using Microsoft.Extensions.Logging.Abstractions;
         /// <returns>爬取结果列表.</returns>
         public async Task<IEnumerable<CrawlResult>> GetByDomainAsync(string domain, int limit = 100)
         {
-            var filter = Builders<CrawlResult>.Filter.Regex(cr => cr.Request.Url, new BsonRegularExpression(domain));
+            // 域名按字面匹配：不转义的话 example.com 里的点会匹配任意字符，特殊字符还会拖慢查询
+            var filter = Builders<CrawlResult>.Filter.Regex(
+                cr => cr.Request.Url,
+                new BsonRegularExpression(System.Text.RegularExpressions.Regex.Escape(domain), "i"));
             var results = await this.crawlResultsCollection.Find(filter)
                 .Limit(limit)
                 .ToListAsync();
@@ -409,14 +412,67 @@ using Microsoft.Extensions.Logging.Abstractions;
         }
 
         /// <summary>
-        /// 异步备份数据.
+        /// 异步备份数据：把每个集合导出为 JSONL（一行一个 Extended JSON 文档）并写 manifest.
         /// </summary>
-        /// <param name="backupPath">备份路径.</param>
+        /// <param name="backupPath">备份目录（不存在会自动创建）.</param>
         /// <returns>已完成任务.</returns>
+        /// <remarks>
+        /// 不依赖 mongodump 之类的外部工具：纯驱动导出，进程内可完成，CI 里也能直接断言结果。
+        /// 每个集合导出后会核对"已写行数 == 库里文档数"，对不上直接抛异常，避免产出半个备份还报成功。
+        /// </remarks>
         public async Task BackupAsync(string backupPath)
         {
-            this.logger.LogWarning("MongoDB backup functionality not implemented yet");
-            await Task.CompletedTask;
+            if (string.IsNullOrWhiteSpace(backupPath))
+            {
+                throw new ArgumentException("备份路径不能为空", nameof(backupPath));
+            }
+
+            Directory.CreateDirectory(backupPath);
+
+            var collections = new[] { "crawlResults", "crawlStates", "urlStates", "extractedData", "links", "images" };
+            var entries = new List<object>();
+            var jsonSettings = new MongoDB.Bson.IO.JsonWriterSettings { OutputMode = MongoDB.Bson.IO.JsonOutputMode.RelaxedExtendedJson };
+
+            foreach (var name in collections)
+            {
+                var collection = this.database.GetCollection<BsonDocument>(name);
+                var expected = await collection.CountDocumentsAsync(FilterDefinition<BsonDocument>.Empty);
+                var filePath = Path.Combine(backupPath, name + ".jsonl");
+
+                long written = 0;
+                await using (var writer = new StreamWriter(filePath, append: false, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+                {
+                    using var cursor = await collection.FindAsync(FilterDefinition<BsonDocument>.Empty);
+                    while (await cursor.MoveNextAsync())
+                    {
+                        foreach (var document in cursor.Current)
+                        {
+                            await writer.WriteLineAsync(document.ToJson(jsonSettings));
+                            written++;
+                        }
+                    }
+                }
+
+                if (written != expected)
+                {
+                    throw new InvalidOperationException(
+                        $"MongoDB 备份不完整：集合 {name} 应有 {expected} 条，实际导出 {written} 条（{filePath}）");
+                }
+
+                entries.Add(new { collection = name, documents = written, file = Path.GetFileName(filePath) });
+                this.logger.LogInformation("MongoDB 备份集合 {Collection}：{Count} 条", name, written);
+            }
+
+            var manifest = new
+            {
+                database = this.databaseName,
+                createdAtUtc = DateTime.UtcNow,
+                collections = entries,
+            };
+
+            await File.WriteAllTextAsync(
+                Path.Combine(backupPath, "manifest.json"),
+                System.Text.Json.JsonSerializer.Serialize(manifest, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
         }
 
         /// <summary>
@@ -510,7 +566,10 @@ using Microsoft.Extensions.Logging.Abstractions;
             }
             catch (Exception ex)
             {
+                // 不吞：统计写失败要让上层看到（CrawlerEngine 的两个调用点都已 catch 并记录），
+                // 否则运行一段时间后统计全丢，日志里却什么都看不出来
                 this.logger.LogError(ex, "Failed to save statistics to MongoDB");
+                throw;
             }
         }
 

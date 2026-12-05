@@ -71,6 +71,7 @@ using Microsoft.Extensions.Logging.Abstractions;
             {
                 await this.connection.OpenAsync();
                 await this.CreateTablesAsync();
+                await this.EnsureCrawlResultColumnsAsync();
                 this.logger.LogInformation("SQLite storage initialized with database: {DatabasePath}", this.databasePath);
             }
             catch (Exception ex)
@@ -113,8 +114,8 @@ using Microsoft.Extensions.Logging.Abstractions;
                 // 批量插入CrawlResults
                 var crawlResultsCommand = new SQLiteCommand(
                     @"INSERT OR REPLACE INTO CrawlResults 
-                      (Url, Content, RawData, ContentType, StatusCode, DownloadTimeMs, Depth, Referrer, Title, TextContent, ErrorMessage, IsSuccess)
-                      VALUES (@Url, @Content, @RawData, @ContentType, @StatusCode, @DownloadTimeMs, @Depth, @Referrer, @Title, @TextContent, @ErrorMessage, @IsSuccess)",
+                      (Url, Content, RawData, ContentType, StatusCode, DownloadTimeMs, Depth, Referrer, Title, TextContent, ErrorMessage, IsSuccess, ContentFile, ContentSha256, ContentLength, IsTruncated)
+                      VALUES (@Url, @Content, @RawData, @ContentType, @StatusCode, @DownloadTimeMs, @Depth, @Referrer, @Title, @TextContent, @ErrorMessage, @IsSuccess, @ContentFile, @ContentSha256, @ContentLength, @IsTruncated)",
                     this.connection,
                     transaction);
 
@@ -160,6 +161,10 @@ using Microsoft.Extensions.Logging.Abstractions;
                 crawlResultsCommand.Parameters.Add("@TextContent", DbType.String);
                 crawlResultsCommand.Parameters.Add("@ErrorMessage", DbType.String);
                 crawlResultsCommand.Parameters.Add("@IsSuccess", DbType.Int32);
+                crawlResultsCommand.Parameters.Add("@ContentFile", DbType.String);
+                crawlResultsCommand.Parameters.Add("@ContentSha256", DbType.String);
+                crawlResultsCommand.Parameters.Add("@ContentLength", DbType.Int64);
+                crawlResultsCommand.Parameters.Add("@IsTruncated", DbType.Int32);
 
                 extractedDataCommand.Parameters.Add("@Url", DbType.String);
                 extractedDataCommand.Parameters.Add("@Key", DbType.String);
@@ -202,7 +207,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                     // 插入CrawlResults
                     crawlResultsParams["@Url"].Value = result.Request.Url;
                     crawlResultsParams["@Content"].Value = result.DownloadResult.Content;
-                    crawlResultsParams["@RawData"].Value = result.DownloadResult.RawData;
+                    crawlResultsParams["@RawData"].Value = result.DownloadResult.RawData is { Length: > 0 } raw ? raw : DBNull.Value;
                     crawlResultsParams["@ContentType"].Value = result.DownloadResult.ContentType;
                     crawlResultsParams["@StatusCode"].Value = result.DownloadResult.StatusCode;
                     crawlResultsParams["@DownloadTimeMs"].Value = result.DownloadResult.DownloadTimeMs;
@@ -212,6 +217,10 @@ using Microsoft.Extensions.Logging.Abstractions;
                     crawlResultsParams["@TextContent"].Value = result.ParseResult?.TextContent ?? (object)DBNull.Value;
                     crawlResultsParams["@ErrorMessage"].Value = result.DownloadResult.ErrorMessage ?? (object)DBNull.Value;
                     crawlResultsParams["@IsSuccess"].Value = result.DownloadResult.IsSuccess ? 1 : 0;
+                    crawlResultsParams["@ContentFile"].Value = string.IsNullOrEmpty(result.DownloadResult.ContentFile) ? DBNull.Value : result.DownloadResult.ContentFile;
+                    crawlResultsParams["@ContentSha256"].Value = string.IsNullOrEmpty(result.DownloadResult.ContentSha256) ? DBNull.Value : result.DownloadResult.ContentSha256;
+                    crawlResultsParams["@ContentLength"].Value = result.DownloadResult.ContentLength;
+                    crawlResultsParams["@IsTruncated"].Value = result.DownloadResult.IsTruncated ? 1 : 0;
                     await crawlResultsCommand.ExecuteNonQueryAsync();
 
                     // 插入ExtractedData
@@ -268,7 +277,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                         DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
                         ProcessedAt = result.ProcessedAt,
                         StatusCode = result.DownloadResult.StatusCode,
-                        ContentLength = result.DownloadResult.RawData?.Length ?? 0,
+                        ContentLength = result.DownloadResult.ContentLength,
                         ContentType = result.DownloadResult.ContentType,
                         DownloadTime = TimeSpan.FromMilliseconds(result.DownloadResult.DownloadTimeMs),
                         ErrorMessage = result.DownloadResult.ErrorMessage ?? string.Empty,
@@ -786,7 +795,11 @@ using Microsoft.Extensions.Logging.Abstractions;
                     Title TEXT,
                     TextContent TEXT,
                     ErrorMessage TEXT,
-                    IsSuccess INTEGER DEFAULT 1
+                    IsSuccess INTEGER DEFAULT 1,
+                    ContentFile TEXT,
+                    ContentSha256 TEXT,
+                    ContentLength INTEGER DEFAULT 0,
+                    IsTruncated INTEGER DEFAULT 0
                 )",
 
                 // CrawlStates 表 - 存储爬虫状态
@@ -868,6 +881,43 @@ using Microsoft.Extensions.Logging.Abstractions;
 
             await this.CreateIndexesAsync();
             await this.EnableForeignKeysAsync();
+        }
+
+        /// <summary>
+        /// 为已存在的旧库补列（CREATE TABLE IF NOT EXISTS 不会改动已有表）.
+        /// </summary>
+        /// <returns>任务.</returns>
+        private async Task EnsureCrawlResultColumnsAsync()
+        {
+            var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var command = new SQLiteCommand("PRAGMA table_info(CrawlResults)", this.connection))
+            using (var reader = await command.ExecuteReaderAsync())
+            {
+                while (await reader.ReadAsync())
+                {
+                    existing.Add(reader["name"]?.ToString() ?? string.Empty);
+                }
+            }
+
+            var additions = new (string Name, string Ddl)[]
+            {
+                ("ContentFile", "ALTER TABLE CrawlResults ADD COLUMN ContentFile TEXT"),
+                ("ContentSha256", "ALTER TABLE CrawlResults ADD COLUMN ContentSha256 TEXT"),
+                ("ContentLength", "ALTER TABLE CrawlResults ADD COLUMN ContentLength INTEGER DEFAULT 0"),
+                ("IsTruncated", "ALTER TABLE CrawlResults ADD COLUMN IsTruncated INTEGER DEFAULT 0"),
+            };
+
+            foreach (var (name, ddl) in additions)
+            {
+                if (existing.Contains(name))
+                {
+                    continue;
+                }
+
+                using var command = new SQLiteCommand(ddl, this.connection);
+                await command.ExecuteNonQueryAsync();
+                this.logger.LogInformation("SQLite 旧库补列：CrawlResults.{Column}", name);
+            }
         }
 
         /// <summary>
@@ -1045,6 +1095,10 @@ using Microsoft.Extensions.Logging.Abstractions;
                         Url = url ?? string.Empty,
                         Content = reader["Content"]?.ToString() ?? string.Empty,
                         RawData = reader["RawData"] as byte[] ?? [],
+                        ContentFile = reader["ContentFile"]?.ToString() ?? string.Empty,
+                        ContentSha256 = reader["ContentSha256"]?.ToString() ?? string.Empty,
+                        ContentLength = reader["ContentLength"] == DBNull.Value ? 0 : Convert.ToInt64(reader["ContentLength"]),
+                        IsTruncated = reader["IsTruncated"] != DBNull.Value && Convert.ToInt32(reader["IsTruncated"]) == 1,
                         ContentType = reader["ContentType"]?.ToString() ?? string.Empty,
                         StatusCode = Convert.ToInt32(reader["StatusCode"]),
                         DownloadTimeMs = Convert.ToInt64(reader["DownloadTimeMs"]),

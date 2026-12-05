@@ -20,9 +20,25 @@ public class DownloadResult
     /// </summary>
     public string Content { get; set; } = string.Empty;
     /// <summary>
-    /// 原始数据
+    /// 原始数据。只有小体积文本内容放这里；大文件和二进制内容落盘，见 <see cref="ContentFile"/>。
     /// </summary>
     public byte[] RawData { get; set; } = [];
+    /// <summary>
+    /// 内容块相对路径（相对 blobs 根目录）。非空时正文以文件为准，<see cref="RawData"/> 为空。
+    /// </summary>
+    public string ContentFile { get; set; } = string.Empty;
+    /// <summary>
+    /// 内容块 SHA-256（小写十六进制），可用来校验文件是否被改动。
+    /// </summary>
+    public string ContentSha256 { get; set; } = string.Empty;
+    /// <summary>
+    /// 正文实际字节数（下载完整或截断后的长度）。
+    /// </summary>
+    public long ContentLength { get; set; }
+    /// <summary>
+    /// 是否因超过上限被截断。
+    /// </summary>
+    public bool IsTruncated { get; set; }
     /// <summary>
     /// 内容类型
     /// </summary>

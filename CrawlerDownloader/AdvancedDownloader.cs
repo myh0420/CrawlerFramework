@@ -25,6 +25,7 @@ namespace CrawlerFramework.CrawlerDownloader
     using CrawlerFramework.CrawlerEntity.Configuration;
     using CrawlerFramework.CrawlerEntity.Enums;
     using CrawlerFramework.CrawlerEntity.Models;
+    using CrawlerFramework.CrawlerEntity.Storage;
     using CrawlerFramework.CrawlerInterFaces.Interfaces;
     using Microsoft.Extensions.Logging;
     using OpenTelemetry.Trace;
@@ -118,6 +119,11 @@ namespace CrawlerFramework.CrawlerDownloader
         /// </summary>
         private readonly AdvancedCrawlConfiguration config;
 
+        /// <summary>
+        /// 内容块存储（大文件 / 二进制落盘，库里只存路径）.
+        /// </summary>
+        private readonly ContentBlobStore blobStore;
+
         // 完整的构造函数
 
         /// <summary>
@@ -136,6 +142,7 @@ namespace CrawlerFramework.CrawlerDownloader
         /// <param name="robotsTxtParser">Robots.txt解析器.</param>
         /// <param name="metrics">指标服务.</param>
         /// <param name="dataExporter">数据导出服务.</param>
+        /// <param name="blobStore">内容块存储，为空时使用数据目录下的默认 blobs.</param>
         /// <remarks>
         /// 此构造函数用于初始化AdvancedDownloader类的新实例。
         /// 它接受多个参数，包括日志记录器、高级爬取配置、HTTP客户端管理器、用户代理服务、代理管理器、错误处理服务、反爬虫检测服务、反爬规避服务、重试策略、Robots.txt解析器、指标服务和数据导出服务。
@@ -154,7 +161,8 @@ namespace CrawlerFramework.CrawlerDownloader
             AdaptiveRetryStrategy? retryStrategy = null,
             RobotsTxtParser? robotsTxtParser = null,
             CrawlerMetrics? metrics = null,
-            DataExportService? dataExporter = null)
+            DataExportService? dataExporter = null,
+            ContentBlobStore? blobStore = null)
         {
             this.logger = logger;
             this.config = config;
@@ -168,6 +176,7 @@ namespace CrawlerFramework.CrawlerDownloader
             this.robotsTxtParser = robotsTxtParser;
             this.metrics = metrics;
             this.dataExporter = dataExporter;
+            this.blobStore = blobStore ?? new ContentBlobStore();
             this.useProxies = config.ProxySettings?.Enabled ?? false;
             this.semaphore = new SemaphoreSlim(config.MaxConcurrentTasks);
 
@@ -203,6 +212,21 @@ namespace CrawlerFramework.CrawlerDownloader
         /// Gets or sets 超时时间.
         /// </summary>
         public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
+
+        /// <summary>
+        /// Gets or sets 文本类正文一次性读取的最大字节数（默认 8MB）。超过后截断并置 IsTruncated.
+        /// </summary>
+        public long MaxContentBytes { get; set; } = 8L * 1024 * 1024;
+
+        /// <summary>
+        /// Gets or sets 允许直接放进 RawData 的最大字节数（默认 1MB）。再大就落盘，库里只存路径.
+        /// </summary>
+        public long MaxInlineBytes { get; set; } = 1L * 1024 * 1024;
+
+        /// <summary>
+        /// Gets 内容块存储.
+        /// </summary>
+        public ContentBlobStore BlobStore => this.blobStore;
 
         // IPlugin接口实现
 
@@ -539,7 +563,7 @@ namespace CrawlerFramework.CrawlerDownloader
                         this.metrics?.RecordUrlProcessed(
                             new Uri(request.Url).Host,
                             result.StatusCode,
-                            result.RawData?.Length ?? 0,
+                            result.ContentLength,
                             result.DownloadTimeMs,
                             0, // parseDurationMs
                             0); // storageDurationMs
@@ -599,6 +623,17 @@ namespace CrawlerFramework.CrawlerDownloader
                             }
                         }
                     }
+                }
+
+                // 416 = 本地分片已经比服务端文件还长（文件被替换或变短）：丢掉分片，下次从 0 重下
+                if (lastException is DownloadException { StatusCode: 416 })
+                {
+                    this.blobStore.DiscardPartial(request.Url);
+                    this.logger.LogWarning(
+                        "Range not satisfiable for {Url}, discarded partial file and restarting",
+                        request.Url);
+                    retryCount++;
+                    continue;
                 }
 
                 // 决定是否重试
@@ -777,28 +812,7 @@ namespace CrawlerFramework.CrawlerDownloader
                     span.SetAttribute("response.content_length", response.Content.Headers.ContentLength.Value);
                 }
 
-                var content = await this.ProcessResponseAsync(response);
-
-                // 使用流处理获取RawData，减少内存占用
-                byte[]? rawData = null;
-
-                // 暂时移除对IncludeRawData的依赖，后续会修复配置问题
-                using var memoryStream = new MemoryStream();
-                using var responseStream = await response.Content.ReadAsStreamAsync(cancellationToken);
-                await responseStream.CopyToAsync(memoryStream, 81920, cancellationToken);
-                rawData = memoryStream.ToArray();
-
-                var result = new DownloadResult
-                {
-                    Url = request.Url,
-                    Content = content,
-                    RawData = rawData,
-                    ContentType = response.Content.Headers.ContentType?.MediaType ?? string.Empty,
-                    StatusCode = (int)response.StatusCode,
-                    DownloadTimeMs = stopwatch.ElapsedMilliseconds,
-                    Headers = response.Headers.ToDictionary(h => h.Key, h => string.Join(",", h.Value)),
-                    IsSuccess = true,
-                };
+                var result = await this.BuildDownloadResultAsync(request, response, stopwatch, cancellationToken);
 
                 // 记录代理成功
                 if (currentProxy != null)
@@ -834,6 +848,28 @@ namespace CrawlerFramework.CrawlerDownloader
                 request.Method == CrawlMethod.GET ? HttpMethod.Get : HttpMethod.Post,
                 request.Url);
 
+            // 断点续传：上次没下完的二进制文件，这次带 Range + If-Range 从断点继续。
+            // If-Range 保证服务端文件变了就回 200 整体重下，不会把两个版本拼在一起。
+            if (request.Method == CrawlMethod.GET)
+            {
+                var ticket = this.blobStore.TryGetResumeTicket(request.Url);
+                if (ticket != null)
+                {
+                    message.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(ticket.Offset, null);
+                    var validator = ticket.ETag ?? ticket.LastModified;
+                    if (!string.IsNullOrEmpty(validator))
+                    {
+                        message.Headers.TryAddWithoutValidation("If-Range", validator);
+                    }
+
+                    this.logger.LogDebug(
+                        "Resuming {Url} from offset {Offset} (validator: {Validator})",
+                        request.Url,
+                        ticket.Offset,
+                        validator ?? "none");
+                }
+            }
+
             // 如果启用了反爬规避服务，使用它来配置请求
             if (this.antiBotEvasionService != null)
             {
@@ -861,35 +897,219 @@ namespace CrawlerFramework.CrawlerDownloader
         }
 
         /// <summary>
-        /// 处理HTTP响应内容.
+        /// 根据响应内容构造下载结果：文本类读进内存并受上限约束，二进制类流式落盘（支持断点续传）。
         /// </summary>
-        /// <param name="response">HTTP响应消息.
-        /// </param>
-        /// <returns>处理后的内容字符串.</returns>
-        /// <remarks>
-        /// 此方法用于处理HTTP响应内容，包括解压缩和编码检测。
-        /// 它会根据Content-Encoding头信息解压缩内容，然后根据字符集检测编码。
-        /// 使用流直接处理以减少内存占用。.
-        /// </remarks>
-        private async Task<string> ProcessResponseAsync(HttpResponseMessage response)
+        /// <param name="request">当前请求。</param>
+        /// <param name="response">HTTP 响应。</param>
+        /// <param name="stopwatch">计时器。</param>
+        /// <param name="cancellationToken">取消令牌。</param>
+        /// <returns>下载结果。</returns>
+        private async Task<DownloadResult> BuildDownloadResultAsync(
+            CrawlRequest request,
+            HttpResponseMessage response,
+            System.Diagnostics.Stopwatch stopwatch,
+            CancellationToken cancellationToken)
         {
-            // 直接处理响应流，避免一次性加载到内存
-            using var responseStream = await response.Content.ReadAsStreamAsync();
+            var mediaType = response.Content.Headers.ContentType?.MediaType ?? string.Empty;
+
+            DownloadResult result;
+            if (!ContentBlobStore.IsTextual(mediaType))
+            {
+                // 二进制（图片/PDF/压缩包等）：不经过内存，直接流式落盘，支持 Range 续传
+                var blob = await this.DownloadBinaryToBlobAsync(request, response, mediaType, cancellationToken);
+                result = new DownloadResult
+                {
+                    Url = request.Url,
+                    Content = string.Empty,
+                    RawData = [],
+                    ContentFile = blob.RelativePath,
+                    ContentSha256 = blob.Sha256,
+                    ContentLength = blob.Length,
+                };
+            }
+            else
+            {
+                var (bytes, truncated) = await this.ReadBodyBytesAsync(response, this.MaxContentBytes, cancellationToken);
+                var content = await this.DecodeBodyAsync(bytes, response);
+
+                var rawData = bytes;
+                var contentFile = string.Empty;
+                var sha256 = string.Empty;
+
+                if (bytes.Length > this.MaxInlineBytes)
+                {
+                    // 中等体积文本：正文仍交给解析器，但字节落盘，库里只存路径
+                    var blob = await this.blobStore.WriteAsync(bytes, mediaType, cancellationToken);
+                    contentFile = blob.RelativePath;
+                    sha256 = blob.Sha256;
+                    rawData = [];
+                }
+
+                result = new DownloadResult
+                {
+                    Url = request.Url,
+                    Content = content,
+                    RawData = rawData,
+                    ContentFile = contentFile,
+                    ContentSha256 = sha256,
+                    ContentLength = bytes.Length,
+                    IsTruncated = truncated,
+                };
+
+                if (truncated)
+                {
+                    this.logger.LogWarning(
+                        "Response body of {Url} exceeded MaxContentBytes ({Max} bytes), truncated at {Actual} bytes",
+                        request.Url,
+                        this.MaxContentBytes,
+                        bytes.Length);
+                }
+            }
+
+            result.ContentType = mediaType;
+            result.StatusCode = (int)response.StatusCode;
+            result.DownloadTimeMs = stopwatch.ElapsedMilliseconds;
+            result.Headers = response.Headers.ToDictionary(h => h.Key, h => string.Join(",", h.Value));
+            result.IsSuccess = true;
+            return result;
+        }
+
+        /// <summary>
+        /// 把响应体流式写入 blobs，带 Range 续传。
+        /// </summary>
+        /// <param name="request">当前请求。</param>
+        /// <param name="response">HTTP 响应。</param>
+        /// <param name="mediaType">媒体类型。</param>
+        /// <param name="cancellationToken">取消令牌。</param>
+        /// <returns>内容块描述。</returns>
+        private async Task<BlobInfo> DownloadBinaryToBlobAsync(
+            CrawlRequest request,
+            HttpResponseMessage response,
+            string mediaType,
+            CancellationToken cancellationToken)
+        {
+            var ticket = this.blobStore.TryGetResumeTicket(request.Url);
+
+            // 只有 206 且服务端从我们期望的位置开始，才允许追加；否则整体重写
+            var append = false;
+            if (ticket != null && response.StatusCode == System.Net.HttpStatusCode.PartialContent)
+            {
+                var range = response.Content.Headers.ContentRange;
+                append = range?.From == ticket.Offset;
+                if (!append)
+                {
+                    this.logger.LogWarning(
+                        "Server returned 206 from {From} but local partial starts at {Offset}, restarting {Url}",
+                        range?.From,
+                        ticket.Offset,
+                        request.Url);
+                }
+            }
+
+            var partPath = this.blobStore.GetPartialFilePath(request.Url);
+            if (!append)
+            {
+                // 整体重写：清掉旧分片（长度可能比新文件还大）
+                using (new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                }
+            }
+
+            // 先记 ETag/Last-Modified：即使这次中途断了，下次重试也能带 If-Range 强校验
+            this.blobStore.SaveResumeMetadata(
+                request.Url,
+                response.Headers.ETag?.Tag,
+                response.Content.Headers.LastModified?.ToString("R"),
+                response.Content.Headers.ContentRange?.Length);
+
+            try
+            {
+                await using var source = await response.Content.ReadAsStreamAsync(cancellationToken);
+                await using var target = new FileStream(partPath, FileMode.Append, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+                var buffer = new byte[81920];
+                int read;
+                while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
+                {
+                    await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or HttpRequestException or TaskCanceledException)
+            {
+                // 保留 .part，交给下一次重试续传
+                var kept = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
+                this.logger.LogWarning(
+                    ex,
+                    "Binary download of {Url} interrupted at {Bytes} bytes, partial kept for resume",
+                    request.Url,
+                    kept);
+                throw;
+            }
+
+            var info = await this.blobStore.CommitPartialAsync(request.Url, mediaType, cancellationToken);
+            this.logger.LogDebug(
+                "Binary download of {Url} stored as {Path} ({Bytes} bytes, sha256 {Hash}, resumed: {Resumed})",
+                request.Url,
+                info.RelativePath,
+                info.Length,
+                info.Sha256,
+                append);
+            return info;
+        }
+
+        /// <summary>
+        /// 有上限地读取响应体：最多读 maxBytes，超出的部分不再读，只记一个截断标记。
+        /// </summary>
+        /// <param name="response">HTTP 响应。</param>
+        /// <param name="maxBytes">字节上限。</param>
+        /// <param name="cancellationToken">取消令牌。</param>
+        /// <returns>已读取的字节与是否被截断。</returns>
+        private async Task<(byte[] Bytes, bool Truncated)> ReadBodyBytesAsync(
+            HttpResponseMessage response,
+            long maxBytes,
+            CancellationToken cancellationToken)
+        {
+            var limit = maxBytes <= 0 ? long.MaxValue : maxBytes;
+            using var responseStream = await response.Content.ReadAsStreamAsync(cancellationToken);
             using var contentStream = GetContentStream(response, responseStream);
+            using var buffer = new MemoryStream();
 
-            // 将内容复制到MemoryStream以支持Seek操作
-            using var memoryStream = new MemoryStream();
-            await contentStream.CopyToAsync(memoryStream);
-            memoryStream.Position = 0;
+            var chunk = new byte[81920];
+            long total = 0;
+            while (total < limit)
+            {
+                var want = (int)Math.Min(chunk.Length, limit - total);
+                var read = await contentStream.ReadAsync(chunk.AsMemory(0, want), cancellationToken);
+                if (read <= 0)
+                {
+                    return (buffer.ToArray(), false);
+                }
 
-            // 检测编码
-            var encoding = await this.DetectEncodingAsync(memoryStream, response);
+                buffer.Write(chunk, 0, read);
+                total += read;
+            }
 
-            // 重置流位置以便重新读取
-            memoryStream.Position = 0;
+            // 刚好读满上限：再探一个字节，确认到底是"刚好等于上限"还是"还没读完"
+            var probe = await contentStream.ReadAsync(chunk.AsMemory(0, 1), cancellationToken);
+            return (buffer.ToArray(), probe > 0);
+        }
 
-            // 使用StreamReader读取内容
-            using var reader = new StreamReader(memoryStream, encoding, detectEncodingFromByteOrderMarks: true);
+        /// <summary>
+        /// 按响应声明的编码把字节解码成字符串。
+        /// </summary>
+        /// <param name="bytes">响应体字节。</param>
+        /// <param name="response">HTTP 响应。</param>
+        /// <returns>解码后的字符串。</returns>
+        private async Task<string> DecodeBodyAsync(byte[] bytes, HttpResponseMessage response)
+        {
+            if (bytes.Length == 0)
+            {
+                return string.Empty;
+            }
+
+            using var stream = new MemoryStream(bytes, writable: false);
+            var encoding = await this.DetectEncodingAsync(stream, response);
+            stream.Position = 0;
+            using var reader = new StreamReader(stream, encoding, detectEncodingFromByteOrderMarks: true);
             return await reader.ReadToEndAsync();
         }
 

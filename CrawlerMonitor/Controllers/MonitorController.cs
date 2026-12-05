@@ -403,7 +403,7 @@ public class MonitorController : ControllerBase
                 r.ProcessedAt,
                 r.DownloadResult.StatusCode,
                 r.DownloadResult.ContentType,
-                ContentLength = r.DownloadResult.RawData?.Length ?? 0,
+                ContentLength = r.DownloadResult.ContentLength,
             });
     }
 

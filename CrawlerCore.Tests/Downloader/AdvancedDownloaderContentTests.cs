@@ -1,0 +1,349 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using CrawlerFramework.CrawlerCore.Utils;
+using CrawlerFramework.CrawlerDownloader;
+using CrawlerFramework.CrawlerDownloader.Services;
+using CrawlerFramework.CrawlerEntity.Configuration;
+using CrawlerFramework.CrawlerEntity.Models;
+using CrawlerFramework.CrawlerEntity.Storage;
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace CrawlerFramework.CrawlerCore.Tests.Downloader;
+
+/// <summary>
+/// 下载层内容策略：内存上限、超限截断、二进制落盘、断点续传。
+/// 用本地 TcpListener 起一个最小 HTTP 服务，真实走 socket，便于模拟"传到一半断掉"。
+/// </summary>
+public sealed class AdvancedDownloaderContentTests : IDisposable
+{
+    private readonly string blobRoot = Path.Combine(Path.GetTempPath(), "crawler-blob-tests", Guid.NewGuid().ToString("N"));
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(this.blobRoot))
+            {
+                Directory.Delete(this.blobRoot, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+        }
+    }
+
+    [Fact]
+    public async Task TextResponse_SmallBody_KeptInMemory()
+    {
+        var body = Encoding.UTF8.GetBytes("<html><body>" + new string('a', 2000) + "</body></html>");
+        await using var server = new MiniHttpServer(body, "text/html");
+        var downloader = this.CreateDownloader();
+
+        var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal(body.Length, result.RawData.Length);
+        Assert.Equal(string.Empty, result.ContentFile);
+        Assert.Equal(body.Length, result.ContentLength);
+        Assert.False(result.IsTruncated);
+    }
+
+    [Fact]
+    public async Task TextResponse_OverInlineLimit_SpillsToBlobAndKeepsContent()
+    {
+        var body = Encoding.UTF8.GetBytes("<html><body>" + new string('b', 5000) + "</body></html>");
+        await using var server = new MiniHttpServer(body, "text/html");
+        var downloader = this.CreateDownloader();
+        downloader.MaxInlineBytes = 1024;
+
+        var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+
+        Assert.True(result.IsSuccess);
+        Assert.Empty(result.RawData);
+        Assert.NotEmpty(result.ContentFile);
+        Assert.Contains("bbbbb", result.Content);
+        Assert.Equal(body.Length, result.ContentLength);
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(body)).ToLowerInvariant(), result.ContentSha256);
+        Assert.Equal(body.Length, new FileInfo(downloader.BlobStore.GetFullPath(result.ContentFile)).Length);
+    }
+
+    [Fact]
+    public async Task TextResponse_OverMaxContentBytes_TruncatedAndFlagged()
+    {
+        var body = Encoding.UTF8.GetBytes(new string('c', 200_000));
+        await using var server = new MiniHttpServer(body, "text/html");
+        var downloader = this.CreateDownloader();
+        downloader.MaxContentBytes = 50_000;
+
+        var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+
+        Assert.True(result.IsSuccess);
+        Assert.True(result.IsTruncated);
+        Assert.Equal(50_000, result.ContentLength);
+        Assert.Equal(50_000, result.RawData.Length);
+    }
+
+    [Fact]
+    public async Task BinaryResponse_StoredAsFileReferenceOnly()
+    {
+        var body = new byte[300_000];
+        Random.Shared.NextBytes(body);
+        await using var server = new MiniHttpServer(body, "application/octet-stream");
+        var downloader = this.CreateDownloader();
+
+        var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+
+        Assert.True(result.IsSuccess);
+        Assert.Empty(result.RawData);
+        Assert.NotEmpty(result.ContentFile);
+        Assert.Equal(body.Length, result.ContentLength);
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(body)).ToLowerInvariant(), result.ContentSha256);
+
+        var stored = await File.ReadAllBytesAsync(downloader.BlobStore.GetFullPath(result.ContentFile));
+        Assert.Equal(body, stored);
+    }
+
+    [Fact]
+    public async Task InterruptedBinaryDownload_ResumesWithRangeHeader()
+    {
+        var body = new byte[500_000];
+        Random.Shared.NextBytes(body);
+        await using var server = new MiniHttpServer(body, "application/octet-stream")
+        {
+            AbortAfterBodyBytes = 200_000,
+        };
+        var downloader = this.CreateDownloader();
+
+        // 第一次：服务端发到 200000 字节就断开
+        var first = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+        Assert.False(first.IsSuccess);
+
+        var partialPath = downloader.BlobStore.GetPartialFilePath(server.Url);
+        Assert.True(File.Exists(partialPath), "断点分片应被保留，供下次续传");
+        Assert.Equal(200_000, new FileInfo(partialPath).Length);
+
+        // 第二次：应带 Range: bytes=200000- 续传
+        server.AbortAfterBodyBytes = -1;
+        var second = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+
+        Assert.True(second.IsSuccess);
+        Assert.Contains(server.Requests, headers => headers.Contains("Range: bytes=200000-", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(body.Length, second.ContentLength);
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(body)).ToLowerInvariant(), second.ContentSha256);
+
+        var stored = await File.ReadAllBytesAsync(downloader.BlobStore.GetFullPath(second.ContentFile));
+        Assert.Equal(body, stored);
+        Assert.False(File.Exists(partialPath), "续传完成后分片应转正并清理");
+    }
+
+    private AdvancedDownloader CreateDownloader()
+    {
+        var config = new AdvancedCrawlConfiguration
+        {
+            RespectRobotsTxt = false,
+            EnableAntiBotDetection = false,
+            MaxConcurrentTasks = 2,
+        };
+
+        var downloader = new AdvancedDownloader(
+            NullLogger<AdvancedDownloader>.Instance,
+            config,
+            new SimpleHttpClientManager(maxClients: 2),
+            new RotatingUserAgentService(null),
+            new ProxyManager(null),
+            blobStore: new ContentBlobStore(this.blobRoot));
+
+        config.RetryPolicy.MaxRetries = 0;
+        downloader.Timeout = TimeSpan.FromSeconds(10);
+        return downloader;
+    }
+}
+
+/// <summary>
+/// 最小 HTTP/1.1 服务：固定正文、支持 Range/ETag、可指定"发多少字节后强行断开"。
+/// </summary>
+internal sealed class MiniHttpServer : IAsyncDisposable
+{
+    private readonly TcpListener listener;
+    private readonly CancellationTokenSource cts = new();
+    private readonly Task acceptLoop;
+    private readonly byte[] body;
+    private readonly string contentType;
+    private readonly List<string> requests = new();
+    private readonly object requestLock = new();
+    private int abortUsed;
+
+    public MiniHttpServer(byte[] body, string contentType)
+    {
+        this.body = body;
+        this.contentType = contentType;
+        this.listener = new TcpListener(IPAddress.Loopback, 0);
+        this.listener.Start();
+        this.Port = ((IPEndPoint)this.listener.LocalEndpoint).Port;
+        this.acceptLoop = Task.Run(this.AcceptLoopAsync);
+    }
+
+    public int Port { get; }
+
+    public string Url => $"http://127.0.0.1:{this.Port}/file";
+
+    public string ETag { get; set; } = "\"v1\"";
+
+    /// <summary>
+    /// Gets or sets 只发这么多个正文字节就断开（模拟网络中断）；-1 表示正常发完。
+    /// </summary>
+    public int AbortAfterBodyBytes { get; set; } = -1;
+
+    public IReadOnlyList<string> Requests
+    {
+        get
+        {
+            lock (this.requestLock)
+            {
+                return this.requests.ToArray();
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await this.cts.CancelAsync();
+        this.listener.Stop();
+        try
+        {
+            await this.acceptLoop;
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        this.cts.Dispose();
+    }
+
+    private async Task AcceptLoopAsync()
+    {
+        while (!this.cts.IsCancellationRequested)
+        {
+            TcpClient client;
+            try
+            {
+                client = await this.listener.AcceptTcpClientAsync(this.cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+
+            _ = Task.Run(() => this.HandleAsync(client));
+        }
+    }
+
+    private async Task HandleAsync(TcpClient client)
+    {
+        using (client)
+        {
+            try
+            {
+                var stream = client.GetStream();
+                var header = await ReadHeadersAsync(stream);
+                if (string.IsNullOrEmpty(header))
+                {
+                    return;
+                }
+
+                lock (this.requestLock)
+                {
+                    this.requests.Add(header);
+                }
+
+                var start = 0;
+                var rangeLine = header
+                    .Split("\r\n")
+                    .FirstOrDefault(line => line.StartsWith("Range:", StringComparison.OrdinalIgnoreCase));
+                if (rangeLine != null)
+                {
+                    var spec = rangeLine["Range:".Length..].Trim();
+                    var dash = spec.IndexOf('-');
+                    if (spec.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase) && dash > "bytes=".Length)
+                    {
+                        start = int.Parse(spec["bytes=".Length..dash]);
+                    }
+                }
+
+                start = Math.Clamp(start, 0, this.body.Length);
+                var isPartial = start > 0;
+                var slice = this.body.AsMemory(start);
+
+                var headerBuilder = new StringBuilder();
+                headerBuilder.Append(isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
+                headerBuilder.Append($"Content-Type: {this.contentType}\r\n");
+                headerBuilder.Append($"ETag: {this.ETag}\r\n");
+                headerBuilder.Append("Accept-Ranges: bytes\r\n");
+                if (isPartial)
+                {
+                    headerBuilder.Append($"Content-Range: bytes {start}-{this.body.Length - 1}/{this.body.Length}\r\n");
+                }
+
+                headerBuilder.Append($"Content-Length: {slice.Length}\r\n");
+                headerBuilder.Append("Connection: close\r\n\r\n");
+
+                var headerBytes = Encoding.ASCII.GetBytes(headerBuilder.ToString());
+                await stream.WriteAsync(headerBytes);
+
+                var abortAt = Interlocked.CompareExchange(ref this.abortUsed, 1, 0) == 0 ? this.AbortAfterBodyBytes : -1;
+                if (abortAt >= 0 && abortAt < slice.Length)
+                {
+                    await stream.WriteAsync(slice[..abortAt]);
+                    await stream.FlushAsync();
+                    client.Client.Close();
+                    return;
+                }
+
+                await stream.WriteAsync(slice);
+                await stream.FlushAsync();
+            }
+            catch (IOException)
+            {
+                // 客户端主动断开，忽略
+            }
+            catch (SocketException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private static async Task<string> ReadHeadersAsync(NetworkStream stream)
+    {
+        var buffer = new byte[4096];
+        var collected = new StringBuilder();
+        while (collected.Length < 32_768)
+        {
+            var read = await stream.ReadAsync(buffer);
+            if (read <= 0)
+            {
+                break;
+            }
+
+            collected.Append(Encoding.ASCII.GetString(buffer, 0, read));
+            if (collected.ToString().Contains("\r\n\r\n", StringComparison.Ordinal))
+            {
+                break;
+            }
+        }
+
+        return collected.ToString();
+    }
+}

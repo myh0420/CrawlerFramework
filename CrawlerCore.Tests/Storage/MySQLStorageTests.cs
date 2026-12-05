@@ -134,6 +134,81 @@ public sealed class MySQLStorageTests
         Assert.Equal(1024, loaded!.ParseResult!.Title!.Length);
     }
 
+    [Fact]
+    public async Task ContentFile_RoundTripsWithoutRawBytes()
+    {
+        var connectionString = ConnectionString;
+        if (string.IsNullOrEmpty(connectionString))
+        {
+            return;
+        }
+
+        using var storage = new MySQLStorage(connectionString, null);
+        await storage.InitializeAsync();
+        await storage.ClearAllAsync();
+
+        var result = BuildResult("https://example.com/mysql/blob-ref");
+        result.DownloadResult.RawData = [];
+        result.DownloadResult.ContentFile = "ab/abcdef0123456789.bin";
+        result.DownloadResult.ContentSha256 = "abcdef0123456789";
+        result.DownloadResult.ContentLength = 12_345_678;
+        result.DownloadResult.IsTruncated = true;
+
+        await storage.BatchSaveAsync([result]);
+
+        var loaded = await storage.GetByUrlAsync("https://example.com/mysql/blob-ref");
+        Assert.NotNull(loaded);
+        Assert.Empty(loaded!.DownloadResult.RawData);
+        Assert.Equal("ab/abcdef0123456789.bin", loaded.DownloadResult.ContentFile);
+        Assert.Equal("abcdef0123456789", loaded.DownloadResult.ContentSha256);
+        Assert.Equal(12_345_678, loaded.DownloadResult.ContentLength);
+        Assert.True(loaded.DownloadResult.IsTruncated);
+    }
+
+    [Fact]
+    public async Task BackupAsync_ExportsEveryTableAndManifest()
+    {
+        var connectionString = ConnectionString;
+        if (string.IsNullOrEmpty(connectionString))
+        {
+            return;
+        }
+
+        using var storage = new MySQLStorage(connectionString, null);
+        await storage.InitializeAsync();
+        await storage.ClearAllAsync();
+
+        await storage.BatchSaveAsync(
+        [
+            BuildResult("https://example.com/mysql/backup/1"),
+            BuildResult("https://example.com/mysql/backup/2"),
+        ]);
+
+        var backupDir = Path.Combine(Path.GetTempPath(), "crawler-backup-tests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            await storage.BackupAsync(backupDir);
+
+            var rows = await File.ReadAllLinesAsync(Path.Combine(backupDir, "CrawlResults.jsonl"));
+            Assert.Equal(2, rows.Length);
+            Assert.All(rows, row => Assert.Contains("example.com/mysql/backup", row));
+
+            var urlStates = await File.ReadAllLinesAsync(Path.Combine(backupDir, "UrlStates.jsonl"));
+            Assert.Equal(2, urlStates.Length);
+
+            var manifest = await File.ReadAllTextAsync(Path.Combine(backupDir, "manifest.json"));
+            Assert.Contains("CrawlResults", manifest);
+            Assert.Contains("Metadata", manifest);
+        }
+        finally
+        {
+            if (Directory.Exists(backupDir))
+            {
+                Directory.Delete(backupDir, recursive: true);
+            }
+        }
+    }
+
     private static async Task<List<T>> QueryAsync<T>(string connectionString, string sql)
     {
         var values = new List<T>();

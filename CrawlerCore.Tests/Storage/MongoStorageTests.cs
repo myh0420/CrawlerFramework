@@ -211,6 +211,85 @@ public sealed class MongoStorageTests
         Assert.Single(limited);
     }
 
+    [Fact]
+    public async Task ContentFile_RoundTripsWithoutRawBytes()
+    {
+        var connectionString = ConnectionString;
+        if (string.IsNullOrEmpty(connectionString))
+        {
+            return;
+        }
+
+        using var storage = new MongoDBStorage(connectionString, null);
+        await storage.InitializeAsync();
+        await storage.ClearAllAsync();
+
+        var url = "https://example.com/mongo/blob-ref";
+        var result = BuildResult(url);
+        result.DownloadResult.RawData = [];
+        result.DownloadResult.ContentFile = "cd/0123456789abcdef.mp4";
+        result.DownloadResult.ContentSha256 = "0123456789abcdef";
+        result.DownloadResult.ContentLength = 9_000_000;
+        result.DownloadResult.IsTruncated = false;
+
+        await storage.SaveAsync(result);
+
+        var loaded = await storage.GetByUrlAsync(url);
+        Assert.NotNull(loaded);
+        Assert.Empty(loaded!.DownloadResult.RawData);
+        Assert.Equal("cd/0123456789abcdef.mp4", loaded.DownloadResult.ContentFile);
+        Assert.Equal(9_000_000, loaded.DownloadResult.ContentLength);
+
+        // 落盘后单条文档不再背着原始字节：整条文档应该很小，不会再顶到 16MB 上限
+        var database = OpenDatabase(connectionString);
+        var document = await database.GetCollection<BsonDocument>("crawlResults").Find(new BsonDocument("request.url", url)).FirstAsync();
+        Assert.True(document.ToBson().Length < 64 * 1024, $"文档仍有 {document.ToBson().Length} 字节");
+    }
+
+    [Fact]
+    public async Task BackupAsync_ExportsJsonlAndManifest()
+    {
+        var connectionString = ConnectionString;
+        if (string.IsNullOrEmpty(connectionString))
+        {
+            return;
+        }
+
+        using var storage = new MongoDBStorage(connectionString, null);
+        await storage.InitializeAsync();
+        await storage.ClearAllAsync();
+
+        await storage.BatchSaveAsync(
+        [
+            BuildResult("https://example.com/mongo/backup/1"),
+            BuildResult("https://example.com/mongo/backup/2"),
+        ]);
+
+        var backupDir = Path.Combine(Path.GetTempPath(), "crawler-backup-tests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            await storage.BackupAsync(backupDir);
+
+            var results = await File.ReadAllLinesAsync(Path.Combine(backupDir, "crawlResults.jsonl"));
+            Assert.Equal(2, results.Length);
+            Assert.All(results, line => Assert.Contains("example.com/mongo/backup", line));
+
+            var links = await File.ReadAllLinesAsync(Path.Combine(backupDir, "links.jsonl"));
+            Assert.Equal(4, links.Length);
+
+            var manifest = await File.ReadAllTextAsync(Path.Combine(backupDir, "manifest.json"));
+            Assert.Contains("crawlResults", manifest);
+            Assert.True(File.Exists(Path.Combine(backupDir, "manifest.json")));
+        }
+        finally
+        {
+            if (Directory.Exists(backupDir))
+            {
+                Directory.Delete(backupDir, recursive: true);
+            }
+        }
+    }
+
     private static IMongoDatabase OpenDatabase(string connectionString)
     {
         var url = MongoUrl.Create(connectionString);

@@ -98,6 +98,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
                 await this.connection.OpenAsync();
                 await this.CreateTablesAsync();
+                await this.EnsureCrawlResultColumnsAsync();
                 this.logger.LogInformation("MySQL storage initialized with connection string: {ConnectionString}", this.connectionString);
             }
             catch (Exception ex)
@@ -174,8 +175,8 @@ using Microsoft.Extensions.Logging.Abstractions;
                 // 批量插入CrawlResults
                 var crawlResultsCommand = new MySqlCommand(
                     @"INSERT INTO CrawlResults 
-                      (Url, Content, RawData, ContentType, StatusCode, DownloadTimeMs, Depth, Referrer, Title, TextContent, ErrorMessage, IsSuccess)
-                      VALUES (@Url, @Content, @RawData, @ContentType, @StatusCode, @DownloadTimeMs, @Depth, @Referrer, @Title, @TextContent, @ErrorMessage, @IsSuccess)
+                      (Url, Content, RawData, ContentType, StatusCode, DownloadTimeMs, Depth, Referrer, Title, TextContent, ErrorMessage, IsSuccess, ContentFile, ContentSha256, ContentLength, IsTruncated)
+                      VALUES (@Url, @Content, @RawData, @ContentType, @StatusCode, @DownloadTimeMs, @Depth, @Referrer, @Title, @TextContent, @ErrorMessage, @IsSuccess, @ContentFile, @ContentSha256, @ContentLength, @IsTruncated)
                       ON DUPLICATE KEY UPDATE
                       Content = VALUES(Content),
                       RawData = VALUES(RawData),
@@ -187,7 +188,11 @@ using Microsoft.Extensions.Logging.Abstractions;
                       Title = VALUES(Title),
                       TextContent = VALUES(TextContent),
                       ErrorMessage = VALUES(ErrorMessage),
-                      IsSuccess = VALUES(IsSuccess)",
+                      IsSuccess = VALUES(IsSuccess),
+                      ContentFile = VALUES(ContentFile),
+                      ContentSha256 = VALUES(ContentSha256),
+                      ContentLength = VALUES(ContentLength),
+                      IsTruncated = VALUES(IsTruncated)",
                     this.connection,
                     transaction as MySqlTransaction);
 
@@ -235,7 +240,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                     crawlResultsCommand.Parameters.Clear();
                     crawlResultsCommand.Parameters.AddWithValue("@Url", result.Request.Url);
                     crawlResultsCommand.Parameters.AddWithValue("@Content", result.DownloadResult.Content);
-                    crawlResultsCommand.Parameters.AddWithValue("@RawData", result.DownloadResult.RawData);
+                    crawlResultsCommand.Parameters.AddWithValue("@RawData", result.DownloadResult.RawData is { Length: > 0 } raw ? raw : DBNull.Value);
                     crawlResultsCommand.Parameters.AddWithValue("@ContentType", Truncate(result.DownloadResult.ContentType, 255) is { } contentType ? (object)contentType : DBNull.Value);
                     crawlResultsCommand.Parameters.AddWithValue("@StatusCode", result.DownloadResult.StatusCode);
                     crawlResultsCommand.Parameters.AddWithValue("@DownloadTimeMs", result.DownloadResult.DownloadTimeMs);
@@ -245,6 +250,10 @@ using Microsoft.Extensions.Logging.Abstractions;
                     crawlResultsCommand.Parameters.AddWithValue("@TextContent", result.ParseResult?.TextContent == null ? DBNull.Value : (object)result.ParseResult.TextContent);
                     crawlResultsCommand.Parameters.AddWithValue("@ErrorMessage", string.IsNullOrEmpty(result.DownloadResult.ErrorMessage) ? DBNull.Value : (object)result.DownloadResult.ErrorMessage);
                     crawlResultsCommand.Parameters.AddWithValue("@IsSuccess", result.DownloadResult.IsSuccess);
+                    crawlResultsCommand.Parameters.AddWithValue("@ContentFile", string.IsNullOrEmpty(result.DownloadResult.ContentFile) ? DBNull.Value : result.DownloadResult.ContentFile);
+                    crawlResultsCommand.Parameters.AddWithValue("@ContentSha256", string.IsNullOrEmpty(result.DownloadResult.ContentSha256) ? DBNull.Value : result.DownloadResult.ContentSha256);
+                    crawlResultsCommand.Parameters.AddWithValue("@ContentLength", result.DownloadResult.ContentLength);
+                    crawlResultsCommand.Parameters.AddWithValue("@IsTruncated", result.DownloadResult.IsTruncated);
                     await crawlResultsCommand.ExecuteNonQueryAsync();
 
                     // 插入ExtractedData
@@ -317,7 +326,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                         DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
                         ProcessedAt = result.ProcessedAt,
                         StatusCode = result.DownloadResult.StatusCode,
-                        ContentLength = result.DownloadResult.RawData?.Length ?? 0,
+                        ContentLength = result.DownloadResult.ContentLength,
                         ContentType = result.DownloadResult.ContentType,
                         DownloadTime = TimeSpan.FromMilliseconds(result.DownloadResult.DownloadTimeMs),
                         ErrorMessage = result.DownloadResult.ErrorMessage ?? string.Empty,
@@ -520,14 +529,98 @@ using Microsoft.Extensions.Logging.Abstractions;
         }
 
         /// <summary>
-        /// 异步备份数据.
+        /// 异步备份数据：每张表导出为 JSONL（一行一条记录）并写 manifest.
         /// </summary>
-        /// <param name="backupPath">备份路径.</param>
+        /// <param name="backupPath">备份目录（不存在会自动创建）.</param>
         /// <returns>已完成任务.</returns>
+        /// <remarks>
+        /// 用驱动直接导出，不依赖 mysqldump（CI 容器里通常没有该客户端）。
+        /// 每张表导出后核对"已写行数 == COUNT(*)"，对不上抛异常，不会产出半个备份还报成功。
+        /// BLOB 列按 Base64 写入，读回时可原样还原。
+        /// </remarks>
         public async Task BackupAsync(string backupPath)
         {
-            this.logger.LogWarning("MySQL backup functionality not implemented yet");
-            await Task.CompletedTask;
+            if (string.IsNullOrWhiteSpace(backupPath))
+            {
+                throw new ArgumentException("备份路径不能为空", nameof(backupPath));
+            }
+
+            Directory.CreateDirectory(backupPath);
+
+            var tables = new[] { "CrawlResults", "CrawlStates", "UrlStates", "ExtractedData", "Links", "Images", "Metadata" };
+            var entries = new List<object>();
+
+            await this.dbLock.WaitAsync();
+            try
+            {
+                foreach (var table in tables)
+                {
+                    long expected;
+                    using (var countCommand = new MySqlCommand($"SELECT COUNT(*) FROM `{table}`", this.connection))
+                    {
+                        expected = Convert.ToInt64(await countCommand.ExecuteScalarAsync());
+                    }
+
+                    var filePath = Path.Combine(backupPath, table + ".jsonl");
+                    long written = 0;
+
+                    using (var command = new MySqlCommand($"SELECT * FROM `{table}`", this.connection))
+                    using (var reader = await command.ExecuteReaderAsync())
+                    await using (var writer = new StreamWriter(filePath, append: false, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+                    {
+                        while (await reader.ReadAsync())
+                        {
+                            var row = new Dictionary<string, object?>(reader.FieldCount, StringComparer.Ordinal);
+                            for (var i = 0; i < reader.FieldCount; i++)
+                            {
+                                row[reader.GetName(i)] = ToJsonValue(reader.GetValue(i));
+                            }
+
+                            await writer.WriteLineAsync(System.Text.Json.JsonSerializer.Serialize(row));
+                            written++;
+                        }
+                    }
+
+                    if (written != expected)
+                    {
+                        throw new InvalidOperationException(
+                            $"MySQL 备份不完整：表 {table} 应有 {expected} 行，实际导出 {written} 行（{filePath}）");
+                    }
+
+                    entries.Add(new { table, rows = written, file = Path.GetFileName(filePath) });
+                    this.logger.LogInformation("MySQL 备份表 {Table}：{Rows} 行", table, written);
+                }
+            }
+            finally
+            {
+                this.dbLock.Release();
+            }
+
+            var manifest = new
+            {
+                createdAtUtc = DateTime.UtcNow,
+                tables = entries,
+            };
+
+            await File.WriteAllTextAsync(
+                Path.Combine(backupPath, "manifest.json"),
+                System.Text.Json.JsonSerializer.Serialize(manifest, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+        }
+
+        /// <summary>
+        /// 把数据库值转成可 JSON 序列化的形式.
+        /// </summary>
+        /// <param name="value">数据库原始值.</param>
+        /// <returns>JSON 友好值.</returns>
+        private static object? ToJsonValue(object value)
+        {
+            return value switch
+            {
+                DBNull => null,
+                byte[] bytes => Convert.ToBase64String(bytes),
+                DateTime dateTime => dateTime.ToString("o", System.Globalization.CultureInfo.InvariantCulture),
+                _ => value,
+            };
         }
 
         /// <summary>
@@ -800,6 +893,10 @@ using Microsoft.Extensions.Logging.Abstractions;
                 {
                     Content = reader.IsDBNull("Content") ? string.Empty : reader.GetString("Content"),
                     RawData = reader.IsDBNull("RawData") ? [] : (byte[])reader["RawData"],
+                    ContentFile = reader.IsDBNull("ContentFile") ? string.Empty : reader.GetString("ContentFile"),
+                    ContentSha256 = reader.IsDBNull("ContentSha256") ? string.Empty : reader.GetString("ContentSha256"),
+                    ContentLength = reader.IsDBNull("ContentLength") ? 0 : reader.GetInt64("ContentLength"),
+                    IsTruncated = !reader.IsDBNull("IsTruncated") && reader.GetBoolean("IsTruncated"),
                     ContentType = reader.IsDBNull("ContentType") ? string.Empty : reader.GetString("ContentType"),
                     StatusCode = reader.IsDBNull("StatusCode") ? 0 : reader.GetInt32("StatusCode"),
                     DownloadTimeMs = reader.IsDBNull("DownloadTimeMs") ? 0 : reader.GetInt64("DownloadTimeMs"),
@@ -841,7 +938,11 @@ using Microsoft.Extensions.Logging.Abstractions;
                     Title VARCHAR(1024),
                     TextContent LONGTEXT,
                     ErrorMessage TEXT,
-                    IsSuccess BOOLEAN DEFAULT TRUE
+                    IsSuccess BOOLEAN DEFAULT TRUE,
+                    ContentFile VARCHAR(1024),
+                    ContentSha256 VARCHAR(64),
+                    ContentLength BIGINT DEFAULT 0,
+                    IsTruncated BOOLEAN DEFAULT FALSE
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
 
                 // CrawlStates 表 - 存储爬虫状态
@@ -932,6 +1033,40 @@ using Microsoft.Extensions.Logging.Abstractions;
             }
 
             await this.CreateIndexesAsync();
+        }
+
+        /// <summary>
+        /// 为已存在的旧库补列（CREATE TABLE IF NOT EXISTS 不会改动已有表）.
+        /// </summary>
+        /// <returns>任务.</returns>
+        private async Task EnsureCrawlResultColumnsAsync()
+        {
+            var additions = new (string Name, string Ddl)[]
+            {
+                ("ContentFile", "ALTER TABLE CrawlResults ADD COLUMN ContentFile VARCHAR(1024) NULL"),
+                ("ContentSha256", "ALTER TABLE CrawlResults ADD COLUMN ContentSha256 VARCHAR(64) NULL"),
+                ("ContentLength", "ALTER TABLE CrawlResults ADD COLUMN ContentLength BIGINT NOT NULL DEFAULT 0"),
+                ("IsTruncated", "ALTER TABLE CrawlResults ADD COLUMN IsTruncated BOOLEAN NOT NULL DEFAULT FALSE"),
+            };
+
+            foreach (var (name, ddl) in additions)
+            {
+                using var check = new MySqlCommand(
+                    @"SELECT COUNT(*) FROM information_schema.COLUMNS
+                      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'CrawlResults' AND COLUMN_NAME = @name",
+                    this.connection);
+                check.Parameters.AddWithValue("@name", name);
+
+                var exists = Convert.ToInt64(await check.ExecuteScalarAsync()) > 0;
+                if (exists)
+                {
+                    continue;
+                }
+
+                using var alter = new MySqlCommand(ddl, this.connection);
+                await alter.ExecuteNonQueryAsync();
+                this.logger.LogInformation("MySQL 旧库补列：CrawlResults.{Column}", name);
+            }
         }
 
         /// <summary>

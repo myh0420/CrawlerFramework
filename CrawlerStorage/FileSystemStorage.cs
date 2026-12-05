@@ -96,7 +96,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                 DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
                 ProcessedAt = result.ProcessedAt,
                 StatusCode = result.DownloadResult.StatusCode,
-                ContentLength = result.DownloadResult.RawData?.Length ?? 0,
+                ContentLength = result.DownloadResult.ContentLength,
                 ContentType = result.DownloadResult.ContentType,
                 DownloadTime = TimeSpan.FromMilliseconds(result.DownloadResult.DownloadTimeMs),
             };
@@ -300,7 +300,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                         DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
                         ProcessedAt = result.ProcessedAt,
                         StatusCode = result.DownloadResult.StatusCode,
-                        ContentLength = result.DownloadResult.RawData?.Length ?? 0,
+                        ContentLength = result.DownloadResult.ContentLength,
                         ContentType = result.DownloadResult.ContentType,
                         DownloadTime = TimeSpan.FromMilliseconds(result.DownloadResult.DownloadTimeMs),
                     };
@@ -660,14 +660,19 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                 StatusCode = result.DownloadResult.StatusCode,
                 ContentType = result.DownloadResult.ContentType,
                 DownloadTimeMs = result.DownloadResult.DownloadTimeMs,
-                ContentLength = result.DownloadResult.RawData?.Length ?? 0,
+                ContentLength = result.DownloadResult.ContentLength,
                 LinksFound = result.ParseResult?.Links?.Count ?? 0,
             },
             Content = new ContentPayload
             {
                 Html = result.DownloadResult.Content,
-                RawData = result.DownloadResult.RawData != null ?
-                    Convert.ToBase64String(result.DownloadResult.RawData) : null,
+                RawData = result.DownloadResult.RawData is { Length: > 0 }
+                    ? Convert.ToBase64String(result.DownloadResult.RawData)
+                    : null,
+                // 大文件/二进制已经由下载器落到 blobs，这里只留引用，避免再复制一份
+                ContentFile = result.DownloadResult.ContentFile,
+                ContentSha256 = result.DownloadResult.ContentSha256,
+                IsTruncated = result.DownloadResult.IsTruncated,
                 ExtractedData = result.ParseResult?.ExtractedData,
                 Links = result.ParseResult?.Links,
                 // 标题、正文、图片此前没有落盘，读回来全是空值
@@ -755,6 +760,10 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                     Url = contentInfo.Url,
                     Content = contentInfo.Content.Html ?? string.Empty,
                     RawData = DecodeRawData(contentInfo.Content.RawData),
+                    ContentFile = contentInfo.Content.ContentFile ?? string.Empty,
+                    ContentSha256 = contentInfo.Content.ContentSha256 ?? string.Empty,
+                    ContentLength = contentInfo.Metadata.ContentLength,
+                    IsTruncated = contentInfo.Content.IsTruncated,
                     ContentType = contentInfo.Metadata.ContentType ?? string.Empty,
                     StatusCode = contentInfo.Metadata.StatusCode,
                     DownloadTimeMs = contentInfo.Metadata.DownloadTimeMs,
@@ -836,6 +845,21 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
         public string Html { get; set; } = string.Empty;
 
         public string? RawData { get; set; }
+
+        /// <summary>
+        /// Gets or sets 内容块相对路径（大文件走 blobs，不再重复存字节）.
+        /// </summary>
+        public string? ContentFile { get; set; }
+
+        /// <summary>
+        /// Gets or sets 内容块 SHA-256.
+        /// </summary>
+        public string? ContentSha256 { get; set; }
+
+        /// <summary>
+        /// Gets or sets 是否因超限被截断.
+        /// </summary>
+        public bool IsTruncated { get; set; }
 
         public Dictionary<string, object>? ExtractedData { get; set; }
 
@@ -1003,6 +1027,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to save statistics to file");
+            throw;
         }
     }
 }
