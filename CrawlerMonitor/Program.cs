@@ -5,7 +5,12 @@
 using System;
 using CrawlerFramework.CrawlerCore;
 using CrawlerFramework.CrawlerCore.Configuration;
+using CrawlerFramework.CrawlerCore.Logging;
+using CrawlerFramework.CrawlerCore.Services;
+using CrawlerFramework.CrawlerEntity.Storage;
+using CrawlerFramework.CrawlerInterFaces.Interfaces;
 using CrawlerFramework.CrawlerMonitor.Hubs;
+using CrawlerFramework.CrawlerMonitor.Services;
 using CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -26,6 +31,28 @@ internal class Program
             logging.AddConsole();
             logging.AddDebug();
             logging.SetMinimumLevel(LogLevel.Information);
+
+            // 滚动文件日志：console 重定向在容器/服务里重启就丢，排障需要能翻历史
+            var fileSection = builder.Configuration.GetSection("Logging:File");
+            if (fileSection.GetValue("Enabled", false))
+            {
+                var minimumLevel = Enum.TryParse<LogLevel>(fileSection["MinimumLevel"], ignoreCase: true, out var parsed)
+                    ? parsed
+                    : LogLevel.Information;
+
+                logging.AddProvider(new RollingFileLoggerProvider(new RollingFileLoggerOptions
+                {
+                    Directory = string.IsNullOrWhiteSpace(fileSection["Directory"])
+                        ? Path.Combine(AppContext.BaseDirectory, "logs")
+                        : fileSection["Directory"]!,
+                    FileNamePrefix = string.IsNullOrWhiteSpace(fileSection["FileNamePrefix"])
+                        ? "crawler-monitor"
+                        : fileSection["FileNamePrefix"]!,
+                    MaxFileBytes = fileSection.GetValue("MaxFileBytes", 10 * 1024 * 1024),
+                    RetentionFiles = fileSection.GetValue("RetentionFiles", 5),
+                    MinimumLevel = minimumLevel,
+                }));
+            }
         });
 
         // 配置爬虫服务
@@ -93,6 +120,42 @@ internal class Program
         }
 
         // API routes
+        // 健康检查：容器编排与负载均衡靠它判断实例是否可用。
+        // 这里只探“存储能不能初始化”，不查统计（COUNT 在大表上会把探活拖成秒级）。
+        var startupUtc = DateTime.UtcNow;
+        app.MapGet("/health", async (IServiceProvider services, CancellationToken cancellationToken) =>
+        {
+            var storage = services.GetRequiredService<IStorageProvider>();
+            var engine = services.GetService<CrawlerEngine>();
+
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(TimeSpan.FromSeconds(3));
+                await storage.InitializeAsync().WaitAsync(timeout.Token);
+
+                return Results.Json(new
+                {
+                    status = "healthy",
+                    storage = storage.GetType().Name,
+                    crawler = engine?.CurrentStatus.ToString() ?? "not-registered",
+                    uptimeSeconds = (long)(DateTime.UtcNow - startupUtc).TotalSeconds,
+                    timeUtc = DateTime.UtcNow,
+                });
+            }
+            catch (Exception ex)
+            {
+                return Results.Json(
+                    new
+                    {
+                        status = "unhealthy",
+                        storage = storage.GetType().Name,
+                        error = ex.Message,
+                    },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+        });
+
         app.MapHub<CrawlerHub>("/crawlerHub");
         app.MapControllers();
 
@@ -129,6 +192,17 @@ internal class Program
 
             // 添加爬虫核心服务
             services.AddAdvancedCrawler();
+
+            // 内容块仓库：下载器落盘与定时回收必须用同一个目录，否则 GC 扫的是另一个空目录
+            var blobDirectory = storage["blobDirectory"];
+            services.AddSingleton(new ContentBlobStore(string.IsNullOrWhiteSpace(blobDirectory) ? null : blobDirectory));
+
+            // 定时回收（默认关闭，见 crawlerConfig:Storage:BlobGc）
+            services.AddSingleton(sp => new BlobGarbageCollector(
+                sp.GetRequiredService<IStorageProvider>(),
+                sp.GetRequiredService<ContentBlobStore>(),
+                sp.GetRequiredService<ILogger<BlobGarbageCollector>>()));
+            services.AddHostedService<BlobGcHostedService>();
 
             services.AddCrawlerCore();
 

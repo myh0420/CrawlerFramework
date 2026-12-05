@@ -5,6 +5,7 @@
 namespace CrawlerFramework.CrawlerConsole
 {
     using CrawlerFramework.CrawlerCore;
+    using CrawlerFramework.CrawlerCore.Logging;
     using CrawlerFramework.CrawlerEntity.Configuration;
     using CrawlerFramework.CrawlerEntity.Models;
     using CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection;
@@ -136,6 +137,17 @@ namespace CrawlerFramework.CrawlerConsole
                 builder.SetMinimumLevel(LogLevel.Debug);
                 builder.AddFilter("Microsoft", LogLevel.Warning);
                 builder.AddFilter("System", LogLevel.Warning);
+
+                // 需要留档时设置 CRAWLER_LOG_DIR，日志按大小滚动，默认不落盘
+                var logDirectory = Environment.GetEnvironmentVariable("CRAWLER_LOG_DIR");
+                if (!string.IsNullOrWhiteSpace(logDirectory))
+                {
+                    builder.AddProvider(new RollingFileLoggerProvider(new RollingFileLoggerOptions
+                    {
+                        Directory = logDirectory,
+                        FileNamePrefix = "crawler-console",
+                    }));
+                }
             });
 
             // 添加配置服务

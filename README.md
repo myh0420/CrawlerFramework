@@ -297,7 +297,22 @@ delayManager.SetDelay("example.com", "pdf", TimeSpan.FromSeconds(5));
 await crawler.StartAsync(config);
 ```
 
-### 4.3 URL归一化和优先级队列优化
+限速发生在**出队后、发请求前**，不是只在入队时判断一次：
+
+- `Basic.requestDelay`（默认 500ms）＝ 同一域名两次请求的最小间隔；
+- `Basic.perDomainMaxConcurrency`（默认 2）＝ 同一域名同时在飞的请求数上限；
+- 被挡下的 URL 不会丢，按剩余冷却时间投回延后队列，冷却结束自动再试；
+- `Basic.maxConcurrentTasks` 只是全局工作线程数，不再等价于同域并发。
+
+```json
+"Basic": {
+  "maxConcurrentTasks": 10,
+  "perDomainMaxConcurrency": 2,
+  "requestDelay": "00:00:00.5000000"
+}
+```
+
+两个值都支持配置热更新：`crawlerConfig` 文件变更后，下一次出队即按新值执行。
 
 ```csharp
 // 配置URL归一化和优先级队列
@@ -947,6 +962,7 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 
 | 方法与路径 | 说明 |
 |---|---|
+| `GET /health` | 健康检查：`200` + `{status, storage, crawler, uptimeSeconds}`，存储初始化失败返回 `503`；不查 COUNT，可安全高频探活 |
 | `GET /api/Monitor/status` | 运行状态、已处理总数、进程内存、线程数 |
 | `GET /api/Monitor/statistics?domain=` | 总数、最近 10 条（不传 domain 时取全库最近）、内存占用 |
 | `GET /api/Monitor/urls?page=1&pageSize=50` | 真分页：`offset/limit` 下推到存储，返回 `total` 与 `totalPages`；`pageSize` 限制 1–500 |
@@ -983,16 +999,28 @@ Hub 地址 `/crawlerHub`。事件订阅只发生一次（单例 `CrawlerEventBro
 ### 8.6 安全边界
 
 - 读接口对外开放（同一台机器或内网可直接访问页面）。
-- 写操作——启停爬虫、加种子、删记录、改/重置/重载配置——加了 `LoopbackOnly` 过滤器，非回环来源一律 `403`。需要远程管理请在前面挂带鉴权的反向代理。
+- 写操作——启停爬虫、加种子、删记录、改/重置/重载配置——加了 `LoopbackOnly` 过滤器：回环来源直接放行；非回环来源需要携带正确 Token（`X-Api-Token` 头，或 `Authorization: Bearer <token>`），未配置 Token 时一律 `403`。
+- Token 来自环境变量 `CRAWLER_MONITOR_TOKEN`（优先）或配置 `Monitor:ApiToken`，建议只放环境变量/密钥管理，不要写进仓库；比较用定时比较，不按字节提前返回。
 - `/Views` 不再作为静态目录暴露（此前 `.cshtml` 与 `.cs` 源码可直接下载）。
 - `/debug-routes` 默认不注册，只有设置 `CRAWLER_DEBUG_ROUTES=1` 才启用。
-- 仍没有登录体系，这是当前明确的设计边界，不是遗漏。
+- 仍没有账号/角色体系：Token 是单值共享密钥，只解决“谁能调写接口”，不解决审计与分权。
 
 ## 9. 部署和运维
 
 ### 9.1 Docker部署
 
-Docker部署功能将在未来版本中提供。
+仓库已带三个 Dockerfile：`CrawlerMonitor/Dockerfile`（aspnet 运行时 + `HEALTHCHECK` 探 `/health`）、`CrawlerConsole/Dockerfile`、`CrawlerFramework/Dockerfile`。监控镜像的探活命令是 `curl -fsS http://127.0.0.1:8080/health`，容器内固定监听 8080。
+
+```bash
+docker build -f CrawlerMonitor/Dockerfile -t crawler-monitor .
+docker run -d -p 8080:8080 \
+  -e CRAWLER_MONITOR_TOKEN=<写操作令牌> \
+  -e CRAWLER_DATA_DIR=/data \
+  -v crawler-data:/data \
+  crawler-monitor
+```
+
+`docker ps` 的 `STATUS` 会显示 `healthy/unhealthy`，配合编排的 restart 策略即可自愈。
 
 ### 9.2 生产环境配置
 
@@ -1004,24 +1032,48 @@ Docker部署功能将在未来版本中提供。
       "Default": "Information",
       "Microsoft": "Warning",
       "System": "Warning"
+    },
+    "File": {
+      "Enabled": true,
+      "Directory": "logs",
+      "FileNamePrefix": "crawler-monitor",
+      "MaxFileBytes": 10485760,
+      "RetentionFiles": 5,
+      "MinimumLevel": "Information"
     }
+  },
+  "Monitor": {
+    "ApiToken": ""
   },
   "crawlerConfig": {
     "Basic": {
       "maxConcurrentTasks": 10,
+      "perDomainMaxConcurrency": 2,
       "maxDepth": 3,
       "requestDelay": "00:00:01",
       "timeoutSeconds": 30
     },
     "Storage": {
       "type": "SQLite",
-      "databaseConnection": "Data Source=/data/crawler.db"
+      "databaseConnection": "Data Source=/data/crawler.db",
+      "blobGc": {
+        "enabled": true,
+        "intervalHours": 24,
+        "initialDelayMinutes": 5,
+        "dryRun": false,
+        "allowEmptyReferenceSet": false
+      }
     }
   }
 }
 ```
 
 键名就是 `crawlerConfig`（大小写不敏感），存储字段是 `Storage.type` + `Storage.databaseConnection` / `Storage.fileSystemPath`，见 8.2。
+
+- `perDomainMaxConcurrency`：单域名并发上限，与 `requestDelay` 一起决定同域请求节奏（见 4.2）。
+- `Storage.blobGc`：监控进程内的定时内容块回收，默认关闭；`dryRun` 默认 `true`，先看日志里的孤儿块数量再关掉。爬虫运行中会自动跳过本轮。
+- `Logging.File`：内置滚动文件日志（按大小滚动、保留 N 份），不引第三方包。
+- `Monitor.ApiToken`：留空即维持“写操作仅回环”，生产直连部署时用环境变量 `CRAWLER_MONITOR_TOKEN` 注入。
 
 ## 10. 故障排除
 
@@ -1054,15 +1106,26 @@ Docker部署功能将在未来版本中提供。
 ### 10.2 日志配置
 
 ```csharp
-// 详细日志配置
+// 控制台日志 + 内置滚动文件日志（不依赖第三方日志包）
 services.AddLogging(builder =>
 {
-    builder.AddConsole()
-           .AddDebug()
-           .AddFile("logs/crawler-{Date}.txt", LogLevel.Information)
-           .SetMinimumLevel(LogLevel.Debug);
+    builder.AddConsole().SetMinimumLevel(LogLevel.Debug);
+
+    var logDirectory = Environment.GetEnvironmentVariable("CRAWLER_LOG_DIR");
+    if (!string.IsNullOrWhiteSpace(logDirectory))
+    {
+        builder.AddProvider(new RollingFileLoggerProvider(new RollingFileLoggerOptions
+        {
+            Directory = logDirectory,
+            FileNamePrefix = "crawler-console",
+            MaxFileBytes = 10 * 1024 * 1024,
+            RetentionFiles = 5,
+        }));
+    }
 });
 ```
+
+监控站不需要写代码，配置 `Logging:File:Enabled=true` 即可（字段见 9.2），文件在 `logs/crawler-monitor.log`，超过 `MaxFileBytes` 滚动为 `.1.log`……并保留 `RetentionFiles` 份。运行中文件可被 tail/复制（以 `FileShare.ReadWrite` 打开）。
 
 ## 11. 性能优化建议
 
