@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using CrawlerFramework.CrawlerCore.Extractors;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
 using HtmlAgilityPack;
 using Microsoft.Extensions.Logging;
@@ -22,6 +23,16 @@ public partial class AIAssistedHelper : IAIHelper, IDisposable
     /// 缓存过期时间（毫秒）.
     /// </summary>
     private const int CacheExpirationMs = 300000; // 5分钟
+
+    /// <summary>
+    /// DOM 缓存条目上限。DOM 比原始 HTML 大得多，不设上限时 RSS 会随抓取量线性上涨。
+    /// </summary>
+    private const int MaxCachedDocuments = 32;
+
+    /// <summary>
+    /// 提取结果缓存条目上限.
+    /// </summary>
+    private const int MaxCachedResults = 256;
 
     /// <summary>
     /// 主要内容选择器.
@@ -120,79 +131,42 @@ public partial class AIAssistedHelper : IAIHelper, IDisposable
     /// <returns>主要内容文本.</returns>
     public async Task<string> ExtractMainContentAsync(string htmlContent, string url = "")
     {
+        if (string.IsNullOrWhiteSpace(htmlContent))
+        {
+            this.logger.LogWarning("Empty HTML content provided for extraction. URL: {Url}", url);
+            return string.Empty;
+        }
+
+        var document = this.GetOrCreateHtmlDocument(htmlContent, url);
+        return await this.ExtractMainContentAsync(document, url).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 直接从已解析的 DOM 提取主要内容.
+    /// </summary>
+    /// <param name="document">已解析的 HTML 文档.</param>
+    /// <param name="url">网页URL（可选）.</param>
+    /// <returns>主要内容文本.</returns>
+    /// <remarks>
+    /// 旧实现每次都把整棵 DOM 序列化成 HTML 再 LoadHtml 一遍，单页要多解析一次；
+    /// 这里直接在原文档上按选择器取节点并遍历文本，不复制、不重解析。
+    /// </remarks>
+    public async Task<string> ExtractMainContentAsync(HtmlDocument document, string url = "")
+    {
+        if (document?.DocumentNode == null)
+        {
+            return string.Empty;
+        }
+
         try
         {
-            if (string.IsNullOrWhiteSpace(htmlContent))
-            {
-                this.logger.LogWarning("Empty HTML content provided for extraction. URL: {Url}", url);
-                return string.Empty;
-            }
-
-            // 尝试从缓存获取结果
-            var cachedResult = this.GetCachedExtractionResult(htmlContent, "main_content", url);
-            if (cachedResult != null)
-            {
-                return cachedResult;
-            }
-
-            this.logger.LogDebug("Extracting main content from HTML with length: {Length}. URL: {Url}", htmlContent.Length, url);
-
-            // 使用Task.Run在后台线程执行耗时的HTML处理
-            var text = await Task.Run(() =>
-            {
-                // 获取或创建HTML文档
-                var doc = this.GetOrCreateHtmlDocument(htmlContent, url);
-
-                // 创建文档副本以避免修改原始缓存文档
-                var docCopy = new HtmlDocument();
-                docCopy.LoadHtml(doc.DocumentNode.OuterHtml);
-
-                // 1. 移除脚本、样式和iframe等不需要的内容
-                RemoveUnnecessaryContent(docCopy);
-
-                // 2. 尝试提取主要内容块
-                string mainContent = string.Empty;
-
-                foreach (var selector in MainContentSelectors)
-                {
-                    var mainContentNode = doc.DocumentNode.SelectSingleNode(selector);
-                    if (mainContentNode != null && !string.IsNullOrWhiteSpace(mainContentNode.InnerText))
-                    {
-                        mainContent = mainContentNode.InnerText;
-                        this.logger.LogDebug("Found main content using selector: {Selector}. URL: {Url}", selector, url);
-                        break;
-                    }
-                }
-
-                // 如果没有找到主要内容块，使用整个文档内容
-                if (string.IsNullOrWhiteSpace(mainContent))
-                {
-                    mainContent = doc.DocumentNode.InnerText;
-                    this.logger.LogDebug("Using entire document content as main content. URL: {Url}", url);
-                }
-
-                // 3. 清理文本内容
-                var cleanedText = CleanTextContent(mainContent);
-
-                // 4. 提取并保留标题
-                var title = this.ExtractTitle(htmlContent, url);
-                if (!string.IsNullOrWhiteSpace(title) && !cleanedText.StartsWith(title))
-                {
-                    cleanedText = $"{title}\n\n{cleanedText}";
-                }
-
-                return cleanedText;
-            });
-
-            // 存入缓存
-            this.CacheExtractionResult(htmlContent, "main_content", text, url);
-
-            this.logger.LogInformation("Successfully extracted main content with length: {Length}. URL: {Url}", text.Length, url);
+            var text = await Task.Run(() => this.ExtractMainContentCore(document)).ConfigureAwait(false);
+            this.logger.LogDebug("Extracted main content with length: {Length}. URL: {Url}", text.Length, url);
             return text;
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to extract main content from HTML. Content length: {Length}, URL: {Url}", htmlContent?.Length ?? 0, url);
+            this.logger.LogError(ex, "Failed to extract main content from document. URL: {Url}", url);
             return string.Empty;
         }
     }
@@ -305,85 +279,32 @@ public partial class AIAssistedHelper : IAIHelper, IDisposable
             return string.Empty;
         }
 
+        var document = this.GetOrCreateHtmlDocument(htmlContent, url);
+        return await this.AnalyzeStructureAsync(document, url).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 直接从已解析的 DOM 分析网页结构.
+    /// </summary>
+    /// <param name="document">已解析的 HTML 文档.</param>
+    /// <param name="url">网页URL（可选）.</param>
+    /// <returns>结构分析报告.</returns>
+    public async Task<string> AnalyzeStructureAsync(HtmlDocument document, string url = "")
+    {
+        if (document?.DocumentNode == null)
+        {
+            return string.Empty;
+        }
+
         try
         {
-            this.logger.LogDebug("Analyzing HTML structure");
-
-            // 第一步：在后台线程执行CPU密集型的HTML处理
-            var structureBuilder = await Task.Run(() =>
-            {
-                // 获取或创建HTML文档
-                var doc = this.GetOrCreateHtmlDocument(htmlContent, url);
-
-                // 创建文档副本以避免修改原始缓存文档
-                var docCopy = new HtmlDocument();
-                docCopy.LoadHtml(doc.DocumentNode.OuterHtml);
-
-                // 移除脚本、样式和iframe等不需要的内容
-                RemoveUnnecessaryContent(docCopy);
-
-                var cleanedHtml = docCopy.DocumentNode.OuterHtml;
-
-                // 分析HTML结构
-                var builder = new StringBuilder();
-                builder.AppendLine("# HTML结构分析报告");
-                builder.AppendLine();
-
-                // 1. 提取标题
-                var title = this.ExtractTitle(cleanedHtml, url);
-                if (!string.IsNullOrWhiteSpace(title))
-                {
-                    builder.AppendLine($"## 页面标题");
-                    builder.AppendLine($"- {title}");
-                    builder.AppendLine();
-                }
-
-                // 2. 分析元数据
-                var metaInfo = this.ExtractMetaInformation(cleanedHtml, url);
-                if (!string.IsNullOrWhiteSpace(metaInfo))
-                {
-                    builder.AppendLine($"## 元数据");
-                    builder.AppendLine(metaInfo);
-                    builder.AppendLine();
-                }
-
-                // 3. 分析内容结构
-                builder.AppendLine($"## 内容结构");
-
-                // 统计段落
-                var paragraphs = this.ExtractParagraphs(cleanedHtml, url);
-                builder.AppendLine($"- 段落数量: {paragraphs.Count}");
-
-                // 统计标题层级
-                var headings = this.ExtractHeadings(cleanedHtml, url);
-                foreach (var heading in headings)
-                {
-                    builder.AppendLine($"- {heading.Key}标题: {heading.Value}个");
-                }
-
-                // 统计链接数量
-                var links = this.ExtractLinksCount(cleanedHtml, url);
-                builder.AppendLine($"- 链接数量: {links}");
-
-                return builder;
-            });
-
-            // 第二步：执行异步的内容摘要提取
-            var summary = await this.ExtractMainContentAsync(htmlContent, url);
-            if (!string.IsNullOrWhiteSpace(summary))
-            {
-                structureBuilder.AppendLine();
-                structureBuilder.AppendLine($"## 内容摘要");
-                structureBuilder.AppendLine(summary.Length > 500 ? string.Concat(summary.AsSpan(0, 500), "...") : summary);
-            }
-
-            var result = structureBuilder.ToString();
-            this.logger.LogInformation("Successfully analyzed HTML structure");
-            return result;
+            var report = await Task.Run(() => this.BuildStructureReport(document)).ConfigureAwait(false);
+            this.logger.LogDebug("Successfully analyzed HTML structure. URL: {Url}", url);
+            return report;
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to analyze HTML structure");
+            this.logger.LogError(ex, "Failed to analyze HTML structure. URL: {Url}", url);
             return string.Empty;
         }
     }
@@ -422,7 +343,7 @@ public partial class AIAssistedHelper : IAIHelper, IDisposable
     private static partial Regex NewlineRegex();
 
     /// <summary>
-    /// 移除HTML文档中不需要的内容.
+    /// 移除HTML文档中不需要的内容（仅用于按提示提取的旧路径）.
     /// </summary>
     /// <param name="doc">HTML文档.</param>
     private static void RemoveUnnecessaryContent(HtmlDocument doc)
@@ -435,6 +356,175 @@ public partial class AIAssistedHelper : IAIHelper, IDisposable
                 node.Remove();
             }
         }
+    }
+
+    /// <summary>
+    /// 在已解析的文档上提取主要内容（不复制、不重解析）.
+    /// </summary>
+    /// <param name="document">HTML 文档.</param>
+    /// <returns>清理后的正文，必要时带上标题.</returns>
+    private string ExtractMainContentCore(HtmlDocument document)
+    {
+        var root = document.DocumentNode;
+        string mainContent = string.Empty;
+
+        foreach (var selector in MainContentSelectors)
+        {
+            var node = root.SelectSingleNode(selector);
+            if (node != null && !string.IsNullOrWhiteSpace(node.InnerText))
+            {
+                mainContent = HtmlTextCollector.Collect(node);
+                break;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(mainContent))
+        {
+            mainContent = HtmlTextCollector.Collect(root);
+        }
+
+        var cleanedText = CleanTextContent(mainContent);
+        var title = ExtractTitleFromDocument(root);
+        if (!string.IsNullOrWhiteSpace(title) && !cleanedText.StartsWith(title))
+        {
+            cleanedText = $"{title}\n\n{cleanedText}";
+        }
+
+        return cleanedText;
+    }
+
+    /// <summary>
+    /// 用同一棵 DOM 生成结构报告，替代原先每个指标各自重解析一次的写法.
+    /// </summary>
+    /// <param name="document">HTML 文档.</param>
+    /// <returns>结构分析报告.</returns>
+    private string BuildStructureReport(HtmlDocument document)
+    {
+        var root = document.DocumentNode;
+        var builder = new StringBuilder();
+        builder.AppendLine("# HTML结构分析报告");
+        builder.AppendLine();
+
+        var title = ExtractTitleFromDocument(root);
+        if (!string.IsNullOrWhiteSpace(title))
+        {
+            builder.AppendLine("## 页面标题");
+            builder.AppendLine($"- {title}");
+            builder.AppendLine();
+        }
+
+        var metaInfo = BuildMetaInformation(root);
+        if (!string.IsNullOrWhiteSpace(metaInfo))
+        {
+            builder.AppendLine("## 元数据");
+            builder.AppendLine(metaInfo);
+            builder.AppendLine();
+        }
+
+        builder.AppendLine("## 内容结构");
+        builder.AppendLine($"- 段落数量: {CountParagraphs(root)}");
+
+        for (var level = 1; level <= 6; level++)
+        {
+            var name = $"h{level}";
+            var count = root.Descendants(name).Count(n => !HtmlTextCollector.IsInsideSkippedTag(n));
+            builder.AppendLine($"- H{level}标题: {count}个");
+        }
+
+        builder.AppendLine($"- 链接数量: {CountLinks(root)}");
+
+        var summary = this.ExtractMainContentCore(document);
+        if (!string.IsNullOrWhiteSpace(summary))
+        {
+            builder.AppendLine();
+            builder.AppendLine("## 内容摘要");
+            builder.AppendLine(summary.Length > 500 ? string.Concat(summary.AsSpan(0, 500), "...") : summary);
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>
+    /// 提取标题：优先 title，其次 h1.
+    /// </summary>
+    /// <param name="root">文档根节点.</param>
+    /// <returns>标题文本.</returns>
+    private static string ExtractTitleFromDocument(HtmlNode root)
+    {
+        var titleNode = root.SelectSingleNode("//title");
+        if (titleNode != null && !string.IsNullOrWhiteSpace(titleNode.InnerText))
+        {
+            return titleNode.InnerText.Trim();
+        }
+
+        var h1Node = root.SelectSingleNode("//h1");
+        return h1Node != null && !string.IsNullOrWhiteSpace(h1Node.InnerText)
+            ? h1Node.InnerText.Trim()
+            : string.Empty;
+    }
+
+    /// <summary>
+    /// 提取描述、关键词、og:title.
+    /// </summary>
+    /// <param name="root">文档根节点.</param>
+    /// <returns>多行元数据文本.</returns>
+    private static string BuildMetaInformation(HtmlNode root)
+    {
+        var metaInfo = new StringBuilder();
+
+        var descriptionNode = root.SelectSingleNode("//meta[@name='description' or @property='og:description']");
+        if (descriptionNode != null)
+        {
+            var content = descriptionNode.GetAttributeValue("content", string.Empty);
+            if (!string.IsNullOrWhiteSpace(content))
+            {
+                metaInfo.AppendLine($"- 描述: {content}");
+            }
+        }
+
+        var keywordsNode = root.SelectSingleNode("//meta[@name='keywords']");
+        if (keywordsNode != null)
+        {
+            var content = keywordsNode.GetAttributeValue("content", string.Empty);
+            if (!string.IsNullOrWhiteSpace(content))
+            {
+                metaInfo.AppendLine($"- 关键词: {content}");
+            }
+        }
+
+        var ogTitleNode = root.SelectSingleNode("//meta[@property='og:title']");
+        if (ogTitleNode != null)
+        {
+            var content = ogTitleNode.GetAttributeValue("content", string.Empty);
+            if (!string.IsNullOrWhiteSpace(content))
+            {
+                metaInfo.AppendLine($"- 标题: {content}");
+            }
+        }
+
+        return metaInfo.ToString().Trim();
+    }
+
+    /// <summary>
+    /// 统计有效段落数（与旧逻辑一致：正文长度大于 50）.
+    /// </summary>
+    /// <param name="root">文档根节点.</param>
+    /// <returns>段落数量.</returns>
+    private static int CountParagraphs(HtmlNode root)
+    {
+        return root.Descendants("p")
+            .Count(p => !HtmlTextCollector.IsInsideSkippedTag(p) && p.InnerText.Trim().Length > 50);
+    }
+
+    /// <summary>
+    /// 统计带 href 的链接数量.
+    /// </summary>
+    /// <param name="root">文档根节点.</param>
+    /// <returns>链接数量.</returns>
+    private static int CountLinks(HtmlNode root)
+    {
+        return root.Descendants("a")
+            .Count(a => !string.IsNullOrWhiteSpace(a.GetAttributeValue("href", string.Empty)));
     }
 
     /// <summary>
@@ -538,7 +628,38 @@ public partial class AIAssistedHelper : IAIHelper, IDisposable
         var key = GenerateCacheKey("html_doc", htmlContent, url);
         var cacheItem = new CacheItem<HtmlDocument>(doc, DateTime.UtcNow.AddMilliseconds(CacheExpirationMs));
         this.htmlDocumentCache.TryAdd(key, cacheItem);
+        TrimCache(this.htmlDocumentCache, MaxCachedDocuments);
         this.logger.LogDebug("Cached HTML document");
+    }
+
+    /// <summary>
+    /// 超出上限时先清过期项，再按写入时间淘汰最旧的条目.
+    /// </summary>
+    /// <typeparam name="T">缓存值类型.</typeparam>
+    /// <param name="cache">目标缓存.</param>
+    /// <param name="maxEntries">允许的最大条目数.</param>
+    private static void TrimCache<T>(ConcurrentDictionary<string, CacheItem<T>> cache, int maxEntries)
+    {
+        if (cache.Count <= maxEntries)
+        {
+            return;
+        }
+
+        foreach (var key in cache.Where(pair => pair.Value.IsExpired).Select(pair => pair.Key).ToArray())
+        {
+            cache.TryRemove(key, out _);
+        }
+
+        var overflow = cache.Count - maxEntries;
+        if (overflow <= 0)
+        {
+            return;
+        }
+
+        foreach (var key in cache.OrderBy(pair => pair.Value.CreatedAt).Select(pair => pair.Key).Take(overflow).ToArray())
+        {
+            cache.TryRemove(key, out _);
+        }
     }
 
     /// <summary>
@@ -625,6 +746,7 @@ public partial class AIAssistedHelper : IAIHelper, IDisposable
 
             var cacheItem = new CacheItem<object>(cacheValue, DateTime.UtcNow.AddMilliseconds(CacheExpirationMs));
             this.extractionResultCache.TryAdd(key, cacheItem);
+            TrimCache(this.extractionResultCache, MaxCachedResults);
             this.logger.LogDebug("Cached extraction result for type: {Type}", type);
         }
         catch (Exception ex)
@@ -936,6 +1058,11 @@ public partial class AIAssistedHelper : IAIHelper, IDisposable
         /// Gets a value indicating whether 获取一个值，指示缓存项是否已过期.
         /// </summary>
         public bool IsExpired => DateTime.UtcNow > this.ExpirationTime;
+
+        /// <summary>
+        /// Gets 缓存写入时间，用于超限时淘汰最旧条目.
+        /// </summary>
+        public DateTime CreatedAt { get; } = DateTime.UtcNow;
 
         /// <summary>
         /// Gets 获取缓存项的过期时间.

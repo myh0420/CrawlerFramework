@@ -154,15 +154,11 @@ public partial class AdvancedParser : IParser, IPlugin
                     return result;
                 }
 
-                // 并行执行所有提取器
-                var extractorTasks = this.extractors.Values
-                    .Select(extractor => extractor.ExtractAsync(document, downloadResult))
-                    .ToArray();
-
-                var extractorResults = await Task.WhenAll(extractorTasks);
-
-                foreach (var extractorResult in extractorResults)
+                // 顺序执行提取器：它们都是同步的 CPU 操作，Task.WhenAll 只是多一层调度开销；
+                // 而且 ContentExtractor 会移除 script/style 节点，和并行读取同一棵 DOM 存在竞态。
+                foreach (var extractor in this.extractors.Values)
                 {
+                    var extractorResult = await extractor.ExtractAsync(document, downloadResult).ConfigureAwait(false);
                     result.Links.AddRange(extractorResult.Links);
                     foreach (var data in extractorResult.Data)
                     {
@@ -359,32 +355,12 @@ public partial class AdvancedParser : IParser, IPlugin
     /// <returns>文本内容.</returns>
     private static string ExtractTextContent(HtmlDocument document)
     {
-        // 创建文档副本，避免修改原始文档
-        var outerHtml = document.DocumentNode.OuterHtml;
-        HtmlDocument documentCopy;
-        try
-        {
-            documentCopy = new HtmlDocument();
-            documentCopy.LoadHtml(outerHtml);
-        }
-        catch (Exception)
-        {
-            // 副本重建同样可能踩到 HtmlAgilityPack 的畸形嵌套问题，退回正则剥离
-            return ExtractPlainText(outerHtml);
-        }
-
-        // 移除脚本和样式
-        documentCopy.DocumentNode.Descendants()
-            .Where(n => n.Name == "script" || n.Name == "style")
-            .ToList()
-            .ForEach(n => n.Remove());
-
-        // 提取文本并清理多余空白字符
-        string text = documentCopy.DocumentNode.InnerText;
+        // 直接在原文档上收集正文：跳过 script/style，不再 OuterHtml + LoadHtml 复制整棵树。
+        // 原来的写法等于每页多解析一次 DOM，实测是解析阶段最大的一笔重复开销。
+        var root = document.DocumentNode.SelectSingleNode("//body") ?? document.DocumentNode;
+        var text = HtmlTextCollector.Collect(root);
 
         // 使用编译时生成的正则表达式替换多个连续空白字符为单个空格
-        text = WhitespaceRegex().Replace(text, " ").Trim();
-
-        return text;
+        return WhitespaceRegex().Replace(text, " ").Trim();
     }
 }

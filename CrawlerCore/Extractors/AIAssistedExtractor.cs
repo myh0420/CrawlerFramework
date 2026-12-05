@@ -109,14 +109,14 @@ public class AIAssistedExtractor : IContentExtractor, IPlugin
     {
         try
         {
-            var htmlContent = htmlDocument.DocumentNode.OuterHtml;
             var url = downloadResult.Url;
 
-            // 使用AI辅助提取主要内容
-            var mainContent = await this.aiHelper.ExtractMainContentAsync(htmlContent, url);
+            // 直接把已解析的 DOM 交给 AI 助手：不再把整页序列化成 HTML 再重新解析，
+            // 单页可省掉 2~3 次完整 DOM 构建。
+            var mainContent = await this.aiHelper.ExtractMainContentAsync(htmlDocument, url).ConfigureAwait(false);
 
-            // 使用AI辅助分析结构
-            var structure = await this.aiHelper.AnalyzeStructureAsync(htmlContent);
+            // 使用同一棵 DOM 分析结构
+            var structure = await this.aiHelper.AnalyzeStructureAsync(htmlDocument, url).ConfigureAwait(false);
 
             var result = new ExtractionResult
             {

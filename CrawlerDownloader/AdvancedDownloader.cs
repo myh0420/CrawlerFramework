@@ -5,6 +5,7 @@
 namespace CrawlerFramework.CrawlerDownloader
 {
     using System;
+    using System.Buffers;
     using System.Collections.Concurrent;
     using System.IO;
     using System.IO.Compression;
@@ -1090,24 +1091,31 @@ namespace CrawlerFramework.CrawlerDownloader
             {
                 await using var source = await response.Content.ReadAsStreamAsync(cancellationToken);
                 await using var target = new FileStream(partPath, FileMode.Append, FileAccess.Write, FileShare.None, 81920, useAsync: true);
-                var buffer = new byte[81920];
-                int read;
-                var written = alreadyOnDisk;
-                while ((read = await this.ReadWithIdleTimeoutAsync(source, buffer, cancellationToken)) > 0)
+                var buffer = ArrayPool<byte>.Shared.Rent(81920);
+                try
                 {
-                    written += read;
-                    if (written > maxFileBytes)
+                    int read;
+                    var written = alreadyOnDisk;
+                    while ((read = await this.ReadWithIdleTimeoutAsync(source, buffer, cancellationToken)) > 0)
                     {
-                        // 没有 Content-Length 的流式响应只能边写边数：一旦越界，分片必须立刻丢掉，
-                        // 否则下次续传还会从同一个超限位置继续，永远失败
-                        this.blobStore.DiscardPartial(request.Url);
-                        throw new DownloadException(
-                            request.Url,
-                            $"下载已超过单文件上限 {maxFileBytes} 字节，已中止并丢弃分片",
-                            413);
-                    }
+                        written += read;
+                        if (written > maxFileBytes)
+                        {
+                            // 没有 Content-Length 的流式响应只能边写边数：一旦越界，分片必须立刻丢掉，
+                            // 否则下次续传还会从同一个超限位置继续，永远失败
+                            this.blobStore.DiscardPartial(request.Url);
+                            throw new DownloadException(
+                                request.Url,
+                                $"下载已超过单文件上限 {maxFileBytes} 字节，已中止并丢弃分片",
+                                413);
+                        }
 
-                    await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                        await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
                 }
             }
             catch (Exception ex) when (ex is IOException or HttpRequestException or TaskCanceledException or TimeoutException)
@@ -1150,24 +1158,31 @@ namespace CrawlerFramework.CrawlerDownloader
             using var contentStream = GetContentStream(response, responseStream);
             using var buffer = new MemoryStream();
 
-            var chunk = new byte[81920];
-            long total = 0;
-            while (total < limit)
+            var chunk = ArrayPool<byte>.Shared.Rent(81920);
+            try
             {
-                var want = (int)Math.Min(chunk.Length, limit - total);
-                var read = await this.ReadWithIdleTimeoutAsync(contentStream, chunk.AsMemory(0, want), cancellationToken);
-                if (read <= 0)
+                long total = 0;
+                while (total < limit)
                 {
-                    return (buffer.ToArray(), false);
+                    var want = (int)Math.Min(chunk.Length, limit - total);
+                    var read = await this.ReadWithIdleTimeoutAsync(contentStream, chunk.AsMemory(0, want), cancellationToken);
+                    if (read <= 0)
+                    {
+                        return (buffer.ToArray(), false);
+                    }
+
+                    buffer.Write(chunk, 0, read);
+                    total += read;
                 }
 
-                buffer.Write(chunk, 0, read);
-                total += read;
+                // 刚好读满上限：再探一个字节，确认到底是"刚好等于上限"还是"还没读完"
+                var probe = await this.ReadWithIdleTimeoutAsync(contentStream, chunk.AsMemory(0, 1), cancellationToken);
+                return (buffer.ToArray(), probe > 0);
             }
-
-            // 刚好读满上限：再探一个字节，确认到底是"刚好等于上限"还是"还没读完"
-            var probe = await this.ReadWithIdleTimeoutAsync(contentStream, chunk.AsMemory(0, 1), cancellationToken);
-            return (buffer.ToArray(), probe > 0);
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(chunk);
+            }
         }
 
         /// <summary>
