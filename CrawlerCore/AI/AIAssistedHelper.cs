@@ -194,7 +194,7 @@ public partial class AIAssistedHelper : IAIHelper, IDisposable
                 return string.Empty;
             }
 
-            this.logger.LogInformation("Extracting content with prompt: {Prompt}", prompt);
+            this.logger.LogDebug("Extracting content with prompt: {Prompt}", prompt);
 
             // 根据提示类型执行不同的提取策略
             string extractedContent;
@@ -255,7 +255,7 @@ public partial class AIAssistedHelper : IAIHelper, IDisposable
                 }
             }
 
-            this.logger.LogInformation("Successfully extracted content with prompt, result length: {Length}", extractedContent.Length);
+            this.logger.LogDebug("Successfully extracted content with prompt, result length: {Length}", extractedContent.Length);
             return extractedContent;
         }
         catch (Exception ex)
@@ -320,27 +320,6 @@ public partial class AIAssistedHelper : IAIHelper, IDisposable
         this.logger.LogDebug("AI service availability: {Available}", available);
         return Task.FromResult(available);
     }
-
-    /// <summary>
-    /// 额外换行符正则表达式
-    /// </summary>
-    /// <returns>匹配额外换行符的正则表达式</returns>
-    [GeneratedRegex(@"\s+\n\s+")]
-    private static partial Regex ExtraNewlineRegex();
-
-    /// <summary>
-    /// 额外空格正则表达式
-    /// </summary>
-    /// <returns>匹配额外空格的正则表达式</returns>
-    [GeneratedRegex(@"\s{2,}")]
-    private static partial Regex ExtraWhitespaceRegex();
-
-    /// <summary>
-    /// 换行符正则表达式
-    /// </summary>
-    /// <returns>匹配换行符的正则表达式</returns>
-    [GeneratedRegex(@"(\r\n|\r|\n)")]
-    private static partial Regex NewlineRegex();
 
     /// <summary>
     /// 移除HTML文档中不需要的内容（仅用于按提示提取的旧路径）.
@@ -549,21 +528,61 @@ public partial class AIAssistedHelper : IAIHelper, IDisposable
     /// <returns>清理后的文本内容.</returns>
     private static string CleanTextContent(string text)
     {
-        // 标准化换行符
-        text = NewlineRegex().Replace(text, "\n");
+        if (string.IsNullOrEmpty(text))
+        {
+            return string.Empty;
+        }
 
-        // 移除多余的换行符
-        text = ExtraNewlineRegex().Replace(text, "\n\n");
+        // 单遍扫描替代「3 个正则 + Split + LINQ + Join」：68KB 页面原来要全文过三遍并产生多份中间串。
+        // 语义保持一致：空白连段里只要含换行就断行，否则压成一个空格；空行丢弃，行首尾去空白。
+        var builder = new StringBuilder(text.Length);
+        var line = new StringBuilder(128);
+        var pendingSpace = false;
 
-        // 移除多余的空格
-        text = ExtraWhitespaceRegex().Replace(text, " ");
+        void FlushLine()
+        {
+            var trimmed = line.ToString().Trim();
+            if (trimmed.Length > 0)
+            {
+                if (builder.Length > 0)
+                {
+                    builder.Append('\n');
+                }
 
-        // 移除行首行尾空格
-        var lines = text.Split(['\n'], StringSplitOptions.RemoveEmptyEntries)
-            .Select(line => line.Trim())
-            .Where(line => line.Length > 0);
+                builder.Append(trimmed);
+            }
 
-        return string.Join("\n", lines);
+            line.Clear();
+            pendingSpace = false;
+        }
+
+        foreach (var c in text)
+        {
+            if (char.IsWhiteSpace(c))
+            {
+                if (c is '\r' or '\n')
+                {
+                    FlushLine();
+                }
+                else
+                {
+                    pendingSpace = true;
+                }
+
+                continue;
+            }
+
+            if (pendingSpace && line.Length > 0)
+            {
+                line.Append(' ');
+            }
+
+            pendingSpace = false;
+            line.Append(c);
+        }
+
+        FlushLine();
+        return builder.ToString();
     }
 
     /// <summary>

@@ -90,6 +90,90 @@ public sealed class FileSystemStorageQueryTests : IDisposable
     }
 
     /// <summary>
+    /// 换一个存储实例（模拟进程重启）后，索引仍能从 url 状态文件重建，分页结果不变.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task GetRecentAsync_NewInstance_RebuildsIndexFromUrlStates()
+    {
+        await this.storage.SaveAsync(Result("https://a.test/1", 200, true, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)));
+        await this.storage.SaveAsync(Result("https://a.test/2", 500, false, new DateTime(2026, 1, 2, 0, 0, 0, DateTimeKind.Utc)));
+
+        var reopened = new FileSystemStorage(this.tempDir, NullLogger<FileSystemStorage>.Instance);
+
+        Assert.Equal(2, await reopened.GetTotalCountAsync());
+        var page = await reopened.GetRecentAsync(0, 1);
+        Assert.Single(page);
+        Assert.Equal("https://a.test/2", page[0].Request.Url);
+
+        var failures = await reopened.GetRecentAsync(0, 10, onlyFailures: true);
+        Assert.Single(failures);
+        Assert.Equal(500, failures[0].DownloadResult.StatusCode);
+    }
+
+    /// <summary>
+    /// 老数据集只有内容文件、没有 url 状态文件时，索引要能退回扫描内容文件建立.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task GetRecentAsync_LegacyContentOnly_StillIndexed()
+    {
+        await this.storage.SaveAsync(Result("https://legacy.test/1", 200, true, new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc)));
+
+        // 删掉状态文件，只留 content/*.json，模拟旧版本落盘的数据
+        var statesDir = Path.Combine(this.tempDir, "metadata", "url_states");
+        foreach (var file in Directory.GetFiles(statesDir, "*.json"))
+        {
+            File.Delete(file);
+        }
+
+        var reopened = new FileSystemStorage(this.tempDir, NullLogger<FileSystemStorage>.Instance);
+
+        var page = await reopened.GetRecentAsync(0, 10);
+        Assert.Single(page);
+        Assert.Equal("https://legacy.test/1", page[0].Request.Url);
+        Assert.Equal(1, await reopened.GetTotalCountAsync());
+    }
+
+    /// <summary>
+    /// 按域名查询只返回该域名的记录，且遵守 limit.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task GetByDomainAsync_FiltersByHost()
+    {
+        await this.storage.SaveAsync(Result("https://a.test/1", 200, true, new DateTime(2026, 3, 1, 0, 0, 0, DateTimeKind.Utc)));
+        await this.storage.SaveAsync(Result("https://b.test/1", 200, true, new DateTime(2026, 3, 2, 0, 0, 0, DateTimeKind.Utc)));
+        await this.storage.SaveAsync(Result("https://a.test/2", 200, true, new DateTime(2026, 3, 3, 0, 0, 0, DateTimeKind.Utc)));
+
+        var results = (await this.storage.GetByDomainAsync("a.test", 10)).ToList();
+        Assert.Equal(2, results.Count);
+        Assert.All(results, r => Assert.StartsWith("https://a.test/", r.Request.Url, StringComparison.Ordinal));
+
+        var limited = (await this.storage.GetByDomainAsync("a.test", 1)).ToList();
+        Assert.Single(limited);
+        Assert.Equal("https://a.test/2", limited[0].Request.Url);
+    }
+
+    /// <summary>
+    /// 删除后索引与统计同步更新.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task DeleteAsync_RemovesFromIndex()
+    {
+        await this.storage.SaveAsync(Result("https://a.test/keep", 200, true, DateTime.UtcNow));
+        await this.storage.SaveAsync(Result("https://a.test/drop", 200, true, DateTime.UtcNow.AddSeconds(1)));
+
+        Assert.True(await this.storage.DeleteAsync("https://a.test/drop"));
+
+        Assert.Equal(1, await this.storage.GetTotalCountAsync());
+        var page = await this.storage.GetRecentAsync(0, 10);
+        Assert.Single(page);
+        Assert.Equal("https://a.test/keep", page[0].Request.Url);
+    }
+
+    /// <summary>
     /// 释放临时目录.
     /// </summary>
     public void Dispose()

@@ -52,6 +52,22 @@ public sealed class AdvancedDownloaderContentTests : IDisposable
     }
 
     [Fact]
+    public async Task TextResponse_GzipEncoded_DeclaresSupportAndDecodes()
+    {
+        var body = Encoding.UTF8.GetBytes("<html><body>" + new string('g', 4000) + "</body></html>");
+        await using var server = new MiniHttpServer(body, "text/html") { Gzip = true };
+        var downloader = this.CreateDownloader();
+
+        var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal(200, result.StatusCode);
+        Assert.Contains("ggggg", result.Content);
+        Assert.Equal(body.Length, result.ContentLength);
+        Assert.Contains("Accept-Encoding: gzip", server.Requests[0], StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public async Task TextResponse_OverInlineLimit_SpillsToBlobAndKeepsContent()
     {
         var body = Encoding.UTF8.GetBytes("<html><body>" + new string('b', 5000) + "</body></html>");
@@ -290,6 +306,11 @@ internal sealed class MiniHttpServer : IAsyncDisposable
     /// </summary>
     public bool OmitContentLength { get; set; }
 
+    /// <summary>
+    /// Gets or sets a value indicating whether 响应体用 gzip 压缩并带 Content-Encoding: gzip.
+    /// </summary>
+    public bool Gzip { get; set; }
+
     public IReadOnlyList<string> Requests
     {
         get
@@ -357,6 +378,12 @@ internal sealed class MiniHttpServer : IAsyncDisposable
                 lock (this.requestLock)
                 {
                     this.requests.Add(header);
+                }
+
+                if (this.Gzip)
+                {
+                    await WriteGzipAsync(stream, this.body, this.contentType);
+                    return;
                 }
 
                 var start = 0;
@@ -432,6 +459,26 @@ internal sealed class MiniHttpServer : IAsyncDisposable
             {
             }
         }
+    }
+
+    private static async Task WriteGzipAsync(NetworkStream stream, byte[] body, string contentType)
+    {
+        using var buffer = new MemoryStream();
+        await using (var gzip = new System.IO.Compression.GZipStream(buffer, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+        {
+            await gzip.WriteAsync(body);
+        }
+
+        var compressed = buffer.ToArray();
+        var header = new StringBuilder();
+        header.Append("HTTP/1.1 200 OK\r\n");
+        header.Append($"Content-Type: {contentType}\r\n");
+        header.Append("Content-Encoding: gzip\r\n");
+        header.Append($"Content-Length: {compressed.Length}\r\n");
+        header.Append("Connection: close\r\n\r\n");
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(header.ToString()));
+        await stream.WriteAsync(compressed);
+        await stream.FlushAsync();
     }
 
     private static async Task<string> ReadHeadersAsync(NetworkStream stream)

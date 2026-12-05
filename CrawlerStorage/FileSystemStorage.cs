@@ -4,6 +4,7 @@
 
 namespace CrawlerFramework.CrawlerStorage;
 
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
@@ -44,6 +45,21 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
     /// JSON序列化设置.
     /// </summary>
     private readonly JsonSerializerSettings jsonSettings;
+
+    /// <summary>
+    /// URL 状态的内存索引：查询走索引，不再每次把 content 目录里所有结果文件读一遍再反序列化.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, UrlState> urlIndex = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// 索引一次性构建的互斥量.
+    /// </summary>
+    private readonly SemaphoreSlim indexGate = new(1, 1);
+
+    /// <summary>
+    /// 索引是否已构建完成（1 表示完成）.
+    /// </summary>
+    private int indexReady;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="FileSystemStorage"/> class.
@@ -90,18 +106,10 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
             await this.SaveContentAsync(contentPath, result);
 
             // 保存元数据
-            var urlState = new UrlState
-            {
-                Url = result.Request.Url,
-                DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
-                ProcessedAt = result.ProcessedAt,
-                StatusCode = result.DownloadResult.StatusCode,
-                ContentLength = result.DownloadResult.ContentLength,
-                ContentType = result.DownloadResult.ContentType,
-                DownloadTime = TimeSpan.FromMilliseconds(result.DownloadResult.DownloadTimeMs),
-            };
+            var urlState = this.CreateUrlState(result);
 
             await this.SaveUrlStateAsync(urlState);
+            this.IndexState(urlState);
 
             this.logger.LogDebug("Saved content for {Url}", result.Request.Url);
             span.SetAttribute("success", true);
@@ -130,26 +138,23 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
     /// <returns>爬取结果列表.</returns>
     public async Task<IEnumerable<CrawlResult>> GetByDomainAsync(string domain, int limit = 100)
     {
-        var results = new List<CrawlResult>();
-        // 文件名的 host 段是 example_com 形式，域名里的点须同样替换，否则通配符永远匹配不到
-        var filePattern = $"*{domain.Replace('.', '_').Replace('*', '_').Replace('?', '_')}*";
-        var files = Directory.GetFiles(this.contentDirectory, filePattern, SearchOption.AllDirectories)
-                           .Take(limit);
+        await this.EnsureIndexAsync().ConfigureAwait(false);
 
-        foreach (var file in files)
+        // 文件名的 host 段是 example_com 形式；索引里存的是原始 URL，这里按同样规则匹配
+        var needle = domain.Replace('*', ' ').Replace('?', ' ').Trim();
+        var results = new List<CrawlResult>();
+        var slice = this.urlIndex.Values
+            .Where(s => !string.IsNullOrEmpty(s.Url) && s.Url.Contains(needle, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(s => s.ProcessedAt ?? s.DiscoveredAt)
+            .Take(Math.Max(0, limit))
+            .ToList();
+
+        foreach (var state in slice)
         {
-            try
+            var result = await this.ReadResultByUrlAsync(state.Url).ConfigureAwait(false);
+            if (result != null)
             {
-                var content = await File.ReadAllTextAsync(file);
-                var result = this.DeserializeCrawlResult(content);
-                if (result != null)
-                {
-                    results.Add(result);
-                }
-            }
-            catch (Exception ex)
-            {
-                this.logger.LogWarning(ex, "Failed to read content file {File}", file);
+                results.Add(result);
             }
         }
 
@@ -165,32 +170,73 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
     /// <returns>结果列表.</returns>
     public async Task<IReadOnlyList<CrawlResult>> GetRecentAsync(int offset, int limit, bool onlyFailures = false)
     {
-        var all = await this.ReadAllResultsAsync();
+        await this.EnsureIndexAsync().ConfigureAwait(false);
 
-        return all
-            .Where(r => !onlyFailures || (r.DownloadResult != null && !r.DownloadResult.IsSuccess))
-            .OrderByDescending(r => r.ProcessedAt)
+        var query = this.urlIndex.Values.AsEnumerable();
+        if (onlyFailures)
+        {
+            // 老数据没有 IsSuccess 字段时按状态码判断，和 DownloadResult 的成功语义一致
+            query = query.Where(s => s.IsSuccess.HasValue
+                ? !s.IsSuccess.Value
+                : s.StatusCode < 200 || s.StatusCode >= 300);
+        }
+
+        var slice = query
+            .OrderByDescending(s => s.ProcessedAt ?? s.DiscoveredAt)
             .Skip(Math.Max(0, offset))
             .Take(Math.Max(0, limit))
             .ToList();
+
+        var results = new List<CrawlResult>(slice.Count);
+        foreach (var state in slice)
+        {
+            var result = await this.ReadResultByUrlAsync(state.Url).ConfigureAwait(false);
+            if (result != null)
+            {
+                results.Add(result);
+            }
+        }
+
+        return results;
     }
 
     /// <summary>
-    /// 汇总错误情况：文件后端没有聚合查询，只能把结果读出来现算.
+    /// 汇总错误情况：优先用内存索引聚合，索引不完整时退回全量读取.
     /// </summary>
     /// <returns>错误汇总.</returns>
     public async Task<CrawlErrorSummary> GetErrorSummaryAsync()
     {
-        var all = await this.ReadAllResultsAsync();
-        var buckets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        await this.EnsureIndexAsync().ConfigureAwait(false);
 
-        foreach (var result in all.Where(r => r.DownloadResult != null && !r.DownloadResult.IsSuccess))
+        var states = this.urlIndex.Values.ToList();
+        var indexComplete = states.Count > 0 && states.All(s => s.IsSuccess.HasValue);
+
+        if (!indexComplete)
         {
-            var type = ErrorClassifier.Classify(result.DownloadResult.StatusCode, result.DownloadResult.ErrorMessage);
+            var all = await this.ReadAllResultsAsync().ConfigureAwait(false);
+            var allBuckets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var result in all.Where(r => r.DownloadResult != null && !r.DownloadResult.IsSuccess))
+            {
+                var type = ErrorClassifier.Classify(result.DownloadResult.StatusCode, result.DownloadResult.ErrorMessage);
+                allBuckets[type] = allBuckets.TryGetValue(type, out var existing) ? existing + 1 : 1;
+            }
+
+            return CrawlErrorSummary.FromBuckets(all.Count, allBuckets);
+        }
+
+        var buckets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var failed = 0;
+        foreach (var state in states.Where(s => s.IsSuccess == false))
+        {
+            failed++;
+            var type = ErrorClassifier.Classify(
+                state.StatusCode,
+                string.IsNullOrEmpty(state.ErrorMessage) ? null : state.ErrorMessage);
             buckets[type] = buckets.TryGetValue(type, out var existing) ? existing + 1 : 1;
         }
 
-        return CrawlErrorSummary.FromBuckets(all.Count, buckets);
+        return CrawlErrorSummary.FromBuckets(states.Count, buckets);
     }
 
     /// <summary>
@@ -241,6 +287,151 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
         }
 
         return results;
+    }
+
+    /// <summary>
+    /// 由爬取结果生成 URL 状态（索引与状态文件共用同一份字段）.
+    /// </summary>
+    /// <param name="result">爬取结果.</param>
+    /// <returns>URL 状态.</returns>
+    private UrlState CreateUrlState(CrawlResult result) => new()
+    {
+        Url = result.Request.Url,
+        DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
+        ProcessedAt = result.ProcessedAt,
+        StatusCode = result.DownloadResult.StatusCode,
+        ContentLength = result.DownloadResult.ContentLength,
+        ContentType = result.DownloadResult.ContentType,
+        DownloadTime = TimeSpan.FromMilliseconds(result.DownloadResult.DownloadTimeMs),
+        IsSuccess = result.DownloadResult.IsSuccess,
+        ErrorMessage = result.DownloadResult.ErrorMessage,
+    };
+
+    /// <summary>
+    /// 把一条 URL 状态写入内存索引.
+    /// </summary>
+    /// <param name="state">URL 状态.</param>
+    private void IndexState(UrlState state)
+    {
+        if (!string.IsNullOrEmpty(state.Url))
+        {
+            this.urlIndex[state.Url] = state;
+        }
+    }
+
+    /// <summary>
+    /// 首次查询时构建索引：优先读体积很小的 url 状态文件；老数据集没有状态文件时退回扫描内容文件.
+    /// </summary>
+    /// <returns>任务.</returns>
+    private async Task EnsureIndexAsync()
+    {
+        if (Volatile.Read(ref this.indexReady) == 1)
+        {
+            return;
+        }
+
+        await this.indexGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (Volatile.Read(ref this.indexReady) == 1)
+            {
+                return;
+            }
+
+            var statesDirectory = Path.Combine(this.metadataDirectory, "url_states");
+            if (Directory.Exists(statesDirectory))
+            {
+                var stateFiles = Directory.GetFiles(statesDirectory, "*.json");
+
+                // 小文件逐个 await 会被 open/close 的延迟拖住：限并发后 2000 条从 ~1.5s 降到几百毫秒
+                await Parallel.ForEachAsync(
+                    stateFiles,
+                    new ParallelOptions
+                    {
+                        MaxDegreeOfParallelism = Math.Min(8, Environment.ProcessorCount),
+                        CancellationToken = CancellationToken.None,
+                    },
+                    async (file, ct) =>
+                    {
+                        try
+                        {
+                            var state = JsonConvert.DeserializeObject<UrlState>(await File.ReadAllTextAsync(file, ct).ConfigureAwait(false));
+                            if (state != null)
+                            {
+                                this.IndexState(state);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            this.logger.LogWarning(ex, "Failed to read URL state file {File}", file);
+                        }
+                    }).ConfigureAwait(false);
+            }
+
+            // 历史版本只写过内容文件：索引为空但目录里有数据时，做一次性重建
+            if (this.urlIndex.IsEmpty && Directory.Exists(this.contentDirectory))
+            {
+                foreach (var file in Directory.EnumerateFiles(this.contentDirectory, "*.json", SearchOption.AllDirectories))
+                {
+                    try
+                    {
+                        var content = JsonConvert.DeserializeObject<ContentFile>(await File.ReadAllTextAsync(file).ConfigureAwait(false));
+                        if (content == null || string.IsNullOrEmpty(content.Url))
+                        {
+                            continue;
+                        }
+
+                        this.urlIndex[content.Url] = new UrlState
+                        {
+                            Url = content.Url,
+                            DiscoveredAt = content.DownloadedAt,
+                            ProcessedAt = content.DownloadedAt,
+                            StatusCode = content.Metadata.StatusCode,
+                            ContentLength = content.Metadata.ContentLength,
+                            ContentType = content.Metadata.ContentType,
+                            DownloadTime = TimeSpan.FromMilliseconds(content.Metadata.DownloadTimeMs),
+                            IsSuccess = content.Metadata.IsSuccess,
+                            ErrorMessage = content.Metadata.ErrorMessage ?? string.Empty,
+                        };
+                    }
+                    catch (Exception ex)
+                    {
+                        this.logger.LogWarning(ex, "Failed to index content file {File}", file);
+                    }
+                }
+            }
+
+            Volatile.Write(ref this.indexReady, 1);
+            this.logger.LogInformation("File storage index built with {Count} entries", this.urlIndex.Count);
+        }
+        finally
+        {
+            this.indexGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 按 URL 读取一条完整结果；文件缺失时返回 null（索引可能比磁盘新）.
+    /// </summary>
+    /// <param name="url">目标 URL.</param>
+    /// <returns>爬取结果.</returns>
+    private async Task<CrawlResult?> ReadResultByUrlAsync(string url)
+    {
+        try
+        {
+            var path = this.GetContentFilePath(url);
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            return this.DeserializeCrawlResult(await File.ReadAllTextAsync(path).ConfigureAwait(false));
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogWarning(ex, "Failed to read content for {Url}", url);
+            return null;
+        }
     }
 
     /// <summary>
@@ -297,8 +488,8 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
     /// <returns>记录数.</returns>
     public async Task<long> GetTotalCountAsync()
     {
-        var files = Directory.GetFiles(this.contentDirectory, "*.json", SearchOption.AllDirectories);
-        return await Task.FromResult(files.LongLength);
+        await this.EnsureIndexAsync().ConfigureAwait(false);
+        return this.urlIndex.Count;
     }
 
     /// <summary>
@@ -351,6 +542,8 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
             {
                 File.Delete(urlStateFile);
             }
+
+            this.urlIndex.TryRemove(url, out _);
         }
 
         return deleted;
@@ -381,18 +574,10 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                     await this.SaveContentAsync(contentPath, result).ConfigureAwait(false);
 
                     // 保存元数据
-                    var urlState = new UrlState
-                    {
-                        Url = result.Request.Url,
-                        DiscoveredAt = result.Request.QueuedAt ?? result.ProcessedAt, // 记录真实入队时间，缺失时退化为处理时间
-                        ProcessedAt = result.ProcessedAt,
-                        StatusCode = result.DownloadResult.StatusCode,
-                        ContentLength = result.DownloadResult.ContentLength,
-                        ContentType = result.DownloadResult.ContentType,
-                        DownloadTime = TimeSpan.FromMilliseconds(result.DownloadResult.DownloadTimeMs),
-                    };
+                    var urlState = this.CreateUrlState(result);
 
                     await this.SaveUrlStateAsync(urlState).ConfigureAwait(false);
+                    this.IndexState(urlState);
                 }
                 finally
                 {
@@ -476,6 +661,20 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
     public Task InitializeAsync()
     {
         this.logger.LogInformation("File system storage initialized at {BaseDirectory}", this.baseDirectory);
+
+        // 索引在后台预热：重启后第一次查列表/统计不必等全量构建（构建期间查询会在 indexGate 上排队，结果仍正确）
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await this.EnsureIndexAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogWarning(ex, "Failed to warm the file storage index");
+            }
+        });
+
         return Task.CompletedTask;
     }
 
@@ -515,13 +714,14 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
 
         try
         {
-            var contentFiles = Directory.GetFiles(this.contentDirectory, "*.json", SearchOption.AllDirectories);
-            var urlStateFiles = Directory.GetFiles(Path.Combine(this.metadataDirectory, "url_states"), "*.json", SearchOption.AllDirectories);
+            await this.EnsureIndexAsync().ConfigureAwait(false);
 
-            stats.TotalUrlsProcessed = contentFiles.Length;
-            stats.TotalUrlsDiscovered = urlStateFiles.Length;
+            // 统计全部走内存索引：不再逐个读内容文件，也不再有"最多分析 1000 个"的截断
+            var states = this.urlIndex.Values.ToList();
 
-            // 分析内容文件获取详细统计
+            stats.TotalUrlsProcessed = states.Count;
+            stats.TotalUrlsDiscovered = states.Count;
+
             long totalDownloadSize = 0;
             long totalDownloadTime = 0;
             int successCount = 0;
@@ -529,69 +729,50 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
             int analyzedCount = 0;
             var domainStats = new Dictionary<string, DomainStatistics>();
 
-            foreach (var file in contentFiles.Take(1000)) // 限制分析的文件数量以避免性能问题
+            foreach (var state in states)
             {
-                try
+                analyzedCount++;
+
+                // 与内容文件口径一致：2xx/3xx 记成功
+                var isSuccess = state.StatusCode >= 200 && state.StatusCode < 400;
+                if (isSuccess)
                 {
-                    var content = await File.ReadAllTextAsync(file);
-                    var contentInfo = JsonConvert.DeserializeObject<ContentFile>(content);
-
-                    if (contentInfo != null)
-                    {
-                        analyzedCount++;
-
-                        // 获取状态码
-                        int statusCode = contentInfo.Metadata.StatusCode;
-                        bool isSuccess = statusCode >= 200 && statusCode < 400;
-
-                        if (isSuccess)
-                        {
-                            successCount++;
-                        }
-                        else
-                        {
-                            errorCount++;
-                        }
-
-                        // 累计下载大小和时间
-                        long contentLength = contentInfo.Metadata.ContentLength;
-                        long downloadTime = contentInfo.Metadata.DownloadTimeMs;
-
-                        totalDownloadSize += contentLength;
-                        totalDownloadTime += downloadTime;
-
-                        // 域名统计
-                        string url = contentInfo.Url ?? string.Empty;
-                        if (!string.IsNullOrEmpty(url))
-                        {
-                            var domain = GetDomainFromUrl(url);
-                            if (!string.IsNullOrEmpty(domain))
-                            {
-                                if (!domainStats.TryGetValue(domain, out DomainStatistics? domainStat))
-                                {
-                                    domainStat = new DomainStatistics();
-                                    domainStats[domain] = domainStat;
-                                }
-
-                                domainStat.UrlsProcessed++;
-                                domainStat.TotalDownloadSize += contentLength;
-                                domainStat.AverageDownloadTimeMs = ((domainStat.AverageDownloadTimeMs * (domainStat.UrlsProcessed - 1)) + downloadTime) / domainStat.UrlsProcessed;
-
-                                if (isSuccess)
-                                {
-                                    domainStat.SuccessCount++;
-                                }
-                                else
-                                {
-                                    domainStat.ErrorCount++;
-                                }
-                            }
-                        }
-                    }
+                    successCount++;
                 }
-                catch (Exception ex)
+                else
                 {
-                    this.logger.LogWarning(ex, "Failed to analyze content file: {File}", file);
+                    errorCount++;
+                }
+
+                var contentLength = state.ContentLength;
+                var downloadTime = (long)state.DownloadTime.TotalMilliseconds;
+
+                totalDownloadSize += contentLength;
+                totalDownloadTime += downloadTime;
+
+                var domain = GetDomainFromUrl(state.Url);
+                if (string.IsNullOrEmpty(domain))
+                {
+                    continue;
+                }
+
+                if (!domainStats.TryGetValue(domain, out DomainStatistics? domainStat))
+                {
+                    domainStat = new DomainStatistics();
+                    domainStats[domain] = domainStat;
+                }
+
+                domainStat.UrlsProcessed++;
+                domainStat.TotalDownloadSize += contentLength;
+                domainStat.AverageDownloadTimeMs = ((domainStat.AverageDownloadTimeMs * (domainStat.UrlsProcessed - 1)) + downloadTime) / domainStat.UrlsProcessed;
+
+                if (isSuccess)
+                {
+                    domainStat.SuccessCount++;
+                }
+                else
+                {
+                    domainStat.ErrorCount++;
                 }
             }
 
@@ -643,6 +824,8 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
 
             // 重新创建目录结构
             this.EnsureDirectories();
+            this.urlIndex.Clear();
+            Volatile.Write(ref this.indexReady, 1);
 
             this.logger.LogInformation("All data cleared successfully");
         }

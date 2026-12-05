@@ -129,7 +129,7 @@ public class AIAssistedExtractor : IContentExtractor, IPlugin
                 },
             };
 
-            this.logger.LogInformation("AI-assisted extraction completed for {Url}", url);
+            this.logger.LogDebug("AI-assisted extraction completed for {Url}", url);
             return result;
         }
         catch (Exception ex)

@@ -931,6 +931,13 @@ namespace CrawlerFramework.CrawlerDownloader
                 message.Headers.Add("Upgrade-Insecure-Requests", "1");
             }
 
+            // 服务端压缩：下载器已按 Content-Encoding 手动解压，但不声明就不会触发，真实站点按未压缩传输。
+            // Range 续传的二进制不能带——压缩流切不出可拼接的字节段，续传语义会失效。
+            if (message.Headers.Range == null && !message.Headers.Contains("Accept-Encoding"))
+            {
+                message.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, deflate");
+            }
+
             return message;
         }
 
@@ -1042,7 +1049,9 @@ namespace CrawlerFramework.CrawlerDownloader
             string mediaType,
             CancellationToken cancellationToken)
         {
-            var ticket = this.blobStore.TryGetResumeTicket(request.Url);
+            // 压缩过的二进制既不能按偏移续传（字节边界对不上），也不能直接落盘（存下来是压缩流）
+            var encoded = response.Content.Headers.ContentEncoding.Count > 0;
+            var ticket = encoded ? null : this.blobStore.TryGetResumeTicket(request.Url);
 
             // 只有 206 且服务端从我们期望的位置开始，才允许追加；否则整体重写
             var append = false;
@@ -1089,7 +1098,8 @@ namespace CrawlerFramework.CrawlerDownloader
 
             try
             {
-                await using var source = await response.Content.ReadAsStreamAsync(cancellationToken);
+                await using var raw = await response.Content.ReadAsStreamAsync(cancellationToken);
+                await using var source = GetContentStream(response, raw);
                 await using var target = new FileStream(partPath, FileMode.Append, FileAccess.Write, FileShare.None, 81920, useAsync: true);
                 var buffer = ArrayPool<byte>.Shared.Rent(81920);
                 try

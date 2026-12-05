@@ -301,25 +301,37 @@ public partial class ContentExtractor : IContentExtractor, IPlugin
                 result.Data["Summary"] = text.Length > 200 ? string.Concat(text.AsSpan(0, 200), "...") : text;
             }
 
-            // 提取H1-H6标题
-            for (int i = 1; i <= 6; i++)
+            // 标题层级与段落数一次遍历统计：原来 h1~h6 各走一遍 XPath、p 再走一遍
+            var headings = new List<string>?[7];
+            var paragraphCount = 0;
+
+            foreach (var node in htmlDocument.DocumentNode.Descendants())
             {
-                var headingNodes = htmlDocument.DocumentNode.SelectNodes($"//h{i}");
-                if (headingNodes != null)
+                var name = node.Name;
+                if (name == "p")
                 {
-                    var headings = headingNodes.Select(h => h.InnerText.Trim()).ToList();
-                    if (headings.Count != 0)
-                    {
-                        result.Data[$"H{i}Headings"] = headings;
-                    }
+                    paragraphCount++;
+                    continue;
+                }
+
+                if (name.Length == 2 && name[0] == 'h' && name[1] >= '1' && name[1] <= '6')
+                {
+                    var level = name[1] - '0';
+                    (headings[level] ??= []).Add(node.InnerText.Trim());
                 }
             }
 
-            // 提取段落数量
-            var paragraphNodes = htmlDocument.DocumentNode.SelectNodes("//p");
-            if (paragraphNodes != null)
+            for (var level = 1; level <= 6; level++)
             {
-                result.Data["ParagraphCount"] = paragraphNodes.Count;
+                if (headings[level] is { Count: > 0 } list)
+                {
+                    result.Data[$"H{level}Headings"] = list;
+                }
+            }
+
+            if (paragraphCount > 0)
+            {
+                result.Data["ParagraphCount"] = paragraphCount;
             }
         }
         catch (Exception ex)

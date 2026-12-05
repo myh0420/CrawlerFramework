@@ -58,6 +58,11 @@ namespace  CrawlerFramework.CrawlerEntity.Models
         public string ErrorMessage { get; set; } = string.Empty;
 
         /// <summary>
+        /// Gets or sets a value indicating whether 本次抓取是否成功；老数据没有该字段时为 null.
+        /// </summary>
+        public bool? IsSuccess { get; set; }
+
+        /// <summary>
         /// Gets or sets 重试次数.
         /// </summary>
         public object? RetryCount { get; set; }

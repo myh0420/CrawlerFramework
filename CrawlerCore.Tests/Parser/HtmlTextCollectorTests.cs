@@ -82,4 +82,62 @@ public sealed class HtmlTextCollectorTests
         Assert.Contains("- 段落数量: 2", structure);
         Assert.Contains("- H1标题: 1个", structure);
     }
+
+    /// <summary>
+    /// 正文清洗要压掉多余空白与空行，但不能把段落黏成一行.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task ExtractMainContentAsync_CollapsesWhitespaceAndBlankLines()
+    {
+        var html = """
+            <html><body>
+            <article>
+              <p>第一段   有   多余空格</p>
+
+              <p>
+                第二段
+              </p>
+            </article>
+            </body></html>
+            """;
+
+        var document = new HtmlDocument();
+        document.LoadHtml(html);
+        using var helper = new AIAssistedHelper(NullLogger<AIAssistedHelper>.Instance);
+
+        var text = await helper.ExtractMainContentAsync(document, "https://a.test/1");
+
+        Assert.Contains("第一段 有 多余空格", text, StringComparison.Ordinal);
+        Assert.Contains("第二段", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("  ", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("\n\n", text, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 结构统计改成一次遍历后，标题分级与段落数仍要和逐级 XPath 的结果一致.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task ContentExtractor_CountsHeadingsAndParagraphs()
+    {
+        var html = """
+            <html><body>
+            <h1>一级</h1><h2>二级 A</h2><h2>二级 B</h2><h3>三级</h3>
+            <p>p1</p><p>p2</p><p>p3</p>
+            </body></html>
+            """;
+
+        var document = new HtmlDocument();
+        document.LoadHtml(html);
+        var extractor = new ContentExtractor();
+
+        var result = await extractor.ExtractAsync(document, new DownloadResult { Url = "https://a.test/1" });
+
+        Assert.Equal(3, result.Data["ParagraphCount"]);
+        Assert.Equal("一级", Assert.Single((List<string>)result.Data["H1Headings"]));
+        Assert.Equal(2, ((List<string>)result.Data["H2Headings"]).Count);
+        Assert.Single((List<string>)result.Data["H3Headings"]);
+        Assert.False(result.Data.ContainsKey("H4Headings"));
+    }
 }
