@@ -62,6 +62,14 @@ public class PriorityScheduler : IScheduler
     /// </summary>
     private const int DelayedRequeueSeconds = 2;
     /// <summary>
+    /// 域名并发许可已满时，默认延后多少毫秒重投
+    /// </summary>
+    private const int DomainGateRequeueMilliseconds = 200;
+    /// <summary>
+    /// 已占用的域名并发许可：许可键 → 域名
+    /// </summary>
+    private readonly ConcurrentDictionary<string, string> _domainPermits = new(StringComparer.Ordinal);
+    /// <summary>
     /// URL过滤规则
     /// </summary>
     private readonly IUrlFilter _urlFilter;
@@ -314,7 +322,7 @@ public class PriorityScheduler : IScheduler
             request.TaskId = GenerateTaskId(domain);
             request.QueuedAt = DateTime.UtcNow;
 
-            var accepted = this.EnqueueCore(request, normalizedUrl, canProcessNow);
+            var accepted = this.EnqueueCore(request, normalizedUrl, canProcessNow, delay: canProcessNow ? null : this.GetDomainCooldown(domain, requestType));
             if (!accepted)
             {
                 return false;
@@ -331,9 +339,9 @@ public class PriorityScheduler : IScheduler
             else
             {
                 _logger.LogDebug(
-                    "Domain {Domain} is cooling down, URL delayed {Seconds}s: {Url}, task ID: {TaskId}",
+                    "Domain {Domain} is cooling down, URL delayed {Ms}ms: {Url}, task ID: {TaskId}",
                     domain,
-                    DelayedRequeueSeconds,
+                    (int)Math.Ceiling(this.GetDomainCooldown(domain, requestType).TotalMilliseconds),
                     normalizedUrl,
                     request.TaskId);
             }
@@ -353,8 +361,10 @@ public class PriorityScheduler : IScheduler
     /// <param name="request">待入队的请求</param>
     /// <param name="normalizedUrl">标准化后的URL</param>
     /// <param name="immediate">true 立即入队；false 进入延后队列</param>
+    /// <param name="isRetry">是否由重试流程重新入队（重试不受去重校验限制）</param>
+    /// <param name="delay">延后多久再投；为空时用 <see cref="DelayedRequeueSeconds"/> 兜底</param>
     /// <returns>是否被接受入队</returns>
-    private bool EnqueueCore(CrawlRequest request, string normalizedUrl, bool immediate, bool isRetry = false)
+    private bool EnqueueCore(CrawlRequest request, string normalizedUrl, bool immediate, bool isRetry = false, TimeSpan? delay = null)
     {
         var priority = CalculatePriority(request);
 
@@ -373,7 +383,11 @@ public class PriorityScheduler : IScheduler
             }
             else
             {
-                var readyAt = DateTime.UtcNow.AddSeconds(DelayedRequeueSeconds);
+                var wait = delay.HasValue && delay.Value > TimeSpan.Zero
+                    ? delay.Value
+                    : TimeSpan.FromSeconds(DelayedRequeueSeconds);
+
+                var readyAt = DateTime.UtcNow.Add(wait);
                 _delayedQueue.Enqueue(request, readyAt.Ticks);
             }
 
@@ -384,6 +398,18 @@ public class PriorityScheduler : IScheduler
         {
             _queueLock.ExitWriteLock();
         }
+    }
+
+    /// <summary>
+    /// 取域名剩余冷却时间，取不到时退回固定的延后秒数
+    /// </summary>
+    /// <param name="domain">域名</param>
+    /// <param name="requestType">请求类型</param>
+    /// <returns>需要等待的时间</returns>
+    private TimeSpan GetDomainCooldown(string domain, string requestType)
+    {
+        var remaining = _delayManager.GetRemainingDelay(domain, requestType);
+        return remaining > TimeSpan.Zero ? remaining : TimeSpan.FromSeconds(DelayedRequeueSeconds);
     }
 
     /// <summary>
@@ -425,7 +451,11 @@ public class PriorityScheduler : IScheduler
                 request.QueuedAt = DateTime.UtcNow;
 
                 // 冷却中的域名不再丢弃，进入延后队列
-                if (this.EnqueueCore(request, normalizedUrl, canProcessDomain))
+                if (this.EnqueueCore(
+                    request,
+                    normalizedUrl,
+                    canProcessDomain,
+                    delay: canProcessDomain ? null : this.GetDomainCooldown(domain, requestType)))
                 {
                     addedCount++;
                 }
@@ -445,6 +475,11 @@ public class PriorityScheduler : IScheduler
     /// <returns>下一个待处理的爬取请求，如果队列为空则返回null</returns>
     public async Task<CrawlRequest?> GetNextAsync()
     {
+        // 一次调用最多扫过“进入本次调用时的队列长度”这么多条：
+        // 所有 URL 的域名都在冷却期或都顶到并发上限时，全被挡下就返回 null 让工作线程退避，
+        // 否则这里会变成死循环空转 CPU。
+        var scanBudget = 0;
+
         while (true)
         {
             CrawlRequest? request = null;
@@ -455,7 +490,12 @@ public class PriorityScheduler : IScheduler
                 // 先把已经到点的延后请求放回主队列
                 this.PromoteReadyDelayedRequests();
 
-                if (_priorityQueue.Count == 0)
+                if (scanBudget == 0)
+                {
+                    scanBudget = Math.Max(1, _priorityQueue.Count);
+                }
+
+                if (_priorityQueue.Count == 0 || scanBudget-- <= 0)
                 {
                     return null;
                 }
@@ -470,26 +510,111 @@ public class PriorityScheduler : IScheduler
                 _queueLock.ExitWriteLock();
             }
 
-            if (request != null)
+            if (request == null)
             {
-                try
-                {
-                    var domain = new Uri(request.Url).Host;
-                    string requestType = GetRequestType(request);
-                    await _delayManager.RecordAccessAsync(domain, requestType);
-                    request.StartedAt = DateTime.UtcNow;
-                    _urlStates[request.Url] = UrlState.Running;
-                    return request;
-                }
-                catch (UriFormatException ex)
-                {
-                    _logger.LogError(ex, "Invalid URL format when processing: {Url}", request.Url);
-                    _urlStates[request.Url] = UrlState.Failed;
-                    Interlocked.Increment(ref _errorCount);
-                    // 跳过无效URL，继续处理下一个
-                }
+                continue;
             }
+
+            string domain;
+
+            try
+            {
+                domain = new Uri(request.Url).Host;
+            }
+            catch (UriFormatException ex)
+            {
+                _logger.LogError(ex, "Invalid URL format when processing: {Url}", request.Url);
+                _urlStates[request.Url] = UrlState.Failed;
+                Interlocked.Increment(ref _errorCount);
+                // 跳过无效URL，继续处理下一个
+                continue;
+            }
+
+            var requestType = GetRequestType(request);
+
+            // 入队时的 CanProcessAsync 只用于把明显过早的 URL 放进延后队列；
+            // 真正的限速必须发生在出队后、发请求前，否则同一域名的多个 URL 会在入队时
+            // 同时判定“可以”，随后被多个工作线程并发打出去。
+            if (!await _delayManager.CanProcessAsync(domain, requestType))
+            {
+                var remaining = _delayManager.GetRemainingDelay(domain, requestType);
+                this.RequeueAfterDomainGate(request, remaining);
+                _logger.LogDebug(
+                    "Domain {Domain} still cooling down, URL delayed another {Ms}ms: {Url}",
+                    domain,
+                    (int)Math.Ceiling(remaining.TotalMilliseconds),
+                    request.Url);
+                continue;
+            }
+
+            // 每域名并发上限：许可在 CompleteAsync / FailAsync 里释放
+            if (!await _delayManager.TryAcquireConcurrencyPermitAsync(domain))
+            {
+                this.RequeueAfterDomainGate(request, TimeSpan.FromMilliseconds(DomainGateRequeueMilliseconds));
+                continue;
+            }
+
+            _domainPermits[PermitKey(request)] = domain;
+
+            await _delayManager.RecordAccessAsync(domain, requestType);
+            request.StartedAt = DateTime.UtcNow;
+            _urlStates[request.Url] = UrlState.Running;
+            return request;
         }
+    }
+
+    /// <summary>
+    /// 把被域名门控挡下的请求按剩余冷却时间投回延后队列
+    /// </summary>
+    /// <param name="request">被挡下的请求</param>
+    /// <param name="delay">需要等待的时间</param>
+    private void RequeueAfterDomainGate(CrawlRequest request, TimeSpan delay)
+    {
+        var wait = delay < TimeSpan.FromMilliseconds(20) ? TimeSpan.FromMilliseconds(20) : delay;
+        if (wait > TimeSpan.FromSeconds(10))
+        {
+            wait = TimeSpan.FromSeconds(10);
+        }
+
+        _queueLock.EnterWriteLock();
+        try
+        {
+            // 期间可能已被别处标记为终态，不再回队
+            if (_urlStates.TryGetValue(request.Url, out var state) &&
+                (state == UrlState.Done || state == UrlState.Failed))
+            {
+                return;
+            }
+
+            _delayedQueue.Enqueue(request, DateTime.UtcNow.Add(wait).Ticks);
+            _urlStates[request.Url] = UrlState.Queued;
+        }
+        finally
+        {
+            _queueLock.ExitWriteLock();
+        }
+    }
+
+    /// <summary>
+    /// 释放请求占用的域名并发许可
+    /// </summary>
+    /// <param name="request">已结束的请求</param>
+    private void ReleaseDomainPermit(CrawlRequest request)
+    {
+        if (_domainPermits.TryRemove(PermitKey(request), out var domain))
+        {
+            _delayManager.ReleaseConcurrencyPermit(domain);
+        }
+    }
+
+    /// <summary>
+    /// 并发许可的键：优先任务ID，缺失时退回请求ID
+    /// </summary>
+    /// <param name="request">爬取请求</param>
+    /// <returns>许可键</returns>
+    private static string PermitKey(CrawlRequest request)
+    {
+        return string.IsNullOrEmpty(request.TaskId) ? request.RequestId : request.TaskId;
     }
 
     /// <summary>
@@ -516,6 +641,7 @@ public class PriorityScheduler : IScheduler
             return Task.CompletedTask;
         }
 
+        this.ReleaseDomainPermit(request);
         _urlStates[request.Url] = UrlState.Done;
         Interlocked.Increment(ref _processedCount);
         _completionOrder.Enqueue(request.Url);
@@ -542,6 +668,9 @@ public class PriorityScheduler : IScheduler
         {
             return Task.FromResult(false);
         }
+
+        // 无论后续是重投还是进死信，本次占用的域名许可都必须先释放，否则该域名的并发槽会被永久占死
+        this.ReleaseDomainPermit(request);
 
         if (!retryable)
         {
@@ -770,6 +899,16 @@ public class PriorityScheduler : IScheduler
     {
         // 关闭前落一次全量快照，保证下次启动能跳过已完成的 URL
         await this.SaveSnapshotAsync();
+
+        // 停机时可能还有请求在飞、拿不到 Complete/Fail 回调；不释放这些域名许可，
+        // 同一个调度器复用（或引擎重启）时该域名的并发槽会一直被占着。
+        foreach (var permit in _domainPermits.ToArray())
+        {
+            if (_domainPermits.TryRemove(permit.Key, out var domain))
+            {
+                _delayManager.ReleaseConcurrencyPermit(domain);
+            }
+        }
 
         _logger.LogInformation("PriorityScheduler shutting down. Processed {Count} URLs.", ProcessedCount);
     }

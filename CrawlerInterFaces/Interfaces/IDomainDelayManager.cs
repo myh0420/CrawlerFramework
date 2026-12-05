@@ -26,6 +26,15 @@ namespace CrawlerFramework.CrawlerInterFaces.Interfaces
         Task RecordAccessAsync(string domain);
 
         /// <summary>
+        /// 距该域名下次可发请求还剩多久（冷却已结束返回 <see cref="TimeSpan.Zero"/>），
+        /// 供调度器把被挡下的请求精确投递到冷却结束时，而不是固定轮询。
+        /// </summary>
+        /// <param name="domain">域名</param>
+        /// <param name="requestType">请求类型</param>
+        /// <returns>剩余冷却时间</returns>
+        TimeSpan GetRemainingDelay(string domain, string requestType);
+
+        /// <summary>
         /// 记录域名和请求类型的访问时间
         /// </summary>
         Task RecordAccessAsync(string domain, string requestType);

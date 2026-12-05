@@ -101,7 +101,43 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
             // services.TryAddSingleton<IStorage, SimpleUrlFilter>();
             // 注册服务和组件
             services.TryAddSingleton<IUrlFilter, SimpleUrlFilter>();
-            services.TryAddSingleton<IDomainDelayManager, SimpleDomainDelayManager>();
+            services.TryAddSingleton<IDomainDelayManager>(sp =>
+            {
+                var manager = new SimpleDomainDelayManager();
+
+                // 默认 1 秒 / 5 并发是库层面的兜底值，实际以 crawlerConfig:Basic 为准：
+                // requestDelay 决定每域名最小请求间隔，perDomainMaxConcurrency 决定同域并发上限。
+                var configService = sp.GetService<IConfigService>();
+                if (configService == null)
+                {
+                    return manager;
+                }
+
+                static void Apply(SimpleDomainDelayManager target, AppCrawlerConfig config)
+                {
+                    var basic = config?.CrawlerConfig?.Basic;
+                    if (basic == null)
+                    {
+                        return;
+                    }
+
+                    target.Configure(basic.RequestDelay, basic.PerDomainMaxConcurrency);
+                }
+
+                try
+                {
+                    Apply(manager, configService.GetCurrentConfig());
+
+                    // 配置热更新后同步生效，不用重启进程
+                    configService.ConfigChanged += (_, e) => Apply(manager, e.NewConfig);
+                }
+                catch (Exception)
+                {
+                    // 配置读不出来时保留库默认值，限速照旧生效，不因为配置问题让爬虫起不来
+                }
+
+                return manager;
+            });
 
             // 注册内容提取器
             services.TryAddSingleton<IContentExtractor, LinkExtractor>();

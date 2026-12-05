@@ -36,6 +36,15 @@ namespace CrawlerFramework.CrawlerEntity.Configuration
         public TimeSpan RequestDelay { get; set; } = TimeSpan.FromMilliseconds(500);
 
         /// <summary>
+        /// Gets or sets 单个域名允许的最大并发请求数.
+        /// </summary>
+        /// <remarks>
+        /// MaxConcurrentTasks 是全局工作线程数；同一域名的并发由这个值单独限制，
+        /// 否则多线程会同时打同一个站，既容易触发风控，也不受 RequestDelay 约束。
+        /// </remarks>
+        public int PerDomainMaxConcurrency { get; set; } = 2;
+
+        /// <summary>
         /// Gets or sets 请求超时时间.
         /// </summary>
         public int TimeoutSeconds { get; set; } = 30;

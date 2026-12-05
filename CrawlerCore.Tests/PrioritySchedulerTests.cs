@@ -29,6 +29,14 @@ public class PrioritySchedulerTests
         _mockDomainDelayManager.Setup(d => d.CanProcessAsync(It.IsAny<string>(), It.IsAny<string>())).ReturnsAsync(true);
         _mockDomainDelayManager.Setup(d => d.RecordAccessAsync(It.IsAny<string>(), It.IsAny<string>())).Returns(Task.CompletedTask);
 
+        // 门控放行：默认 Moq 对 Task<bool> 返回 false，会让所有 URL 都被挡回延后队列
+        _mockDomainDelayManager
+            .Setup(d => d.TryAcquireConcurrencyPermitAsync(It.IsAny<string>()))
+            .ReturnsAsync(true);
+        _mockDomainDelayManager
+            .Setup(d => d.GetRemainingDelay(It.IsAny<string>(), It.IsAny<string>()))
+            .Returns(TimeSpan.Zero);
+
         // 初始化PriorityScheduler
         _priorityScheduler = new PriorityScheduler(
             _mockUrlFilter.Object,
@@ -512,5 +520,136 @@ public class PrioritySchedulerTests
         // 验证 - 应该返回有效URL
         Assert.NotNull(nextRequest);
         Assert.Equal(validRequest.Url, nextRequest.Url);
+    }
+
+    [Fact]
+    public async Task GetNextAsync_DomainCoolingDown_RequeuesAndServesAfterCooldown()
+    {
+        // 准备：域名仍在冷却期，第一次取不到，但 URL 不能丢
+        var cooling = true;
+        var delay = new Mock<IDomainDelayManager>();
+        delay.Setup(d => d.CanProcessAsync(It.IsAny<string>(), It.IsAny<string>())).ReturnsAsync(() => !cooling);
+        delay.Setup(d => d.GetRemainingDelay(It.IsAny<string>(), It.IsAny<string>()))
+            .Returns(() => cooling ? TimeSpan.FromMilliseconds(40) : TimeSpan.Zero);
+        delay.Setup(d => d.TryAcquireConcurrencyPermitAsync(It.IsAny<string>())).ReturnsAsync(true);
+        delay.Setup(d => d.RecordAccessAsync(It.IsAny<string>(), It.IsAny<string>())).Returns(Task.CompletedTask);
+
+        var scheduler = new PriorityScheduler(_mockUrlFilter.Object, delay.Object, _mockLogger.Object);
+        var request = new CrawlRequest { Url = "https://cooling.example.com/a", Priority = 10 };
+
+        Assert.True(await scheduler.AddUrlAsync(request));
+        Assert.Equal(1, scheduler.QueuedCount);
+
+        // 执行：冷却期内取不到请求
+        Assert.Null(await scheduler.GetNextAsync());
+
+        // URL 被投回延后队列，而不是被丢弃
+        Assert.Equal(1, scheduler.QueuedCount);
+
+        // 冷却结束后能正常取到，且真的发起了许可申请
+        cooling = false;
+        await Task.Delay(120);
+        var served = await scheduler.GetNextAsync();
+
+        Assert.NotNull(served);
+        Assert.Equal(request.Url, served.Url);
+        delay.Verify(d => d.TryAcquireConcurrencyPermitAsync("cooling.example.com"), Times.Once);
+    }
+
+    [Fact]
+    public async Task GetNextAsync_DomainConcurrencyFull_RequeuesInsteadOfOverloading()
+    {
+        // 准备：并发许可已满
+        var permitAvailable = false;
+        var delay = new Mock<IDomainDelayManager>();
+        delay.Setup(d => d.CanProcessAsync(It.IsAny<string>(), It.IsAny<string>())).ReturnsAsync(true);
+        delay.Setup(d => d.GetRemainingDelay(It.IsAny<string>(), It.IsAny<string>())).Returns(TimeSpan.Zero);
+        delay.Setup(d => d.TryAcquireConcurrencyPermitAsync(It.IsAny<string>())).ReturnsAsync(() => permitAvailable);
+        delay.Setup(d => d.RecordAccessAsync(It.IsAny<string>(), It.IsAny<string>())).Returns(Task.CompletedTask);
+
+        var scheduler = new PriorityScheduler(_mockUrlFilter.Object, delay.Object, _mockLogger.Object);
+        var request = new CrawlRequest { Url = "https://busy.example.com/a", Priority = 10 };
+        Assert.True(await scheduler.AddUrlAsync(request));
+
+        // 执行：拿不到许可时不发请求
+        Assert.Null(await scheduler.GetNextAsync());
+        Assert.Equal(1, scheduler.QueuedCount);
+
+        // 许可释放后能取到
+        permitAvailable = true;
+        await Task.Delay(400);
+        var served = await scheduler.GetNextAsync();
+
+        Assert.NotNull(served);
+        Assert.Equal(request.Url, served.Url);
+    }
+
+    [Fact]
+    public async Task CompleteAsync_ReleasesDomainConcurrencyPermit()
+    {
+        var delay = new Mock<IDomainDelayManager>();
+        delay.Setup(d => d.CanProcessAsync(It.IsAny<string>(), It.IsAny<string>())).ReturnsAsync(true);
+        delay.Setup(d => d.GetRemainingDelay(It.IsAny<string>(), It.IsAny<string>())).Returns(TimeSpan.Zero);
+        delay.Setup(d => d.TryAcquireConcurrencyPermitAsync(It.IsAny<string>())).ReturnsAsync(true);
+        delay.Setup(d => d.RecordAccessAsync(It.IsAny<string>(), It.IsAny<string>())).Returns(Task.CompletedTask);
+
+        var scheduler = new PriorityScheduler(_mockUrlFilter.Object, delay.Object, _mockLogger.Object);
+        var request = new CrawlRequest { Url = "https://release.example.com/a", Priority = 10 };
+        Assert.True(await scheduler.AddUrlAsync(request));
+
+        var served = await scheduler.GetNextAsync();
+        Assert.NotNull(served);
+
+        await scheduler.CompleteAsync(served!);
+
+        delay.Verify(d => d.ReleaseConcurrencyPermit("release.example.com"), Times.Once);
+    }
+
+    [Fact]
+    public async Task FailAsync_ReleasesDomainConcurrencyPermit()
+    {
+        var delay = new Mock<IDomainDelayManager>();
+        delay.Setup(d => d.CanProcessAsync(It.IsAny<string>(), It.IsAny<string>())).ReturnsAsync(true);
+        delay.Setup(d => d.GetRemainingDelay(It.IsAny<string>(), It.IsAny<string>())).Returns(TimeSpan.Zero);
+        delay.Setup(d => d.TryAcquireConcurrencyPermitAsync(It.IsAny<string>())).ReturnsAsync(true);
+        delay.Setup(d => d.RecordAccessAsync(It.IsAny<string>(), It.IsAny<string>())).Returns(Task.CompletedTask);
+
+        var scheduler = new PriorityScheduler(_mockUrlFilter.Object, delay.Object, _mockLogger.Object);
+        var request = new CrawlRequest
+        {
+            Url = "https://fail-release.example.com/a",
+            Priority = 10,
+            MaxRetries = 3,
+        };
+        Assert.True(await scheduler.AddUrlAsync(request));
+
+        var served = await scheduler.GetNextAsync();
+        Assert.NotNull(served);
+
+        await scheduler.FailAsync(served!, "boom");
+
+        delay.Verify(d => d.ReleaseConcurrencyPermit("fail-release.example.com"), Times.Once);
+    }
+
+    [Fact]
+    public async Task ShutdownAsync_ReleasesOutstandingDomainPermits()
+    {
+        var delay = new Mock<IDomainDelayManager>();
+        delay.Setup(d => d.CanProcessAsync(It.IsAny<string>(), It.IsAny<string>())).ReturnsAsync(true);
+        delay.Setup(d => d.GetRemainingDelay(It.IsAny<string>(), It.IsAny<string>())).Returns(TimeSpan.Zero);
+        delay.Setup(d => d.TryAcquireConcurrencyPermitAsync(It.IsAny<string>())).ReturnsAsync(true);
+        delay.Setup(d => d.RecordAccessAsync(It.IsAny<string>(), It.IsAny<string>())).Returns(Task.CompletedTask);
+
+        var scheduler = new PriorityScheduler(_mockUrlFilter.Object, delay.Object, _mockLogger.Object);
+        var request = new CrawlRequest { Url = "https://shutdown.example.com/a", Priority = 10 };
+        Assert.True(await scheduler.AddUrlAsync(request));
+
+        var served = await scheduler.GetNextAsync();
+        Assert.NotNull(served);
+
+        // 请求在飞、没有 Complete/Fail 回调就停机：许可必须被释放，否则该域名下次永远拿不到槽位
+        await scheduler.ShutdownAsync();
+
+        delay.Verify(d => d.ReleaseConcurrencyPermit("shutdown.example.com"), Times.Once);
     }
 }

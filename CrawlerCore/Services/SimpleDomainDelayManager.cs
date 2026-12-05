@@ -30,9 +30,9 @@ namespace  CrawlerFramework.CrawlerCore.Services
         private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, TimeSpan>> domainRequestTypeDelays = [];
 
         /// <summary>
-        /// 默认延迟时间.
+        /// 默认延迟时间，可由 <see cref="Configure"/> 按配置覆盖.
         /// </summary>
-        private readonly TimeSpan defaultDelay = TimeSpan.FromMilliseconds(1000);
+        private TimeSpan defaultDelay = TimeSpan.FromMilliseconds(1000);
 
         /// <summary>
         /// 最小延迟时间.
@@ -70,9 +70,37 @@ namespace  CrawlerFramework.CrawlerCore.Services
         private readonly ConcurrentDictionary<string, object> concurrencyLocks = [];
 
         /// <summary>
-        /// 默认最大并发数.
+        /// 默认最大并发数，可由 <see cref="Configure"/> 按配置覆盖.
         /// </summary>
-        private readonly int defaultMaxConcurrency = 5;
+        private int defaultMaxConcurrency = 5;
+
+        /// <summary>
+        /// 用配置值覆盖默认延迟与默认每域名并发数；未配置的域名都走这两个默认值.
+        /// </summary>
+        /// <param name="delay">默认请求间隔，小于等于 0 时退回 1 秒.</param>
+        /// <param name="maxConcurrency">默认每域名并发上限，小于等于 0 时退回 1.</param>
+        public void Configure(TimeSpan delay, int maxConcurrency)
+        {
+            this.defaultDelay = delay > TimeSpan.Zero ? this.ClampDelay(delay) : TimeSpan.FromSeconds(1);
+            this.defaultMaxConcurrency = maxConcurrency > 0 ? maxConcurrency : 1;
+        }
+
+        /// <summary>
+        /// 距该域名下次可发请求还剩多久，冷却已结束返回 <see cref="TimeSpan.Zero"/>.
+        /// </summary>
+        /// <param name="domain">域名.</param>
+        /// <param name="requestType">请求类型.</param>
+        /// <returns>剩余冷却时间.</returns>
+        public TimeSpan GetRemainingDelay(string domain, string requestType)
+        {
+            if (!this.lastAccessTimes.TryGetValue(domain, out var lastAccess))
+            {
+                return TimeSpan.Zero;
+            }
+
+            var remaining = lastAccess + this.GetDelayForRequestType(domain, requestType) - DateTime.UtcNow;
+            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+        }
 
         /// <summary>
         /// 检查是否可以处理指定域名的请求.
