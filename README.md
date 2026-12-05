@@ -21,7 +21,7 @@ CrawlerFramework/
 - 🚀 **高性能**：异步并发处理，连接复用，内存优化，编译时正则表达式
 - 🛡️ **可靠性**：完善的错误处理、重试机制、遵守robots.txt
 - 🔧 **可配置**：灵活的配置系统、可插拔组件
-- 📊 **监控**：（部分实现）基础架构搭建，Web界面框架（开发中）
+- 📊 **监控**：Web 界面可看实时状态、错误统计与错误分布、最近 URL 与失败记录，支持启停/加种子/导出；数据全部来自当前存储后端
 - 🔌 **可扩展**：模块化设计，易于扩展新功能
 - 📝 **内容解析**：支持HTML、纯文本、JSON等多种内容类型，安全的HTML文档处理
 - ⏱️ **域名请求节流**：基于域名的动态延迟调整，支持请求类型感知节流
@@ -128,7 +128,7 @@ class Program
 
 ### 配置系统特性
 - **JSON配置文件**：所有配置都存储在 appsettings.json 中
-- **Web配置界面**：（部分实现）基础界面框架，配置热重载功能
+- **Web配置界面**：`/Config` 可查看当前配置、校验、保存、重置与重新加载（写操作仅限本机）
 - **配置验证**：实时验证配置的有效性
 - **配置热重载**：支持配置文件变化自动重载
 - **默认值管理**：提供合理的默认配置
@@ -136,10 +136,10 @@ class Program
 
 ### 配置使用方式
 - **启动应用**：应用会自动加载 appsettings.json 配置文件
-- **访问配置界面**：基础界面框架已搭建，完整功能正在开发中
-- **修改配置**：目前需手动编辑配置文件
-- **保存配置**：配置文件变更会自动重载
-- **验证配置**：实时验证配置的有效性
+- **访问配置界面**：`http://<host>:<port>/Config`
+- **修改配置**：界面上改并保存，或直接编辑 appsettings.json
+- **保存配置**：界面保存会写回文件；文件被外部修改时由配置监听触发重载
+- **验证配置**：`POST /api/config/validate`，或界面上点校验
 
 ### 配置文件位置
 - **控制台应用**：CrawlerConsole/appsettings.json
@@ -386,17 +386,16 @@ userAgentService.AddUserAgent("MyCustomBot/1.0 (+http://mybot.com)");
 
 ### 4.6 数据导出功能
 
-**注**：数据导出功能目前处于开发阶段，基础接口已定义，完整功能正在实现中。
+**注**：数据导出已可用，支持 JSON / CSV / Excel，按扩展名选 `JsonExporter` / `CsvExporter` / `ExcelExporter`；监控站通过 `POST /api/Export/urls` 下载，也可以直接调服务：
 
 ```csharp
-// 数据导出示例（计划实现）
-var storage = new FileSystemStorage("crawler_data", logger);
-await storage.InitializeAsync();
+// 直接调导出服务
+var service = new DataExportService();
+var results = await storage.GetByDomainAsync("example.com", 1000);
+await service.ExportAsync(results, "out/example.xlsx");   // .json / .csv / .xlsx 由扩展名决定
 
-// 获取爬取的数据
-var results = await storage.GetByDomainAsync("example.com", 100);
-
-// 导出功能正在开发中
+// 走 HTTP（domain 留空则导出最近记录）
+// POST /api/Export/urls?format=csv&limit=1000
 ```
 
 ### 4.7 监控和健康检查
@@ -742,7 +741,7 @@ setx CRAWLER_DATA_DIR "D:\crawler-data"
 
 文件按内容 SHA-256 命名（`blobs/ab/abcdef….bin`），相同内容只写一次；未下完的分片在 `blobs/.partial/`，下次请求自动带 `Range` + `If-Range` 续传。读取时用 `ContentBlobStore.ReadAllBytesAsync(relativePath)`，这个类同时校验路径不会越出 `blobs/` 根目录。
 
-MySQL / SQLite 新增了 `ContentFile`、`ContentSha256`、`ContentLength`、`IsTruncated` 四列，初始化时会自动给旧库补列，不需要手工迁移。
+MySQL / SQLite 新增了 `ContentFile`、`ContentSha256`、`ContentLength`、`IsTruncated` 四列，初始化时会自动给旧库补列，不需要手工迁移。文件后端的结果 JSON 里也补了 `isSuccess` 与 `errorMessage`——此前不落盘，读回来成功记录会被当成失败统计。
 
 **注意**：删记录不会删 blob 文件（内容寻址下同一个文件可能被多条记录引用）。需要清理时用 `blob-gc` 按"库里已无引用的路径"离线删除，不要按单条记录删。
 
@@ -909,56 +908,93 @@ dotnet test --filter FullyQualifiedName~HeadlessBrowserSmokeTests
 
 ## 8. Web监控界面
 
-**注**：Web监控界面已实现基本功能，包括实时状态监控、爬虫控制和数据可视化。
+CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
 
-### 8.1 启动监控服务（已实现）
+### 8.1 启动
 
-```csharp
-// Program.cs for Web Monitor (已实现)
-var builder = WebApplication.CreateBuilder(args);
-
-builder.Services.AddControllersWithViews();
-builder.Services.AddSignalR();
-
-// 配置爬虫服务
-builder.Services.AddAdvancedCrawler()
-                .AddCrawlerHttpClient()
-                .AddFileSystemStorage("crawler_data")
-                .AddCrawlerDownloader()
-                .AddCrawlerParser()
-                .AddCrawlerScheduler();
-
-var app = builder.Build();
-
-app.UseStaticFiles();
-app.UseRouting();
-
-app.MapControllerRoute(
-    name: "default",
-    pattern: "{controller=Home}/{action=Index}/{id?}");
-
-app.MapHub<CrawlerHub>("/crawlerHub");
-
-app.Run();
+```powershell
+# 工作目录必须是 exe 所在目录：appsettings.json、wwwroot 都在这里
+cd CrawlerMonitor\bin\Debug\net9.0\win-x64
+.\CrawlerMonitor.exe --urls http://127.0.0.1:5199
 ```
 
-### 7.2 监控界面功能（已实现）
+不传 `--urls` 时用 Kestrel 默认的 `http://localhost:5000`。项目是 `SelfContained + PublishSingleFile`，产物在 `bin\Debug\net9.0\win-x64\`，不是 `bin\Debug\net9.0\`；旧目录里的 dll 是历史产物，跑错会看到早已修掉的行号。
 
-访问 `http://localhost:5000` 将可以看到：
+### 8.2 存储由配置决定
 
-- **实时状态**：爬虫运行状态、内存使用、运行时间
-- **性能图表**：内存使用、URL处理数量、处理时间
-- **活动日志**：实时显示爬虫活动
-- **URL列表**：已爬取的URL详情
-- **控制面板**：启动、停止、暂停、恢复爬虫
+`Program.cs` 按 `appsettings.json` 的 `crawlerConfig:Storage` 注册存储，不再固定用默认目录：
 
-## 8. 部署和运维
+| `Storage.type` | 读取的字段 | 说明 |
+|---|---|---|
+| `FileSystem`（默认） | `fileSystemPath` | 相对路径按内容根目录解析；留空则用 `CrawlerDefaults.FileSystemDirectory` |
+| `SQLite` | `databaseConnection` | 允许写 `Data Source=crawler.db`，会自动取路径 |
+| `MySQL` | `databaseConnection` | 连接串原样传给 `MySQLStorage` |
+| `MongoDB` / `Mongo` | `databaseConnection` | 支持 `mongodb://host/db` 指定库名 |
 
-### 8.1 Docker部署
+改完配置需要重启进程；运行期改 `appsettings.json` 只会触发配置监听重载，不会重建存储连接。
+
+### 8.3 页面
+
+| 路径 | 内容 |
+|---|---|
+| `/` | 状态灯、运行时长、内存与 URL 数曲线、活动日志、最近 URL 表 |
+| `/Home/ErrorStats` | 错误总数/分类/错误率、错误类型饼图、最近失败记录 |
+| `/Config` | 当前配置查看、校验、保存、重置（`/Home/Config` 会 302 到这里） |
+
+前端依赖（Chart.js、SignalR 客户端）都在 `wwwroot/lib` 下本地提供，不依赖 CDN，内网和断网环境一样能打开。
+
+### 8.4 REST 接口
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /api/Monitor/status` | 运行状态、已处理总数、进程内存、线程数 |
+| `GET /api/Monitor/statistics?domain=` | 总数、最近 10 条（不传 domain 时取全库最近）、内存占用 |
+| `GET /api/Monitor/urls?page=1&pageSize=50` | 真分页：`offset/limit` 下推到存储，返回 `total` 与 `totalPages`；`pageSize` 限制 1–500 |
+| `GET /api/Monitor/errors/statistics` | 错误总数与分类计数、错误率 |
+| `GET /api/Monitor/errors/distribution` | 按错误类型聚合的分布与占比 |
+| `GET /api/Monitor/errors/recent?count=20` | 最近失败记录（`onlyFailures` 下推到查询，不在内存里筛） |
+| `POST /api/Export/urls?format=csv&domain=&limit=1000` | 导出 json/csv/xlsx；`domain` 留空导出最近记录；临时目录用完即删 |
+| `POST /api/Monitor/control/start\|stop` | 启动/停止 |
+| `POST /api/Monitor/control/add-seeds` | 追加种子 URL |
+| `DELETE /api/Monitor/urls/{url}` | 删除单条结果 |
+| `GET/POST /api/config`、`POST /api/config/reset\|reload\|validate` | 配置读写 |
+
+错误分类口径统一在 `ErrorClassifier`：状态码 `0` → `Network`，`403/429` → `AntiBot`，`408/504` → `Timeout`，其余 `>=400` → `Http`，有错误消息 → `Parse`，都不是 → `Unknown`。MySQL/SQLite 用 `COUNT(*)` + `GROUP BY StatusCode` 下推聚合，Mongo 用聚合管道，文件后端遍历结果 JSON 现算。
+
+### 8.5 SignalR 事件
+
+Hub 地址 `/crawlerHub`。事件订阅只发生一次（单例 `CrawlerEventBroadcaster`），不会随客户端连接数增长。
+
+服务端 → 客户端：
+
+| 事件 | 字段 |
+|---|---|
+| `StatusChanged` | `previousStatus`、`status`、`isRunning`、`message`、`timestamp` |
+| `CrawlCompleted` | `url`、`depth`、`contentType`、`contentLength`、`discoveredUrlCount`、`timestamp` |
+| `CrawlError` | `url`、`depth`、`errorType`、`errorMessage`、`timestamp` |
+| `UrlDiscovered` | `sourceUrl`、`discoveredUrlCount`、`addedUrls`、`timestamp` |
+| `CurrentStatus` | `status`、`isRunning`、`uptime`（分钟）、`jobId`、`statistics`、`crawlState` |
+| `ControlResult` | `success`、`message` |
+
+客户端 → 服务端：`RequestCurrentStatus()`、`ControlCrawler(action)`，`action` 取 `start|stop|pause|resume`。
+
+`CrawlError` 只发错误类型与消息，不发异常堆栈。
+
+### 8.6 安全边界
+
+- 读接口对外开放（同一台机器或内网可直接访问页面）。
+- 写操作——启停爬虫、加种子、删记录、改/重置/重载配置——加了 `LoopbackOnly` 过滤器，非回环来源一律 `403`。需要远程管理请在前面挂带鉴权的反向代理。
+- `/Views` 不再作为静态目录暴露（此前 `.cshtml` 与 `.cs` 源码可直接下载）。
+- `/debug-routes` 默认不注册，只有设置 `CRAWLER_DEBUG_ROUTES=1` 才启用。
+- 仍没有登录体系，这是当前明确的设计边界，不是遗漏。
+
+## 9. 部署和运维
+
+### 9.1 Docker部署
 
 Docker部署功能将在未来版本中提供。
 
-### 8.2 生产环境配置
+### 9.2 生产环境配置
 
 ```json
 // appsettings.Production.json
@@ -970,19 +1006,26 @@ Docker部署功能将在未来版本中提供。
       "System": "Warning"
     }
   },
-  "CrawlerConfig": {
-    "MaxConcurrentTasks": 10,
-    "MaxDepth": 3,
-    "RequestDelay": "00:00:01",
-    "StorageType": "SQLite",
-    "ConnectionString": "Data Source=/data/crawler.db"
+  "crawlerConfig": {
+    "Basic": {
+      "maxConcurrentTasks": 10,
+      "maxDepth": 3,
+      "requestDelay": "00:00:01",
+      "timeoutSeconds": 30
+    },
+    "Storage": {
+      "type": "SQLite",
+      "databaseConnection": "Data Source=/data/crawler.db"
+    }
   }
 }
 ```
 
-## 9. 故障排除
+键名就是 `crawlerConfig`（大小写不敏感），存储字段是 `Storage.type` + `Storage.databaseConnection` / `Storage.fileSystemPath`，见 8.2。
 
-### 9.1 常见问题解决
+## 10. 故障排除
+
+### 10.1 常见问题解决
 
 1. **内存泄漏**
    ```csharp
@@ -1008,7 +1051,7 @@ Docker部署功能将在未来版本中提供。
    config.RequestDelay = TimeSpan.FromSeconds(2);
    ```
 
-### 9.2 日志配置
+### 10.2 日志配置
 
 ```csharp
 // 详细日志配置
@@ -1021,7 +1064,7 @@ services.AddLogging(builder =>
 });
 ```
 
-## 10. 性能优化建议
+## 11. 性能优化建议
 
 1. **连接池优化**
    ```csharp
