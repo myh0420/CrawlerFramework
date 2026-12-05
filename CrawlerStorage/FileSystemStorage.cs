@@ -765,8 +765,8 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                 ExtractedData = result.ParseResult?.ExtractedData,
                 Links = result.ParseResult?.Links,
                 // 标题、正文、图片此前没有落盘，读回来全是空值
-                Title = result.ParseResult?.Title,
-                TextContent = result.ParseResult?.TextContent,
+                Title = result.ParseResult?.Title ?? string.Empty,
+                TextContent = result.ParseResult?.TextContent ?? string.Empty,
                 Images = result.ParseResult?.Images,
             },
         };

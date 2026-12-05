@@ -105,7 +105,25 @@ public class HeadlessFallbackDownloader : IDownloader
         }
 
         this.logger.LogWarning("Headless fallback failed, returning original HTTP result: {Url}", request.Url);
-        return httpResult ?? rendered;
+
+        if (httpResult != null)
+        {
+            return httpResult;
+        }
+
+        if (rendered != null)
+        {
+            return rendered;
+        }
+
+        // 两条路径都没拿到结果时也必须返回确定对象：调用方拿 null 会直接空引用，
+        // 这里显式给一个失败结果，让上层按普通下载失败处理（可重试、可统计）。
+        return new DownloadResult
+        {
+            Url = request.Url,
+            IsSuccess = false,
+            ErrorMessage = "headless fallback returned no result",
+        };
     }
 
     /// <inheritdoc/>
