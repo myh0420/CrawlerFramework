@@ -743,6 +743,10 @@ MySQL / SQLite 新增了 `ContentFile`、`ContentSha256`、`ContentLength`、`Is
 
 **注意**：删记录不会删 blob 文件（内容寻址下同一个文件可能被多条记录引用）。需要清理时按"库里已无引用的 sha"离线删除，不要按单条记录删。
 
+两种回收：`blobs/.partial/` 里超过 24 小时没动的分片会在 `InitializeAsync` 时自动删除（`PartialRetention` 可调）；正式 blob 不做自动回收。
+
+正文读取带**空闲超时**（`Timeout`，默认 30 秒无新字节即失败并保留分片）。`ResponseHeadersRead` 模式下 `HttpClient.Timeout` 只约束到响应头，卡住的正文靠这个机制兜底，否则连接会一直占着并发名额。
+
 示例程序 `CrawlerConsole` 还读取以下环境变量：
 
 | 变量 | 作用 |
