@@ -116,6 +116,21 @@ public sealed class FileSystemStorageTests : IAsyncLifetime
         Assert.Contains("example.com", stats.DomainStats.Keys);
     }
 
+    [Fact]
+    public async Task GetReferencedContentFilesAsync_ReturnsOnlyRecordedBlobPaths()
+    {
+        var withBlob = BuildResult("https://example.com/blob");
+        withBlob.DownloadResult.ContentFile = "ab/abcdef.html";
+        var inlineOnly = BuildResult("https://example.com/inline");
+        inlineOnly.DownloadResult.ContentFile = string.Empty;
+
+        await this.storage.BatchSaveAsync([withBlob, inlineOnly]);
+
+        var referenced = await this.storage.GetReferencedContentFilesAsync();
+
+        Assert.Equal(["ab/abcdef.html"], referenced);
+    }
+
     private int CountContentFiles()
     {
         var dir = Path.Combine(this.root, "content");

@@ -736,14 +736,29 @@ setx CRAWLER_DATA_DIR "D:\crawler-data"
 | 文本类，1MB ～ `MaxContentBytes`（默认 8MB） | 字节落盘，`Content` 照常交给解析器，`ContentFile` 指向文件 |
 | 文本类 > `MaxContentBytes` | 读到上限即停，`IsTruncated = true` |
 | 二进制（图片/PDF/压缩包等） | 流式落盘，不占内存；支持 `Range` 断点续传 |
+| 任意类型 > `MaxFileBytes`（默认 64MB） | 二进制直接按 413 失败并丢弃分片；文本类退化为按上限截断 |
+
+`MaxFileBytes` 挡的是"内容合法但大到没意义"的响应（视频、镜像、超大压缩包）。它不重试：同样的 URL 再下一次还是那么大。服务端给了 `Content-Length` 就连接收都不接，直接判 413；没有长度的流式响应边写边数，越界立刻删分片——否则下次续传会从同一个超限位置继续，永远失败。
 
 文件按内容 SHA-256 命名（`blobs/ab/abcdef….bin`），相同内容只写一次；未下完的分片在 `blobs/.partial/`，下次请求自动带 `Range` + `If-Range` 续传。读取时用 `ContentBlobStore.ReadAllBytesAsync(relativePath)`，这个类同时校验路径不会越出 `blobs/` 根目录。
 
 MySQL / SQLite 新增了 `ContentFile`、`ContentSha256`、`ContentLength`、`IsTruncated` 四列，初始化时会自动给旧库补列，不需要手工迁移。
 
-**注意**：删记录不会删 blob 文件（内容寻址下同一个文件可能被多条记录引用）。需要清理时按"库里已无引用的 sha"离线删除，不要按单条记录删。
+**注意**：删记录不会删 blob 文件（内容寻址下同一个文件可能被多条记录引用）。需要清理时用 `blob-gc` 按"库里已无引用的路径"离线删除，不要按单条记录删。
 
-两种回收：`blobs/.partial/` 里超过 24 小时没动的分片会在 `InitializeAsync` 时自动删除（`PartialRetention` 可调）；正式 blob 不做自动回收。
+两种回收：`blobs/.partial/` 里超过 24 小时没动的分片会在 `InitializeAsync` 时自动删除（`PartialRetention` 可调）；正式 blob 由下面的 `blob-gc` 按引用回收。
+
+```bash
+# 先看会删多少，不落刀
+CrawlerConsole blob-gc --dry-run
+
+# 确认无误后执行（存储后端沿用 CRAWLER_STORAGE 等环境变量）
+CrawlerConsole blob-gc
+```
+
+`blob-gc` 会向当前存储后端要一份"被记录引用过的 `ContentFile` 集合"（MySQL/SQLite 走 `SELECT DISTINCT`，Mongo 只投影 `downloadResult.contentFile`，文件后端读每条结果 JSON），和磁盘上的 blob 做差集，只删差集里的文件，并顺手清掉空的分片目录。
+
+安全阀：如果**一条引用都没读到**（通常是连错了库或选错了后端），命令默认中止并返回退出码 2，不会把 blobs 目录清空；确认真要清空时才加 `--force`。`--storage <name>` 和 `--blob-dir <path>` 可临时覆盖后端与目录。GC 只应在本进程没有爬取任务时执行。
 
 正文读取带**空闲超时**（`Timeout`，默认 30 秒无新字节即失败并保留分片）。`ResponseHeadersRead` 模式下 `HttpClient.Timeout` 只约束到响应头，卡住的正文靠这个机制兜底，否则连接会一直占着并发名额。
 

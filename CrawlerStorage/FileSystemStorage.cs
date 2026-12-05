@@ -157,6 +157,37 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
     }
 
     /// <summary>
+    /// 异步列出所有被记录引用过的内容块路径（供 blob 垃圾回收比对）.
+    /// </summary>
+    /// <returns>去重后的相对路径集合.</returns>
+    public async Task<IReadOnlyCollection<string>> GetReferencedContentFilesAsync()
+    {
+        var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // 文件后端的“引用”就在每条结果 JSON 里，逐个读 metadata 汇总即可
+        var files = Directory.GetFiles(this.contentDirectory, "*.json", SearchOption.AllDirectories);
+        foreach (var file in files)
+        {
+            try
+            {
+                var content = await File.ReadAllTextAsync(file);
+                var result = this.DeserializeCrawlResult(content);
+                var contentFile = result?.DownloadResult?.ContentFile;
+                if (!string.IsNullOrEmpty(contentFile))
+                {
+                    referenced.Add(contentFile);
+                }
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogWarning(ex, "Failed to read content file {File}", file);
+            }
+        }
+
+        return referenced;
+    }
+
+    /// <summary>
     /// 获取指定URL的爬取结果.
     /// </summary>
     /// <param name="url">URL.</param>

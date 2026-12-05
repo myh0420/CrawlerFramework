@@ -247,6 +247,33 @@ public sealed class MongoStorageTests
     }
 
     [Fact]
+    public async Task GetReferencedContentFilesAsync_ReturnsDistinctPaths()
+    {
+        var connectionString = ConnectionString;
+        if (string.IsNullOrEmpty(connectionString))
+        {
+            return;
+        }
+
+        using var storage = new MongoDBStorage(connectionString, null);
+        await storage.InitializeAsync();
+        await storage.ClearAllAsync();
+
+        var first = BuildResult("https://example.com/mongo/gc/1");
+        first.DownloadResult.ContentFile = "bb/bbb.bin";
+        var second = BuildResult("https://example.com/mongo/gc/2");
+        second.DownloadResult.ContentFile = "bb/bbb.bin";
+        var inline = BuildResult("https://example.com/mongo/gc/3");
+        inline.DownloadResult.ContentFile = string.Empty;
+
+        await storage.BatchSaveAsync([first, second, inline]);
+
+        var referenced = await storage.GetReferencedContentFilesAsync();
+
+        Assert.Equal(["bb/bbb.bin"], referenced);
+    }
+
+    [Fact]
     public async Task BackupAsync_ExportsJsonlAndManifest()
     {
         var connectionString = ConnectionString;

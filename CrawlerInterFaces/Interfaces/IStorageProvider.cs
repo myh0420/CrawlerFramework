@@ -77,6 +77,12 @@ public interface IStorageProvider : ICrawlerComponent
     /// <param name="backupPath">备份路径.</param>
     /// <returns>已完成任务.</returns>
     Task BackupAsync(string backupPath);
+
+    /// <summary>
+    /// 异步列出所有被记录引用过的内容块路径（供 blob 垃圾回收比对）.
+    /// </summary>
+    /// <returns>去重后的相对路径集合，空路径不返回.</returns>
+    Task<IReadOnlyCollection<string>> GetReferencedContentFilesAsync();
 }
 
 /// <summary>

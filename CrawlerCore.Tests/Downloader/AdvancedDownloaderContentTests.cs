@@ -163,6 +163,59 @@ public sealed class AdvancedDownloaderContentTests : IDisposable
         Assert.InRange(new FileInfo(partialPath).Length, 1, 400_000);
     }
 
+    [Fact]
+    public async Task BinaryResponse_DeclaredOverMaxFileBytes_FailsFastWithoutPartial()
+    {
+        var body = new byte[300_000];
+        Random.Shared.NextBytes(body);
+        await using var server = new MiniHttpServer(body, "application/octet-stream");
+        var downloader = this.CreateDownloader();
+        downloader.MaxFileBytes = 100_000;
+
+        var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal(413, result.StatusCode);
+        Assert.False(File.Exists(downloader.BlobStore.GetPartialFilePath(server.Url)), "确定性失败不该留下分片");
+        Assert.Empty(Directory.GetFiles(Path.Combine(this.blobRoot), "*.bin", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task BinaryResponse_StreamedOverMaxFileBytes_AbortsAndDropsPartial()
+    {
+        // 不带 Content-Length：只能边写边数，验证流式路径上的上限也生效
+        var body = new byte[300_000];
+        Random.Shared.NextBytes(body);
+        await using var server = new MiniHttpServer(body, "application/octet-stream")
+        {
+            OmitContentLength = true,
+        };
+        var downloader = this.CreateDownloader();
+        downloader.MaxFileBytes = 100_000;
+
+        var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal(413, result.StatusCode);
+        Assert.False(File.Exists(downloader.BlobStore.GetPartialFilePath(server.Url)), "越界后分片必须丢弃，否则续传永远失败");
+    }
+
+    [Fact]
+    public async Task TextResponse_OverMaxFileBytes_TruncatesAtFileCap()
+    {
+        var body = Encoding.UTF8.GetBytes(new string('d', 120_000));
+        await using var server = new MiniHttpServer(body, "text/html");
+        var downloader = this.CreateDownloader();
+        downloader.MaxContentBytes = 8L * 1024 * 1024;
+        downloader.MaxFileBytes = 60_000;
+
+        var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+
+        Assert.True(result.IsSuccess);
+        Assert.True(result.IsTruncated);
+        Assert.Equal(60_000, result.ContentLength);
+    }
+
     private AdvancedDownloader CreateDownloader(TimeSpan? timeout = null)
     {
         var config = new AdvancedCrawlConfiguration
@@ -231,6 +284,11 @@ internal sealed class MiniHttpServer : IAsyncDisposable
     /// Gets or sets 卡住的时长。
     /// </summary>
     public TimeSpan StallDelay { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// Gets or sets a value indicating whether 响应头不带 Content-Length（靠连接关闭定界）.
+    /// </summary>
+    public bool OmitContentLength { get; set; }
 
     public IReadOnlyList<string> Requests
     {
@@ -329,7 +387,12 @@ internal sealed class MiniHttpServer : IAsyncDisposable
                     headerBuilder.Append($"Content-Range: bytes {start}-{this.body.Length - 1}/{this.body.Length}\r\n");
                 }
 
-                headerBuilder.Append($"Content-Length: {slice.Length}\r\n");
+                // 不报长度：模拟 chunked/闭合定界的响应，客户端只能边收边数
+                if (!this.OmitContentLength)
+                {
+                    headerBuilder.Append($"Content-Length: {slice.Length}\r\n");
+                }
+
                 headerBuilder.Append("Connection: close\r\n\r\n");
 
                 var headerBytes = Encoding.ASCII.GetBytes(headerBuilder.ToString());

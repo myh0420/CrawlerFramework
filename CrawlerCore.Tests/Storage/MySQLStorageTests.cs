@@ -166,6 +166,33 @@ public sealed class MySQLStorageTests
     }
 
     [Fact]
+    public async Task GetReferencedContentFilesAsync_ReturnsDistinctPaths()
+    {
+        var connectionString = ConnectionString;
+        if (string.IsNullOrEmpty(connectionString))
+        {
+            return;
+        }
+
+        using var storage = new MySQLStorage(connectionString, null);
+        await storage.InitializeAsync();
+        await storage.ClearAllAsync();
+
+        var first = BuildResult("https://example.com/mysql/gc/1");
+        first.DownloadResult.ContentFile = "aa/aaa.bin";
+        var second = BuildResult("https://example.com/mysql/gc/2");
+        second.DownloadResult.ContentFile = "aa/aaa.bin"; // 同内容去重，两条记录指向同一个块
+        var inline = BuildResult("https://example.com/mysql/gc/3");
+        inline.DownloadResult.ContentFile = string.Empty;
+
+        await storage.BatchSaveAsync([first, second, inline]);
+
+        var referenced = await storage.GetReferencedContentFilesAsync();
+
+        Assert.Equal(["aa/aaa.bin"], referenced);
+    }
+
+    [Fact]
     public async Task BackupAsync_ExportsEveryTableAndManifest()
     {
         var connectionString = ConnectionString;

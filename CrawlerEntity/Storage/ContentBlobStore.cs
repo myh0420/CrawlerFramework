@@ -274,6 +274,52 @@ public sealed class ContentBlobStore
     }
 
     /// <summary>
+    /// 枚举落盘的内容块（不含 .partial 断点分片，那部分归 <see cref="CleanupStalePartials"/> 管）.
+    /// </summary>
+    /// <returns>内容块清单，RelativePath 使用 / 分隔。</returns>
+    public IReadOnlyList<BlobInfo> EnumerateBlobs()
+    {
+        var root = Path.GetFullPath(this.RootDirectory + Path.DirectorySeparatorChar);
+        if (!Directory.Exists(root))
+        {
+            return Array.Empty<BlobInfo>();
+        }
+
+        var partialPrefix = PartialDirectoryName + Path.DirectorySeparatorChar;
+        var blobs = new List<BlobInfo>();
+
+        foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+        {
+            var full = Path.GetFullPath(file);
+            if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var relative = full.Substring(root.Length).Replace('\\', '/');
+            if (relative.StartsWith(partialPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            long length;
+            try
+            {
+                length = new FileInfo(full).Length;
+            }
+            catch (IOException)
+            {
+                continue;
+            }
+
+            // 目录结构与文件名都是按 sha256 生成的：blobs/<hash 前 2 位>/<hash><ext>
+            blobs.Add(new BlobInfo(relative, Path.GetFileNameWithoutExtension(full), length));
+        }
+
+        return blobs;
+    }
+
+    /// <summary>
     /// 取出某个 URL 的续传凭据。
     /// </summary>
     /// <param name="url">请求 URL。</param>

@@ -412,6 +412,37 @@ using Microsoft.Extensions.Logging.Abstractions;
         }
 
         /// <summary>
+        /// 异步列出所有被记录引用过的内容块路径（供 blob 垃圾回收比对）.
+        /// </summary>
+        /// <returns>去重后的相对路径集合.</returns>
+        public async Task<IReadOnlyCollection<string>> GetReferencedContentFilesAsync()
+        {
+            var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // 只取 downloadResult.contentFile 一个字段，别把整条（可能带正文的）文档拉回来
+            var projection = new BsonDocumentProjectionDefinition<CrawlResult>(
+                new BsonDocument { { "_id", 0 }, { "v", "$downloadResult.contentFile" } });
+
+            using var cursor = await this.crawlResultsCollection
+                .Find(FilterDefinition<CrawlResult>.Empty)
+                .Project(projection)
+                .ToCursorAsync();
+
+            while (await cursor.MoveNextAsync())
+            {
+                foreach (var document in cursor.Current)
+                {
+                    if (document.TryGetValue("v", out var value) && value.IsString && value.AsString.Length > 0)
+                    {
+                        referenced.Add(value.AsString);
+                    }
+                }
+            }
+
+            return referenced;
+        }
+
+        /// <summary>
         /// 异步备份数据：把每个集合导出为 JSONL（一行一个 Extended JSON 文档）并写 manifest.
         /// </summary>
         /// <param name="backupPath">备份目录（不存在会自动创建）.</param>

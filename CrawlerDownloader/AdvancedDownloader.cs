@@ -224,6 +224,15 @@ namespace CrawlerFramework.CrawlerDownloader
         public long MaxInlineBytes { get; set; } = 1L * 1024 * 1024;
 
         /// <summary>
+        /// Gets or sets 单个文件落盘的大小上限（默认 64MB）。超过即按 413 确定性失败，不重试、不留分片.
+        /// </summary>
+        /// <remarks>
+        /// 这挡的是"内容本身合法但大到没意义"的响应（视频、镜像、超大压缩包）：
+        /// 不设上限时一个 5GB 的链接会把磁盘写满，而且失败后每轮重试还要再下一次。
+        /// </remarks>
+        public long MaxFileBytes { get; set; } = 64L * 1024 * 1024;
+
+        /// <summary>
         /// Gets or sets 断点分片的保留时长（默认 24 小时），超期分片在初始化时回收.
         /// </summary>
         public TimeSpan PartialRetention { get; set; } = TimeSpan.FromHours(24);
@@ -651,6 +660,17 @@ namespace CrawlerFramework.CrawlerDownloader
                     continue;
                 }
 
+                // 413 = 超过本地单文件上限：重试只会再下一次同样的字节数，必须直接放弃
+                if (lastException is DownloadException { StatusCode: 413 })
+                {
+                    this.blobStore.DiscardPartial(request.Url);
+                    this.logger.LogWarning(
+                        "Download of {Url} aborted at client-side MaxFileBytes ({Max} bytes), no retry",
+                        request.Url,
+                        this.MaxFileBytes);
+                    break;
+                }
+
                 // 决定是否重试
                 string? host = new Uri(request.Url).Host;
                 bool shouldRetry = false;
@@ -702,7 +722,9 @@ namespace CrawlerFramework.CrawlerDownloader
                 Url = request.Url,
                 IsSuccess = false,
                 ErrorMessage = $"All retry attempts failed. Last error: {lastException?.Message}",
-                StatusCode = 0,
+
+                // 以前这里固定写 0，导致调用方拿不到 413/416 这类真实状态码，只能从文案里猜
+                StatusCode = lastException is DownloadException { StatusCode: int status } ? status : 0,
             };
         }
 
@@ -926,9 +948,23 @@ namespace CrawlerFramework.CrawlerDownloader
             CancellationToken cancellationToken)
         {
             var mediaType = response.Content.Headers.ContentType?.MediaType ?? string.Empty;
+            var isTextual = ContentBlobStore.IsTextual(mediaType);
+            var maxFileBytes = this.MaxFileBytes > 0 ? this.MaxFileBytes : long.MaxValue;
+
+            // 二进制：服务端报了 Content-Length 且超过单文件上限，就地失败，不必先下几十兆再丢。
+            // 文本类不走这条路——它的策略是截断（IsTruncated），不是拒收。
+            var declaredLength = response.Content.Headers.ContentLength;
+            if (!isTextual && declaredLength.HasValue && declaredLength.Value > maxFileBytes)
+            {
+                this.blobStore.DiscardPartial(request.Url);
+                throw new DownloadException(
+                    request.Url,
+                    $"文件大小 {declaredLength.Value} 字节超过单文件上限 {maxFileBytes} 字节",
+                    413);
+            }
 
             DownloadResult result;
-            if (!ContentBlobStore.IsTextual(mediaType))
+            if (!isTextual)
             {
                 // 二进制（图片/PDF/压缩包等）：不经过内存，直接流式落盘，支持 Range 续传
                 var blob = await this.DownloadBinaryToBlobAsync(request, response, mediaType, cancellationToken);
@@ -944,7 +980,9 @@ namespace CrawlerFramework.CrawlerDownloader
             }
             else
             {
-                var (bytes, truncated) = await this.ReadBodyBytesAsync(response, this.MaxContentBytes, cancellationToken);
+                // 文本类的可读上限同时受"正文上限"和"单文件上限"约束，取更小的那个
+                var textLimit = Math.Min(this.MaxContentBytes <= 0 ? long.MaxValue : this.MaxContentBytes, maxFileBytes);
+                var (bytes, truncated) = await this.ReadBodyBytesAsync(response, textLimit, cancellationToken);
                 var content = await this.DecodeBodyAsync(bytes, response);
 
                 var rawData = bytes;
@@ -1030,6 +1068,17 @@ namespace CrawlerFramework.CrawlerDownloader
                 }
             }
 
+            var maxFileBytes = this.MaxFileBytes > 0 ? this.MaxFileBytes : long.MaxValue;
+            var alreadyOnDisk = append ? new FileInfo(partPath).Length : 0;
+            if (alreadyOnDisk > maxFileBytes)
+            {
+                this.blobStore.DiscardPartial(request.Url);
+                throw new DownloadException(
+                    request.Url,
+                    $"已下分片 {alreadyOnDisk} 字节超过单文件上限 {maxFileBytes} 字节",
+                    413);
+            }
+
             // 先记 ETag/Last-Modified：即使这次中途断了，下次重试也能带 If-Range 强校验
             this.blobStore.SaveResumeMetadata(
                 request.Url,
@@ -1043,8 +1092,21 @@ namespace CrawlerFramework.CrawlerDownloader
                 await using var target = new FileStream(partPath, FileMode.Append, FileAccess.Write, FileShare.None, 81920, useAsync: true);
                 var buffer = new byte[81920];
                 int read;
+                var written = alreadyOnDisk;
                 while ((read = await this.ReadWithIdleTimeoutAsync(source, buffer, cancellationToken)) > 0)
                 {
+                    written += read;
+                    if (written > maxFileBytes)
+                    {
+                        // 没有 Content-Length 的流式响应只能边写边数：一旦越界，分片必须立刻丢掉，
+                        // 否则下次续传还会从同一个超限位置继续，永远失败
+                        this.blobStore.DiscardPartial(request.Url);
+                        throw new DownloadException(
+                            request.Url,
+                            $"下载已超过单文件上限 {maxFileBytes} 字节，已中止并丢弃分片",
+                            413);
+                    }
+
                     await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
                 }
             }

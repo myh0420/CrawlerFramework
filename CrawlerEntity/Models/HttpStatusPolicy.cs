@@ -12,7 +12,7 @@ public static class HttpStatusPolicy
     /// <remarks>
     /// 401/403/429 不在此列：它们通常由鉴权、反爬或限流造成，换代理或换浏览器往往能通过。
     /// </remarks>
-    private static readonly HashSet<int> PermanentFailureStatusCodes = [400, 404, 405, 410, 422];
+    private static readonly HashSet<int> PermanentFailureStatusCodes = [400, 404, 405, 410, 413, 422];
 
     /// <summary>
     /// 判断状态码是否属于"重试无意义"的确定性失败。

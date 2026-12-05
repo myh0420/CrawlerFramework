@@ -19,8 +19,14 @@ namespace CrawlerFramework.CrawlerConsole
         /// <summary>
         /// 程序入口点.
         /// </summary>
-        private static async Task Main()
+        private static async Task<int> Main(string[] args)
         {
+            // blob-gc 需要直接跑到“存储 + blobs 目录”这一层，不经过宿主编排，也不启动爬虫
+            if (args.Length > 0 && string.Equals(args[0], "blob-gc", StringComparison.OrdinalIgnoreCase))
+            {
+                return await BlobGcCommand.RunAsync(args).ConfigureAwait(false);
+            }
+
             // 创建服务集合
             var services = new ServiceCollection();
             ConfigureServices(services);
@@ -111,6 +117,7 @@ namespace CrawlerFramework.CrawlerConsole
 
             Console.WriteLine("Crawler has stopped automatically.");
             await crawler.StopAsync();
+            return 0;
         }
 
         // 高级配置示例 - 在 CrawlerConsole/Program.cs 中

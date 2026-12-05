@@ -608,6 +608,34 @@ using Microsoft.Extensions.Logging.Abstractions;
         }
 
         /// <summary>
+        /// 异步列出所有被记录引用过的内容块路径（供 blob 垃圾回收比对）.
+        /// </summary>
+        /// <returns>去重后的相对路径集合.</returns>
+        public async Task<IReadOnlyCollection<string>> GetReferencedContentFilesAsync()
+        {
+            var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            await this.dbLock.WaitAsync();
+            try
+            {
+                using var command = new MySqlCommand(
+                    "SELECT DISTINCT ContentFile FROM CrawlResults WHERE ContentFile IS NOT NULL AND ContentFile <> ''",
+                    this.connection);
+                using var reader = await command.ExecuteReaderAsync();
+                while (await reader.ReadAsync())
+                {
+                    referenced.Add(reader.GetString(0));
+                }
+            }
+            finally
+            {
+                this.dbLock.Release();
+            }
+
+            return referenced;
+        }
+
+        /// <summary>
         /// 把数据库值转成可 JSON 序列化的形式.
         /// </summary>
         /// <param name="value">数据库原始值.</param>
