@@ -3,3 +3,7 @@ obj/
 .vs/
 .xml
 crawler_data/
+# 本机生成物：VS 代码图带绝对路径；IDE 用户级设置不进仓库
+*.dgml
+*.csproj.user
+.vs/

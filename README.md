@@ -366,8 +366,8 @@ var proxyConfig = new AdvancedCrawlConfiguration
         Enabled = true,
         ProxyUrls = new[] 
         {
-            "192.168.1.100:8080",
-            "192.168.1.101:8080:username:password" // 带认证的代理
+            "proxy.example.com:8080",
+            "proxy2.example.com:8080:user:pass" // 带认证的代理
         }
     }
 };

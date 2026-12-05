@@ -1,4 +1,4 @@
-﻿// <copyright file="CrawlerDownloaderExample.cs" company="PlaceholderCompany">
+// <copyright file="CrawlerDownloaderExample.cs" company="PlaceholderCompany">
 // Copyright (c) PlaceholderCompany. All rights reserved.
 // </copyright>
 
@@ -47,10 +47,10 @@ namespace CrawlerFramework.CrawlerConsole.Example
             // var downloader2 = new AdvancedDownloader(httpClient, logger, true);
 
             //// 使用特定代理列表
-            ////var proxyList = new[] { "192.168.1.100:8080", "192.168.1.101:8080" };
+            ////var proxyList = new[] { "proxy.example.com:8080", "proxy2.example.com:8080" };
             // ProxyManager proxyManager = new();
-            // proxyManager.AddProxy(new() { Port = 8080, Host = "192.168.1.100" });
-            // proxyManager.AddProxy(new() { Port = 8080, Host = "192.168.1.101" });
+            // proxyManager.AddProxy(new() { Port = 8080, Host = "proxy.example.com" });
+            // proxyManager.AddProxy(new() { Port = 8080, Host = "proxy2.example.com" });
             // var downloader3 = new AdvancedDownloader(httpClient, logger, true , proxyManager);
         }
     }

@@ -20,12 +20,13 @@ jobs:
       mysql:
         image: mysql:8.0
         env:
-          MYSQL_ROOT_PASSWORD: crawler_ci_root
+          # 仅本次 job 内临时容器使用；端口不对公网开放，job 结束即销毁，不是任何真实环境凭据
+          MYSQL_ROOT_PASSWORD: ci_only_ephemeral
           MYSQL_DATABASE: crawler_it_test
         ports:
           - 3306:3306
         options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pcrawler_ci_root"
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci_only_ephemeral"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20
@@ -41,7 +42,7 @@ jobs:
           --health-retries=20
 
     env:
-      CRAWLER_MYSQL_CONN: "Server=127.0.0.1;Port=3306;Database=crawler_it_test;Uid=root;Pwd=crawler_ci_root;SslMode=None;AllowPublicKeyRetrieval=true;"
+      CRAWLER_MYSQL_CONN: "Server=127.0.0.1;Port=3306;Database=crawler_it_test;Uid=root;Pwd=ci_only_ephemeral;SslMode=None;AllowPublicKeyRetrieval=true;"
       CRAWLER_MONGO_URL: "mongodb://127.0.0.1:27017/crawler_it_test"
 
     steps:
