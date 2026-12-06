@@ -4,6 +4,7 @@
 
 namespace CrawlerCore.Tests.Storage;
 
+using CrawlerFramework.CrawlerEntity.Enums;
 using CrawlerFramework.CrawlerEntity.Models;
 using CrawlerFramework.CrawlerStorage;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -171,6 +172,32 @@ public sealed class FileSystemStorageQueryTests : IDisposable
         var page = await this.storage.GetRecentAsync(0, 10);
         Assert.Single(page);
         Assert.Equal("https://a.test/keep", page[0].Request.Url);
+    }
+
+    /// <summary>
+    /// 空壳页（HTTP 成功但只拿到 JS 壳）单独计数，不能被算成成功内容.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task GetErrorSummaryAsync_CountsShellOnlyPagesSeparately()
+    {
+        await this.storage.SaveAsync(Result("https://a.test/ok", 200, true, DateTime.UtcNow));
+
+        var shell = Result("https://a.test/spa", 200, true, DateTime.UtcNow.AddSeconds(1));
+        shell.DownloadResult.ContentQuality = ContentQuality.ShellOnly;
+        await this.storage.SaveAsync(shell);
+
+        var summary = await this.storage.GetErrorSummaryAsync();
+
+        Assert.Equal(2, summary.TotalProcessed);
+        Assert.Equal(1, summary.TotalErrors);
+        Assert.Equal("ContentInsufficient", summary.Distribution.Single().ErrorType);
+        Assert.Equal(1, summary.Distribution.Single().Count);
+
+        // 重启后从 url 状态文件重建索引，标记不能丢
+        var reopened = new FileSystemStorage(this.tempDir, NullLogger<FileSystemStorage>.Instance);
+        var reopenedSummary = await reopened.GetErrorSummaryAsync();
+        Assert.Equal("ContentInsufficient", reopenedSummary.Distribution.Single().ErrorType);
     }
 
     /// <summary>

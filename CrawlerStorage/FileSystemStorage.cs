@@ -9,6 +9,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using CrawlerFramework.CrawlerEntity.Configuration;
+using CrawlerFramework.CrawlerEntity.Enums;
 using CrawlerFramework.CrawlerEntity.Models;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
 using Microsoft.Extensions.Logging;
@@ -21,6 +22,11 @@ using OpenTelemetry.Trace;
 /// </summary>
 public class FileSystemStorage : IStorageProvider, IMetadataStore
 {
+    /// <summary>
+    /// 空壳页在错误分布里的桶名（HTTP 成功但没拿到有效内容）.
+    /// </summary>
+    private const string ShellOnlyBucket = "ContentInsufficient";
+
     /// <summary>
     /// 基础目录.
     /// </summary>
@@ -215,9 +221,23 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
         {
             var all = await this.ReadAllResultsAsync().ConfigureAwait(false);
             var allBuckets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var shellOnly = 0;
 
-            foreach (var result in all.Where(r => r.DownloadResult != null && !r.DownloadResult.IsSuccess))
+            foreach (var result in all.Where(r => r.DownloadResult != null))
             {
+                if (result.DownloadResult!.ContentQuality == ContentQuality.ShellOnly)
+                {
+                    // 空壳页：HTTP 成功但没内容，单独一类，别让它算进“成功”
+                    shellOnly++;
+                    allBuckets[ShellOnlyBucket] = allBuckets.TryGetValue(ShellOnlyBucket, out var shellExisting) ? shellExisting + 1 : 1;
+                    continue;
+                }
+
+                if (result.DownloadResult.IsSuccess)
+                {
+                    continue;
+                }
+
                 var type = ErrorClassifier.Classify(result.DownloadResult.StatusCode, result.DownloadResult.ErrorMessage);
                 allBuckets[type] = allBuckets.TryGetValue(type, out var existing) ? existing + 1 : 1;
             }
@@ -226,10 +246,19 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
         }
 
         var buckets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        var failed = 0;
-        foreach (var state in states.Where(s => s.IsSuccess == false))
+        foreach (var state in states)
         {
-            failed++;
+            if (state.IsContentInsufficient)
+            {
+                buckets[ShellOnlyBucket] = buckets.TryGetValue(ShellOnlyBucket, out var shellExisting) ? shellExisting + 1 : 1;
+                continue;
+            }
+
+            if (state.IsSuccess != false)
+            {
+                continue;
+            }
+
             var type = ErrorClassifier.Classify(
                 state.StatusCode,
                 string.IsNullOrEmpty(state.ErrorMessage) ? null : state.ErrorMessage);
@@ -304,6 +333,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
         ContentType = result.DownloadResult.ContentType,
         DownloadTime = TimeSpan.FromMilliseconds(result.DownloadResult.DownloadTimeMs),
         IsSuccess = result.DownloadResult.IsSuccess,
+        IsContentInsufficient = result.DownloadResult.ContentQuality == ContentQuality.ShellOnly,
         ErrorMessage = result.DownloadResult.ErrorMessage,
     };
 
@@ -391,6 +421,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                             ContentType = content.Metadata.ContentType,
                             DownloadTime = TimeSpan.FromMilliseconds(content.Metadata.DownloadTimeMs),
                             IsSuccess = content.Metadata.IsSuccess,
+                            IsContentInsufficient = content.Metadata.IsContentInsufficient,
                             ErrorMessage = content.Metadata.ErrorMessage ?? string.Empty,
                         };
                     }
@@ -933,6 +964,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                 ContentLength = result.DownloadResult.ContentLength,
                 LinksFound = result.ParseResult?.Links?.Count ?? 0,
                 IsSuccess = result.DownloadResult.IsSuccess,
+                IsContentInsufficient = result.DownloadResult.ContentQuality == ContentQuality.ShellOnly,
                 ErrorMessage = result.DownloadResult.ErrorMessage,
             },
             Content = new ContentPayload
@@ -1040,6 +1072,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
                     StatusCode = contentInfo.Metadata.StatusCode,
                     DownloadTimeMs = contentInfo.Metadata.DownloadTimeMs,
                     IsSuccess = contentInfo.Metadata.IsSuccess,
+                    ContentQuality = contentInfo.Metadata.IsContentInsufficient ? ContentQuality.ShellOnly : ContentQuality.Normal,
                     ErrorMessage = contentInfo.Metadata.ErrorMessage ?? string.Empty,
                 },
                 ParseResult = new ParseResult
@@ -1114,6 +1147,11 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
         /// Gets or sets 是否成功；不落盘的话读回来永远是 false，监控页会把成功记录也算成错误.
         /// </summary>
         public bool IsSuccess { get; set; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether 内容只有空壳（该渲染但没渲染出来），统计时单独计数.
+        /// </summary>
+        public bool IsContentInsufficient { get; set; }
 
         /// <summary>
         /// Gets or sets 失败原因.

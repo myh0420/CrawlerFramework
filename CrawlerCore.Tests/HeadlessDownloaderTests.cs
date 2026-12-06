@@ -299,6 +299,73 @@ public class HeadlessFallbackDownloaderTests
     }
 
     [Fact]
+    public async Task DownloadAsync_HeadlessFailure_MarksShellOnly()
+    {
+        var primary = new Mock<IDownloader>();
+        var fallback = new Mock<IDownloader>();
+
+        primary.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult { Url = "https://example.com/dynamic", IsSuccess = true, Content = "<html><div id=\"app\"></div></html>", StatusCode = 200 });
+
+        fallback.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult { IsSuccess = false, ErrorType = "HeadlessInit", ErrorMessage = "browser missing" });
+
+        var decorator = new HeadlessFallbackDownloader(primary.Object, fallback.Object);
+        var result = await decorator.DownloadAsync(CreateRequest());
+
+        // HTTP 成功但没渲染出来：内容只是壳，必须打标，否则统计里全是“成功”
+        Assert.Equal(CrawlerFramework.CrawlerEntity.Enums.ContentQuality.ShellOnly, result.ContentQuality);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_HeadlessSuccess_StaysNormal()
+    {
+        var primary = new Mock<IDownloader>();
+        var fallback = new Mock<IDownloader>();
+
+        primary.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult { Url = "https://example.com/dynamic", IsSuccess = true, Content = "<html></html>", StatusCode = 200 });
+
+        fallback.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult
+            {
+                IsSuccess = true,
+                StatusCode = 200,
+                Content = "<html><body><div id=\"app\">rendered</div></body></html>",
+            });
+
+        var decorator = new HeadlessFallbackDownloader(primary.Object, fallback.Object);
+        var result = await decorator.DownloadAsync(CreateRequest());
+
+        Assert.Equal(CrawlerFramework.CrawlerEntity.Enums.ContentQuality.Normal, result.ContentQuality);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_ShellButCapturedApis_StaysNormal()
+    {
+        var primary = new Mock<IDownloader>();
+        var fallback = new Mock<IDownloader>();
+
+        primary.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult { Url = "https://example.com/dynamic", IsSuccess = true, Content = "<html></html>", StatusCode = 200 });
+
+        fallback.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult
+            {
+                IsSuccess = false,
+                ErrorType = "HeadlessRender",
+                ApiResponses = [new CapturedApiResponse { Url = "https://example.com/api", StatusCode = 200, Body = "{}" }],
+            });
+
+        var decorator = new HeadlessFallbackDownloader(primary.Object, fallback.Object);
+        var result = await decorator.DownloadAsync(CreateRequest());
+
+        // 抓到了接口数据，就有可用内容，不该算空壳
+        Assert.Equal(CrawlerFramework.CrawlerEntity.Enums.ContentQuality.Normal, result.ContentQuality);
+        Assert.Single(result.ApiResponses);
+    }
+
+    [Fact]
     public async Task Lifecycle_InitializesPrimaryAndShutdownsBoth()
     {
         var primary = new Mock<IDownloader>();

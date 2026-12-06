@@ -135,6 +135,10 @@
                     <div class="stat-label">Timeout Errors</div>
                 </div>
                 <div class="stat-item">
+                    <div class="stat-value" id="shellOnlyPages">0</div>
+                    <div class="stat-label">Shell Pages (No Content)</div>
+                </div>
+                <div class="stat-item">
                     <div class="stat-value" id="errorRate">0.00%</div>
                     <div class="stat-label">Error Rate</div>
                 </div>
@@ -261,6 +265,8 @@
             document.getElementById('totalErrors').textContent = stats.TotalErrors || 0;
             document.getElementById('networkErrors').textContent = stats.NetworkErrors || 0;
             document.getElementById('parseErrors').textContent = stats.ParseErrors || 0;
+            // 空壳页：HTTP 成功但没内容，别让“0 失败”把它盖过去
+            document.getElementById('shellOnlyPages').textContent = stats.ShellOnlyPages || 0;
             document.getElementById('antiBotErrors').textContent = stats.AntiBotErrors || 0;
             document.getElementById('timeoutErrors').textContent = stats.TimeoutErrors || 0;
             document.getElementById('errorRate').textContent = stats.ErrorRate ? stats.ErrorRate.toFixed(2) + '%' : '0.00%';

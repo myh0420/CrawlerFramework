@@ -128,6 +128,15 @@ public partial class AdvancedParser : IParser, IPlugin
             // 渲染阶段捕获的接口数据先挂上：SPA 页面即使 DOM 为空也能拿到结构化内容
             this.AttachApiResponses(result, downloadResult);
 
+            // 空壳页单独打标：HTTP 200 + 有 HTML，但正文其实是加载中的壳子
+            if (downloadResult.ContentQuality == CrawlerEntity.Enums.ContentQuality.ShellOnly)
+            {
+                result.ExtractedData["contentQuality"] = "shellOnly";
+                this.logger.LogWarning(
+                    "Content is shell-only (needs JS rendering, nothing captured): {Url}",
+                    downloadResult.Url);
+            }
+
             if (string.IsNullOrEmpty(downloadResult.Content))
             {
                 this.logger.LogWarning("ParseAsync called with empty content for {Url}", downloadResult.Url);

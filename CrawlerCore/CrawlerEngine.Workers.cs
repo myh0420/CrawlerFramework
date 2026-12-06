@@ -252,7 +252,7 @@ public partial class CrawlerEngine
 
             // 存储阶段
             var storageStartTime = Stopwatch.GetTimestamp();
-            await this.StoreResultAsync(parseResult, request);
+            await this.StoreResultAsync(parseResult, request, downloadResult);
             var storageDurationMs = (double)(Stopwatch.GetTimestamp() - storageStartTime) * 1000 / Stopwatch.Frequency;
 
             var pageTotalMs = (double)(Stopwatch.GetTimestamp() - pageStartTs) * 1000 / Stopwatch.Frequency;
@@ -690,11 +690,12 @@ public partial class CrawlerEngine
     /// </summary>
     /// <param name="parseResult">要存储的解析结果.</param>
     /// <param name="request">对应的爬取请求.</param>
+    /// <param name="downloadResult">本次的下载结果，状态码/长度/内容质量由它带进存储.</param>
     /// <returns>任务完成时的任务.</returns>
     /// <remarks>
     /// 将解析结果和爬取请求存储到数据库中。.
     /// </remarks>
-    private async Task StoreResultAsync(ParseResult parseResult, CrawlRequest request)
+    private async Task StoreResultAsync(ParseResult parseResult, CrawlRequest request, DownloadResult downloadResult)
     {
         var stopwatch = Stopwatch.StartNew();
         try
@@ -704,6 +705,11 @@ public partial class CrawlerEngine
                 Request = request,
                 ParseResult = parseResult,
                 ProcessedAt = DateTime.UtcNow,
+
+                // 以前这里漏了 DownloadResult：CrawlResult 上它默认是 new 的空对象，
+                // 于是每条落库记录都变成 StatusCode=0、IsSuccess=false、ContentLength=0，
+                // 错误统计把所有成功页都算成 Network 失败，空壳标记也没法传到存储侧。
+                DownloadResult = downloadResult,
             };
 
             // 获取Storage类型的插件，并按优先级排序（降序）

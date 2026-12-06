@@ -1,4 +1,5 @@
 // CrawlerDownloader.Headless/HeadlessFallbackDownloader.cs
+using CrawlerFramework.CrawlerEntity.Enums;
 using CrawlerFramework.CrawlerEntity.Models;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
 using Microsoft.Extensions.Logging;
@@ -132,12 +133,26 @@ public class HeadlessFallbackDownloader : IDownloader
                     captured.Count,
                     request.Url);
             }
+            else
+            {
+                // 判定该渲染、也确实没渲染出来：这份内容就是空壳。
+                // 打上标记让统计单独计数，否则 SPA 站点会以“0 失败”掩盖一堆没内容的记录。
+                httpResult.ContentQuality = ContentQuality.ShellOnly;
+                this.logger.LogWarning(
+                    "Page kept as shell-only (needs JS rendering, nothing captured): {Url}",
+                    request.Url);
+            }
 
             return httpResult;
         }
 
         if (rendered != null)
         {
+            if (rendered.ApiResponses.Count == 0)
+            {
+                rendered.ContentQuality = ContentQuality.ShellOnly;
+            }
+
             return rendered;
         }
 

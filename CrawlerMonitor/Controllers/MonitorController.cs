@@ -332,6 +332,7 @@ public class MonitorController : ControllerBase
             {
                 TotalProcessed = summary.TotalProcessed,
                 TotalErrors = summary.TotalErrors,
+                ShellOnlyPages = GetCount(byType, "ContentInsufficient"),
                 NetworkErrors = GetCount(byType, "Network"),
                 AntiBotErrors = GetCount(byType, "AntiBot"),
                 TimeoutErrors = GetCount(byType, "Timeout"),

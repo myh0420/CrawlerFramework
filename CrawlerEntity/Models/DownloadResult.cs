@@ -6,6 +6,8 @@ using System.Threading.Tasks;
 
 namespace  CrawlerFramework.CrawlerEntity.Models;
 
+using CrawlerFramework.CrawlerEntity.Enums;
+
 /// <summary>
 /// 下载结果
 /// </summary>
@@ -78,4 +80,10 @@ public class DownloadResult
     /// Gets or sets 渲染期间捕获的后台 API 响应（仅无头渲染路径会产生，受条数与长度上限约束）。
     /// </summary>
     public List<CapturedApiResponse> ApiResponses { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets 内容质量：ShellOnly 表示命中了 JS 渲染判定却没拿到渲染结果，
+    /// 落库内容只是空壳，统计上必须单独计一笔，不能当成功内容掩盖掉。
+    /// </summary>
+    public ContentQuality ContentQuality { get; set; } = ContentQuality.Normal;
 }

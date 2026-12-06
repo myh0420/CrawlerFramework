@@ -74,5 +74,9 @@ public static class ErrorClassifier
     /// <summary>
     /// 所有可能的错误类型（用于分布表补零，保证前端图例稳定）.
     /// </summary>
-    public static readonly string[] AllTypes = ["Network", "AntiBot", "Timeout", "Http", "Parse", "Unknown"];
+    /// <remarks>
+    /// ContentInsufficient 不是 HTTP 失败，而是“HTTP 成功但只拿到 JS 空壳页”；
+    /// 放在这里是为了让它出现在分布图里，而不是被算成成功内容。
+    /// </remarks>
+    public static readonly string[] AllTypes = ["Network", "AntiBot", "Timeout", "Http", "Parse", "Unknown", "ContentInsufficient"];
 }

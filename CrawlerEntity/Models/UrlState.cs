@@ -63,6 +63,12 @@ namespace  CrawlerFramework.CrawlerEntity.Models
         public bool? IsSuccess { get; set; }
 
         /// <summary>
+        /// Gets or sets a value indicating whether 内容只有空壳（该渲染但没渲染出来）；
+        /// 这类记录 HTTP 是成功的，统计上要和真失败分开计数.
+        /// </summary>
+        public bool IsContentInsufficient { get; set; }
+
+        /// <summary>
         /// Gets or sets 重试次数.
         /// </summary>
         public object? RetryCount { get; set; }
