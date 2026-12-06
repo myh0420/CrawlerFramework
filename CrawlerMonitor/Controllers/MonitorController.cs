@@ -10,6 +10,7 @@ using CrawlerFramework.CrawlerEntity.Configuration;
 using CrawlerFramework.CrawlerEntity.Models;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
 using CrawlerFramework.CrawlerMonitor.Filters;
+using CrawlerFramework.CrawlerMonitor.Services;
 using Microsoft.AspNetCore.Mvc;
 
 /// <summary>
@@ -41,18 +42,25 @@ public class MonitorController : ControllerBase
     private readonly ILogger<MonitorController> logger;
 
     /// <summary>
+    /// 能力体检.
+    /// </summary>
+    private readonly CapabilityProbe capabilityProbe;
+
+    /// <summary>
     /// 初始化 <see cref="MonitorController"/> 类的新实例.
     /// </summary>
     /// <param name="crawlerEngine">爬虫引擎.</param>
     /// <param name="storageProvider">存储提供程序.</param>
     /// <param name="metadataStore">元数据存储.</param>
+    /// <param name="capabilityProbe">能力体检.</param>
     /// <param name="logger">日志记录器.</param>
     public MonitorController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider,
-        IMetadataStore metadataStore, ILogger<MonitorController> logger)
+        IMetadataStore metadataStore, CapabilityProbe capabilityProbe, ILogger<MonitorController> logger)
     {
         this.crawlerEngine = crawlerEngine ?? throw new ArgumentNullException(nameof(crawlerEngine), "爬虫引擎参数不能为空");
         this.storageProvider = storageProvider ?? throw new ArgumentNullException(nameof(storageProvider), "存储提供程序参数不能为空");
         this.metadataStore = metadataStore ?? throw new ArgumentNullException(nameof(metadataStore), "元数据存储参数不能为空");
+        this.capabilityProbe = capabilityProbe ?? throw new ArgumentNullException(nameof(capabilityProbe), "能力体检参数不能为空");
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger), "日志记录器参数不能为空");
     }
 
@@ -185,6 +193,35 @@ public class MonitorController : ControllerBase
     }
 
     /// <summary>
+    /// 获取启动体检结果：存储、LLM、动态渲染、插件是否就绪.
+    /// </summary>
+    /// <returns>能力体检结果.</returns>
+    [HttpGet("capabilities")]
+    public IActionResult GetCapabilities()
+    {
+        try
+        {
+            var report = this.capabilityProbe.Probe();
+            return this.Ok(new
+            {
+                report.Status,
+                report.Warnings,
+                Checks = report.Checks.Select(c => new
+                {
+                    c.Name,
+                    Status = c.Status.ToString(),
+                    c.Detail,
+                }),
+            });
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Failed to probe capabilities");
+            return this.StatusCode(500, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
     /// 启动爬虫.
     /// </summary>
     /// <param name="config">高级爬取配置.</param>
@@ -196,7 +233,13 @@ public class MonitorController : ControllerBase
         try
         {
             await this.crawlerEngine.StartAsync(config);
-            return this.Ok(new { message = "Crawler started successfully" });
+
+            // 能力缺失不拦启动，但每次启动都把“缺什么、怎么装”带回去
+            return this.Ok(new
+            {
+                message = "Crawler started successfully",
+                warnings = this.capabilityProbe.Probe(forceRefresh: true).Warnings,
+            });
         }
         catch (Exception ex)
         {

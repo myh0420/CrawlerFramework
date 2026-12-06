@@ -20,6 +20,13 @@ internal class Program
 {
     private static void Main(string[] args)
     {
+        // Windows 控制台默认走本地代码页（GBK），中文日志重定向到文件后全是乱码，
+        // 启动体检这类关键提示就白打了，这里统一成 UTF-8。
+        if (OperatingSystem.IsWindows())
+        {
+            Console.OutputEncoding = System.Text.Encoding.UTF8;
+        }
+
         var builder = WebApplication.CreateBuilder(args);
 
         // Add services to the container.
@@ -65,8 +72,25 @@ internal class Program
         // 引擎事件 → SignalR 的唯一订阅点（单例 + 后台服务）
         builder.Services.AddSingleton<CrawlerEventBroadcaster>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<CrawlerEventBroadcaster>());
+        builder.Services.AddSingleton<CapabilityProbe>();
 
         var app = builder.Build();
+
+        // 启动体检：缺组件只报警不拦启动，但要把“装什么”说清楚，别让能力静默降级。
+        var capabilityReport = app.Services.GetRequiredService<CapabilityProbe>().Probe(forceRefresh: true);
+        var capabilityLogger = app.Services.GetRequiredService<ILogger<Program>>();
+        foreach (var check in capabilityReport.Checks)
+        {
+            var level = check.Status == CapabilityStatus.Ok ? LogLevel.Information : LogLevel.Warning;
+            capabilityLogger.Log(
+                level,
+                "能力自检 - {Name}: {Status} | {Detail}",
+                check.Name,
+                check.Status,
+                check.Detail);
+        }
+
+        capabilityLogger.LogInformation("能力自检完成，整体状态: {Status}", capabilityReport.Status);
 
         // Configure the HTTP request pipeline.
         if (!app.Environment.IsDevelopment())
@@ -128,6 +152,7 @@ internal class Program
         {
             var storage = services.GetRequiredService<IStorageProvider>();
             var engine = services.GetService<CrawlerEngine>();
+            var capabilities = services.GetRequiredService<CapabilityProbe>().Probe();
 
             try
             {
@@ -135,12 +160,19 @@ internal class Program
                 timeout.CancelAfter(TimeSpan.FromSeconds(3));
                 await storage.InitializeAsync().WaitAsync(timeout.Token);
 
+                // degraded 仍返回 200：容器探活只看“能不能服务”，能力缺失不该触发重启循环
                 return Results.Json(new
                 {
-                    status = "healthy",
+                    status = capabilities.Status,
                     storage = storage.GetType().Name,
                     crawler = engine?.CurrentStatus.ToString() ?? "not-registered",
                     uptimeSeconds = (long)(DateTime.UtcNow - startupUtc).TotalSeconds,
+                    capabilities = capabilities.Checks.Select(c => new
+                    {
+                        name = c.Name,
+                        status = c.Status.ToString(),
+                        detail = c.Detail,
+                    }),
                     timeUtc = DateTime.UtcNow,
                 });
             }

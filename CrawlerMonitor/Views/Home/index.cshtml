@@ -197,6 +197,9 @@
 <body>
     <div class="container">
         <h1>Crawler Monitor</h1>
+
+        <!-- 启动体检：能力缺失（如浏览器未装）只提示，不拦启动 -->
+        <div id="capabilityBanner" style="display:none;background:#fff8e1;border-left:4px solid #ffb300;padding:12px 16px;margin:10px 0;border-radius:4px;font-size:14px;color:#5d4037;"></div>
         
         <!-- 控制面板 -->
         <div class="control-panel">
@@ -308,11 +311,37 @@
         // 初始化：先连上再请求状态，否则首次 invoke 必然失败（以前这里没 await，异常被 catch 吞掉）
         document.addEventListener('DOMContentLoaded', async function() {
             initializeChart();
+            await loadCapabilities();
             await connectSignalR();
             await loadInitialData();
             await refreshServerStatus();
             setInterval(updateStatistics, 5000);
         });
+
+        // 能力体检：缺浏览器/缺密钥这类问题要在开跑前就摆到页面上
+        async function loadCapabilities() {
+            const banner = document.getElementById('capabilityBanner');
+            if (!banner) return;
+
+            try {
+                const response = await fetch('/api/Monitor/capabilities');
+                if (!response.ok) return;
+
+                const data = await response.json();
+                const problems = (data.checks || []).filter(c => c.status !== 'Ok');
+                if (problems.length === 0) {
+                    banner.style.display = 'none';
+                    return;
+                }
+
+                banner.innerHTML = '<strong>能力自检未通过，以下功能会降级</strong><ul style="margin:8px 0 0 18px;padding:0;">'
+                    + problems.map(c => '<li>' + c.name + '：' + c.detail + '</li>').join('')
+                    + '</ul>';
+                banner.style.display = 'block';
+            } catch (error) {
+                console.warn('Capability check failed:', error);
+            }
+        }
 
         function initializeChart() {
             const ctx = document.getElementById('performanceChart').getContext('2d');
@@ -584,6 +613,9 @@
                 await connection.invoke('ControlCrawler', 'start').catch(err => {
                     addLogEntry('Start action requires configuration. Please check server implementation.', 'error');
                 });
+
+                // 开跑后再刷一次体检：把“这次抓取会缺什么”摆在眼前
+                await loadCapabilities();
             } catch (error) {
                 console.error('Failed to start crawler:', error);
                 addLogEntry('Error starting crawler: ' + error.message, 'error');
