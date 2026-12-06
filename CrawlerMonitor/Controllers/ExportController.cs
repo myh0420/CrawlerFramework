@@ -51,7 +51,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
         /// <summary>
         /// 导出URL.
         /// </summary>
-        /// <param name="format">导出格式（json、csv 或 excel）.</param>
+        /// <param name="format">导出格式（json、csv、excel 或 md）.</param>
         /// <param name="domain">要导出的域名；留空表示导出最近的记录（不再报 500）.</param>
         /// <param name="limit">最多导出条数.</param>
         /// <returns>导出结果.</returns>
@@ -79,8 +79,14 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
                     contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
                     extension = ".xlsx";
                     break;
+                case "md":
+                case "markdown":
+                    // charset 必须带上：不然中文在浏览器里可能按 latin-1 解释
+                    contentType = "text/markdown; charset=utf-8";
+                    extension = ".md";
+                    break;
                 default:
-                    return this.BadRequest(new { success = false, error = "不支持的导出格式，请使用 json、csv 或 excel" });
+                    return this.BadRequest(new { success = false, error = "不支持的导出格式，请使用 json、csv、excel 或 md" });
             }
 
             var tempDir = Path.Combine(Path.GetTempPath(), "crawler-export-" + Guid.NewGuid().ToString("N"));

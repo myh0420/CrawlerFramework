@@ -31,7 +31,8 @@ namespace  CrawlerFramework.CrawlerCore.Export
             this.exporters = [
                 new JsonExporter(),
                 new CsvExporter(),
-                new ExcelExporter()
+                new ExcelExporter(),
+                new MarkdownExporter()
             ];
         }
 
