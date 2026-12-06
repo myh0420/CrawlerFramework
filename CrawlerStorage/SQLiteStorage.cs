@@ -8,8 +8,11 @@ namespace CrawlerFramework.CrawlerStorage
     using System.Collections.Generic;
     using System.Data;
     using System.Data.SQLite;
+    using System.Globalization;
     using System.IO;
     using System.Linq;
+    using System.Text;
+    using System.Threading;
     using System.Threading.Tasks;
     using CrawlerFramework.CrawlerEntity.Enums;
     using CrawlerFramework.CrawlerEntity.Models;
@@ -17,11 +20,12 @@ namespace CrawlerFramework.CrawlerStorage
     using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
     using Newtonsoft.Json;
+    using Newtonsoft.Json.Linq;
 
     /// <summary>
     /// SQLite 存储实现.
     /// </summary>
-    public class SQLiteStorage : IStorageProvider, IMetadataStore, IDisposable
+    public class SQLiteStorage : IStorageProvider, IMetadataStore, IApiResponseIndex, IDisposable
     {
         /// <summary>
         /// SQLite 存储实现.
@@ -64,11 +68,22 @@ using Microsoft.Extensions.Logging.Abstractions;
         /// <summary>
         /// 初始化数据库.
         /// </summary>
+        /// <remarks>
+        /// 幂等：Monitor 启动时会初始化一次，引擎 <c>/start</c> 时还会再初始化一次，
+        /// 而 <see cref="SQLiteConnection.OpenAsync"/> 对已打开的连接会抛
+        /// "Operation is not valid due to the current state of the object"，导致 SQLite 后端根本起不来.
+        /// </remarks>
         /// <returns>任务.</returns>
         public async Task InitializeAsync()
         {
+            await this.dbLock.WaitAsync();
             try
             {
+                if (this.connection.State == ConnectionState.Open)
+                {
+                    return;
+                }
+
                 await this.connection.OpenAsync();
                 await this.CreateTablesAsync();
                 await this.EnsureCrawlResultColumnsAsync();
@@ -78,6 +93,10 @@ using Microsoft.Extensions.Logging.Abstractions;
             {
                 this.logger.LogError(ex, "Failed to initialize SQLite storage");
                 throw;
+            }
+            finally
+            {
+                this.dbLock.Release();
             }
         }
 
@@ -202,6 +221,25 @@ using Microsoft.Extensions.Logging.Abstractions;
                 var deleteImagesCommand = new SQLiteCommand("DELETE FROM Images WHERE Url = @Url", this.connection, transaction);
                 deleteImagesCommand.Parameters.Add("@Url", DbType.String);
 
+                // 接口索引：同页重爬时先清旧行，再按本次捕获重写
+                var deleteApiIndexCommand = new SQLiteCommand("DELETE FROM ApiResponseIndex WHERE PageUrl = @PageUrl", this.connection, transaction);
+                deleteApiIndexCommand.Parameters.Add("@PageUrl", DbType.String);
+                var apiIndexCommand = new SQLiteCommand(
+                    @"INSERT OR REPLACE INTO ApiResponseIndex
+                      (PageUrl, ApiUrl, PageHost, StatusCode, ContentType, OriginalLength, IsTruncated, BodySnippet, CapturedAt)
+                      VALUES (@PageUrl, @ApiUrl, @PageHost, @StatusCode, @ContentType, @OriginalLength, @IsTruncated, @BodySnippet, @CapturedAt)",
+                    this.connection,
+                    transaction);
+                apiIndexCommand.Parameters.Add("@PageUrl", DbType.String);
+                apiIndexCommand.Parameters.Add("@ApiUrl", DbType.String);
+                apiIndexCommand.Parameters.Add("@PageHost", DbType.String);
+                apiIndexCommand.Parameters.Add("@StatusCode", DbType.Int32);
+                apiIndexCommand.Parameters.Add("@ContentType", DbType.String);
+                apiIndexCommand.Parameters.Add("@OriginalLength", DbType.Int32);
+                apiIndexCommand.Parameters.Add("@IsTruncated", DbType.Int32);
+                apiIndexCommand.Parameters.Add("@BodySnippet", DbType.String);
+                apiIndexCommand.Parameters.Add("@CapturedAt", DbType.DateTime);
+
                 foreach (var result in results)
                 {
                     // 插入CrawlResults
@@ -234,7 +272,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                         {
                             extractedDataParams["@Url"].Value = result.Request.Url;
                             extractedDataParams["@Key"].Value = data.Key;
-                            extractedDataParams["@Value"].Value = data.Value?.ToString() ?? string.Empty;
+                            extractedDataParams["@Value"].Value = SerializeExtractedValue(data.Value);
                             extractedDataParams["@Type"].Value = data.Value?.GetType().Name ?? "String";
                             await extractedDataCommand.ExecuteNonQueryAsync();
                         }
@@ -268,6 +306,26 @@ using Microsoft.Extensions.Logging.Abstractions;
                             imagesParams["@ImageUrl"].Value = imageUrl;
                             await imagesCommand.ExecuteNonQueryAsync();
                         }
+                    }
+
+                    // 插入接口索引
+                    deleteApiIndexCommand.Parameters["@PageUrl"].Value = result.Request.Url;
+                    await deleteApiIndexCommand.ExecuteNonQueryAsync();
+
+                    var capturedAt = result.ProcessedAt == default ? DateTime.UtcNow : result.ProcessedAt;
+                    foreach (var captured in ApiResponseIndexFactory.Extract(result))
+                    {
+                        var entry = ApiResponseIndexFactory.CreateEntry(result.Request.Url, captured, capturedAt);
+                        apiIndexCommand.Parameters["@PageUrl"].Value = entry.PageUrl;
+                        apiIndexCommand.Parameters["@ApiUrl"].Value = entry.ApiUrl;
+                        apiIndexCommand.Parameters["@PageHost"].Value = ApiResponseIndexFactory.GetPageHost(entry.PageUrl);
+                        apiIndexCommand.Parameters["@StatusCode"].Value = entry.StatusCode;
+                        apiIndexCommand.Parameters["@ContentType"].Value = entry.ContentType;
+                        apiIndexCommand.Parameters["@OriginalLength"].Value = entry.OriginalLength;
+                        apiIndexCommand.Parameters["@IsTruncated"].Value = entry.IsTruncated ? 1 : 0;
+                        apiIndexCommand.Parameters["@BodySnippet"].Value = entry.BodySnippet;
+                        apiIndexCommand.Parameters["@CapturedAt"].Value = entry.CapturedAt.ToUniversalTime();
+                        await apiIndexCommand.ExecuteNonQueryAsync();
                     }
 
                     // 插入UrlStates
@@ -309,6 +367,227 @@ using Microsoft.Extensions.Logging.Abstractions;
             {
                 this.dbLock.Release();
             }
+        }
+
+        /// <summary>
+        /// 按关键字检索已捕获的接口记录.
+        /// </summary>
+        /// <param name="query">关键字，匹配接口地址、页面地址与响应体摘要.</param>
+        /// <param name="pageHost">限定页面所属域名.</param>
+        /// <param name="limit">返回条数上限.</param>
+        /// <param name="cancellationToken">取消令牌.</param>
+        /// <returns>按抓取时间倒序的索引条目.</returns>
+        public async Task<IReadOnlyList<ApiResponseIndexEntry>> SearchApiResponsesAsync(
+            string? query,
+            string? pageHost,
+            int limit,
+            CancellationToken cancellationToken = default)
+        {
+            var take = Math.Clamp(limit <= 0 ? 50 : limit, 1, 500);
+            var keyword = query?.Trim();
+            var host = pageHost?.Trim();
+
+            var sql = new StringBuilder(
+                "SELECT PageUrl, ApiUrl, StatusCode, ContentType, OriginalLength, IsTruncated, BodySnippet, CapturedAt FROM ApiResponseIndex WHERE 1 = 1");
+
+            if (!string.IsNullOrEmpty(keyword))
+            {
+                sql.Append(" AND (ApiUrl LIKE @Like ESCAPE '\\' OR PageUrl LIKE @Like ESCAPE '\\' OR BodySnippet LIKE @Like ESCAPE '\\')");
+            }
+
+            if (!string.IsNullOrEmpty(host))
+            {
+                sql.Append(" AND PageHost = @Host COLLATE NOCASE");
+            }
+
+            sql.Append(" ORDER BY CapturedAt DESC, ApiUrl ASC LIMIT @Limit");
+
+            var results = new List<ApiResponseIndexEntry>();
+
+            await this.dbLock.WaitAsync(cancellationToken);
+            try
+            {
+                using var command = new SQLiteCommand(sql.ToString(), this.connection);
+                if (!string.IsNullOrEmpty(keyword))
+                {
+                    command.Parameters.AddWithValue("@Like", "%" + EscapeLike(keyword) + "%");
+                }
+
+                if (!string.IsNullOrEmpty(host))
+                {
+                    command.Parameters.AddWithValue("@Host", host);
+                }
+
+                command.Parameters.AddWithValue("@Limit", take);
+
+                using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    results.Add(ReadApiIndexEntry(reader));
+                }
+            }
+            finally
+            {
+                this.dbLock.Release();
+            }
+
+            return results;
+        }
+
+        /// <summary>
+        /// 用数据库里已存的 apiResponses 重建接口索引.
+        /// </summary>
+        /// <param name="cancellationToken">取消令牌.</param>
+        /// <returns>重建后的条目数.</returns>
+        public async Task<int> RebuildApiIndexAsync(CancellationToken cancellationToken = default)
+        {
+            var rows = new List<(string PageUrl, string DataValue, DateTime CapturedAt)>();
+
+            await this.dbLock.WaitAsync(cancellationToken);
+            try
+            {
+                using var readCommand = new SQLiteCommand(
+                    @"SELECT e.Url, e.DataValue, r.ProcessedAt
+                      FROM ExtractedData e
+                      JOIN CrawlResults r ON r.Url = e.Url
+                      WHERE e.DataKey = 'apiResponses'",
+                    this.connection);
+
+                using var reader = await readCommand.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    if (reader.IsDBNull(1))
+                    {
+                        continue;
+                    }
+
+                    var pageUrl = reader.GetString(0);
+                    var payload = reader.GetString(1);
+                    var capturedAt = reader.IsDBNull(2) ? DateTime.UtcNow : DateTime.SpecifyKind(Convert.ToDateTime(reader.GetValue(2), CultureInfo.InvariantCulture), DateTimeKind.Utc);
+                    rows.Add((pageUrl, payload, capturedAt));
+                }
+            }
+            finally
+            {
+                this.dbLock.Release();
+            }
+
+            var entries = new Dictionary<string, ApiResponseIndexEntry>(StringComparer.Ordinal);
+            foreach (var row in rows)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                JArray? array;
+                try
+                {
+                    array = JArray.Parse(row.DataValue);
+                }
+                catch (JsonException)
+                {
+                    // 旧库里复杂值只存了类型名（形如 System.Collections...），这类行跳过即可
+                    continue;
+                }
+
+                foreach (var entry in ApiResponseIndexFactory.CreateEntries(row.PageUrl, row.CapturedAt, array))
+                {
+                    entries[entry.PageUrl + "\u001f" + entry.ApiUrl] = entry;
+                }
+            }
+
+            await this.dbLock.WaitAsync(cancellationToken);
+            try
+            {
+                using var transaction = this.connection.BeginTransaction();
+                using var deleteCommand = new SQLiteCommand("DELETE FROM ApiResponseIndex", this.connection, transaction);
+                await deleteCommand.ExecuteNonQueryAsync(cancellationToken);
+
+                using var insertCommand = new SQLiteCommand(
+                    @"INSERT OR REPLACE INTO ApiResponseIndex
+                      (PageUrl, ApiUrl, PageHost, StatusCode, ContentType, OriginalLength, IsTruncated, BodySnippet, CapturedAt)
+                      VALUES (@PageUrl, @ApiUrl, @PageHost, @StatusCode, @ContentType, @OriginalLength, @IsTruncated, @BodySnippet, @CapturedAt)",
+                    this.connection,
+                    transaction);
+                insertCommand.Parameters.Add("@PageUrl", DbType.String);
+                insertCommand.Parameters.Add("@ApiUrl", DbType.String);
+                insertCommand.Parameters.Add("@PageHost", DbType.String);
+                insertCommand.Parameters.Add("@StatusCode", DbType.Int32);
+                insertCommand.Parameters.Add("@ContentType", DbType.String);
+                insertCommand.Parameters.Add("@OriginalLength", DbType.Int32);
+                insertCommand.Parameters.Add("@IsTruncated", DbType.Int32);
+                insertCommand.Parameters.Add("@BodySnippet", DbType.String);
+                insertCommand.Parameters.Add("@CapturedAt", DbType.DateTime);
+
+                foreach (var entry in entries.Values)
+                {
+                    insertCommand.Parameters["@PageUrl"].Value = entry.PageUrl;
+                    insertCommand.Parameters["@ApiUrl"].Value = entry.ApiUrl;
+                    insertCommand.Parameters["@PageHost"].Value = ApiResponseIndexFactory.GetPageHost(entry.PageUrl);
+                    insertCommand.Parameters["@StatusCode"].Value = entry.StatusCode;
+                    insertCommand.Parameters["@ContentType"].Value = entry.ContentType;
+                    insertCommand.Parameters["@OriginalLength"].Value = entry.OriginalLength;
+                    insertCommand.Parameters["@IsTruncated"].Value = entry.IsTruncated ? 1 : 0;
+                    insertCommand.Parameters["@BodySnippet"].Value = entry.BodySnippet;
+                    insertCommand.Parameters["@CapturedAt"].Value = entry.CapturedAt.ToUniversalTime();
+                    await insertCommand.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                transaction.Commit();
+            }
+            finally
+            {
+                this.dbLock.Release();
+            }
+
+            this.logger.LogInformation("API response index rebuilt in SQLite: {Count} entries", entries.Count);
+            return entries.Count;
+        }
+
+        /// <summary>
+        /// 把提取值转成可入库的文本：标量按原样，复杂对象存 JSON.
+        /// </summary>
+        /// <param name="value">提取值.</param>
+        /// <returns>入库文本.</returns>
+        private static string SerializeExtractedValue(object? value)
+        {
+            return value switch
+            {
+                null => string.Empty,
+                string text => text,
+                IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
+                _ => JsonConvert.SerializeObject(value),
+            };
+        }
+
+        /// <summary>
+        /// 转义 LIKE 通配符，避免用户输入里的 % 和 _ 被当成模式.
+        /// </summary>
+        /// <param name="value">原始关键字.</param>
+        /// <returns>转义后的关键字.</returns>
+        private static string EscapeLike(string value)
+        {
+            return value.Replace("\\", "\\\\", StringComparison.Ordinal)
+                .Replace("%", "\\%", StringComparison.Ordinal)
+                .Replace("_", "\\_", StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// 从结果行读取索引条目.
+        /// </summary>
+        /// <param name="reader">数据读取器.</param>
+        /// <returns>索引条目.</returns>
+        private static ApiResponseIndexEntry ReadApiIndexEntry(IDataRecord reader)
+        {
+            return new ApiResponseIndexEntry
+            {
+                PageUrl = reader.GetString(0),
+                ApiUrl = reader.GetString(1),
+                StatusCode = reader.IsDBNull(2) ? 0 : reader.GetInt32(2),
+                ContentType = reader.IsDBNull(3) ? string.Empty : reader.GetString(3),
+                OriginalLength = reader.IsDBNull(4) ? 0 : reader.GetInt32(4),
+                IsTruncated = !reader.IsDBNull(5) && reader.GetInt32(5) != 0,
+                BodySnippet = reader.IsDBNull(6) ? string.Empty : reader.GetString(6),
+                CapturedAt = reader.IsDBNull(7) ? DateTime.MinValue : DateTime.SpecifyKind(Convert.ToDateTime(reader.GetValue(7), CultureInfo.InvariantCulture), DateTimeKind.Utc),
+            };
         }
 
         /// <summary>
@@ -864,6 +1143,20 @@ using Microsoft.Extensions.Logging.Abstractions;
                     MetaValue TEXT,
                     FOREIGN KEY (Url) REFERENCES CrawlResults (Url) ON DELETE CASCADE
                 )",
+
+                // ApiResponseIndex 表 - 后台接口捕获的跨页索引
+                @"CREATE TABLE IF NOT EXISTS ApiResponseIndex (
+                    PageUrl TEXT NOT NULL,
+                    ApiUrl TEXT NOT NULL,
+                    PageHost TEXT,
+                    StatusCode INTEGER DEFAULT 0,
+                    ContentType TEXT,
+                    OriginalLength INTEGER DEFAULT 0,
+                    IsTruncated INTEGER DEFAULT 0,
+                    BodySnippet TEXT,
+                    CapturedAt DATETIME,
+                    PRIMARY KEY (PageUrl, ApiUrl)
+                )",
             };
 
             foreach (var commandText in commands)
@@ -1052,6 +1345,8 @@ using Microsoft.Extensions.Logging.Abstractions;
                 "CREATE INDEX IF NOT EXISTS IX_ExtractedData_Key ON ExtractedData(DataKey)",
                 "CREATE INDEX IF NOT EXISTS IX_Images_Url ON Images(Url)",
                 "CREATE INDEX IF NOT EXISTS IX_Metadata_Url ON Metadata(Url)",
+                "CREATE INDEX IF NOT EXISTS IX_ApiResponseIndex_Host ON ApiResponseIndex(PageHost)",
+                "CREATE INDEX IF NOT EXISTS IX_ApiResponseIndex_CapturedAt ON ApiResponseIndex(CapturedAt)",
             };
 
             foreach (var indexCommand in indexCommands)
@@ -1111,7 +1406,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                 insertCommand.Parameters.AddWithValue("@Url", url);
                 insertCommand.Parameters.AddWithValue("@Key", data.Key);
 
-                var value = data.Value?.ToString() ?? string.Empty;
+                var value = SerializeExtractedValue(data.Value);
                 insertCommand.Parameters.AddWithValue("@Value", value);
                 insertCommand.Parameters.AddWithValue("@Type", data.Value?.GetType().Name ?? "String");
 

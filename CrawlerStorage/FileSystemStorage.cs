@@ -104,11 +104,6 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
     private const int ApiIndexCompactThreshold = 20000;
 
     /// <summary>
-    /// 索引里每条记录保留的响应体摘要字符数.
-    /// </summary>
-    private const int ApiResponseSnippetChars = 240;
-
-    /// <summary>
     /// Initializes a new instance of the <see cref="FileSystemStorage"/> class.
     /// 初始化文件系统存储提供程序.
     /// </summary>
@@ -1028,7 +1023,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
                 ContentType = item.ContentType,
                 OriginalLength = item.OriginalLength,
                 IsTruncated = item.IsTruncated,
-                BodySnippet = BuildBodySnippet(item.Body),
+                BodySnippet = ApiResponseIndexFactory.BuildSnippet(item.Body),
                 CapturedAt = capturedAt,
             };
 
@@ -1136,26 +1131,8 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
                     continue;
                 }
 
-                foreach (var item in array.OfType<JObject>())
+                foreach (var entry in ApiResponseIndexFactory.CreateEntries(pageUrl!, capturedAt, array))
                 {
-                    var apiUrl = ReadString(item, "url");
-                    if (string.IsNullOrWhiteSpace(apiUrl))
-                    {
-                        continue;
-                    }
-
-                    var entry = new ApiResponseIndexEntry
-                    {
-                        PageUrl = pageUrl!,
-                        ApiUrl = apiUrl!,
-                        StatusCode = ReadInt(item, "status", "statusCode"),
-                        ContentType = ReadString(item, "contentType") ?? string.Empty,
-                        OriginalLength = ReadInt(item, "originalLength"),
-                        IsTruncated = ReadBool(item, "truncated", "isTruncated"),
-                        BodySnippet = BuildBodySnippet(ReadString(item, "body")),
-                        CapturedAt = capturedAt,
-                    };
-
                     // 同页同接口只留最后写入的一条，和追加路径保持一致的覆盖语义
                     entries[BuildApiIndexKey(entry)] = entry;
                 }
@@ -1197,159 +1174,12 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
     }
 
     /// <summary>
-    /// 把响应体压成一行摘要，供索引检索用.
+    /// 从解析结果里取出捕获的接口列表（形态归一由 ApiResponseIndexFactory 负责）.
     /// </summary>
-    /// <param name="body">响应体原文.</param>
-    /// <returns>空白折叠后的定长摘要.</returns>
-    private static string BuildBodySnippet(string? body)
-    {
-        if (string.IsNullOrWhiteSpace(body))
-        {
-            return string.Empty;
-        }
-
-        var builder = new StringBuilder(Math.Min(body.Length, ApiResponseSnippetChars));
-        var lastWasSpace = false;
-
-        foreach (var ch in body)
-        {
-            if (builder.Length >= ApiResponseSnippetChars)
-            {
-                break;
-            }
-
-            if (char.IsWhiteSpace(ch))
-            {
-                if (!lastWasSpace && builder.Length > 0)
-                {
-                    builder.Append(' ');
-                    lastWasSpace = true;
-                }
-
-                continue;
-            }
-
-            builder.Append(ch);
-            lastWasSpace = false;
-        }
-
-        return builder.ToString().TrimEnd();
-    }
-
-    /// <summary>
-    /// 从解析结果里取出捕获的接口列表.
-    /// </summary>
-    /// <remarks>
-    /// 解析器写入的是 <c>List&lt;Dictionary&lt;string, object&gt;&gt;</c>（键为小写 url/status/...），
-    /// 而从磁盘读回来的记录又会变成 JArray，两种形态都要能吃。
-    /// 统一先转成 JToken 再按不区分大小写的键名取，避免各写入方各用一套命名就静默丢数据。
-    /// </remarks>
     /// <param name="result">爬取结果.</param>
     /// <returns>接口列表.</returns>
     private static List<CapturedApiResponse> ExtractCapturedResponses(CrawlResult result)
-    {
-        var extracted = result.ParseResult?.ExtractedData;
-        if (extracted == null || !extracted.TryGetValue("apiResponses", out var raw) || raw == null)
-        {
-            return [];
-        }
-
-        try
-        {
-            var token = raw as JToken ?? JToken.FromObject(raw);
-            if (token is not JArray array || array.Count == 0)
-            {
-                return [];
-            }
-
-            var list = new List<CapturedApiResponse>(array.Count);
-            foreach (var item in array.OfType<JObject>())
-            {
-                var url = ReadString(item, "url");
-                if (string.IsNullOrWhiteSpace(url))
-                {
-                    continue;
-                }
-
-                list.Add(new CapturedApiResponse
-                {
-                    Url = url!,
-                    StatusCode = ReadInt(item, "status", "statusCode"),
-                    ContentType = ReadString(item, "contentType") ?? string.Empty,
-                    Body = ReadString(item, "body") ?? string.Empty,
-                    OriginalLength = ReadInt(item, "originalLength"),
-                    IsTruncated = ReadBool(item, "truncated", "isTruncated"),
-                });
-            }
-
-            return list;
-        }
-        catch (Exception)
-        {
-            // 抓到的结构千奇百怪，索引拿不到就当这次没有接口数据，不影响主流程
-            return [];
-        }
-    }
-
-    /// <summary>
-    /// 按不区分大小写的键名读取字符串字段.
-    /// </summary>
-    /// <param name="obj">JSON 对象.</param>
-    /// <param name="names">候选键名，按顺序取第一个有值的.</param>
-    /// <returns>字符串值，缺失时返回 null.</returns>
-    private static string? ReadString(JObject obj, params string[] names)
-    {
-        foreach (var name in names)
-        {
-            var value = obj.GetValue(name, StringComparison.OrdinalIgnoreCase)?.Value<string>();
-            if (!string.IsNullOrEmpty(value))
-            {
-                return value;
-            }
-        }
-
-        return null;
-    }
-
-    /// <summary>
-    /// 按不区分大小写的键名读取整数字段.
-    /// </summary>
-    /// <param name="obj">JSON 对象.</param>
-    /// <param name="names">候选键名，按顺序取第一个可解析的.</param>
-    /// <returns>整数值，缺失或类型不符时返回 0.</returns>
-    private static int ReadInt(JObject obj, params string[] names)
-    {
-        foreach (var name in names)
-        {
-            var token = obj.GetValue(name, StringComparison.OrdinalIgnoreCase);
-            if (token != null && int.TryParse(token.ToString(), out var value))
-            {
-                return value;
-            }
-        }
-
-        return 0;
-    }
-
-    /// <summary>
-    /// 按不区分大小写的键名读取布尔字段.
-    /// </summary>
-    /// <param name="obj">JSON 对象.</param>
-    /// <param name="names">候选键名，按顺序取第一个可解析的.</param>
-    /// <returns>布尔值，缺失或类型不符时返回 false.</returns>
-    private static bool ReadBool(JObject obj, params string[] names)
-    {
-        foreach (var name in names)
-        {
-            var token = obj.GetValue(name, StringComparison.OrdinalIgnoreCase);
-            if (token != null && bool.TryParse(token.ToString(), out var value))
-            {
-                return value;
-            }
-        }
-
-        return false;
-    }
+        => ApiResponseIndexFactory.Extract(result);
 
     /// <summary>
     /// 首次检索时把索引文件读进内存.
