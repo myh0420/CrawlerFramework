@@ -254,6 +254,8 @@ public class HeadlessFallbackDownloaderTests
         await decorator.ShutdownAsync();
 
         primary.Verify(d => d.InitializeAsync(), Times.Once);
+        // 兜底下载器同样要初始化：漏掉时命中壳页面会抛“尚未初始化”，兜底等于失效
+        fallback.Verify(d => d.InitializeAsync(), Times.Once);
         primary.Verify(d => d.ShutdownAsync(), Times.Once);
         fallback.Verify(d => d.ShutdownAsync(), Times.Once);
     }

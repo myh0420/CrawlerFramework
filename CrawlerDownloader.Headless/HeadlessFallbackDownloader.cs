@@ -78,6 +78,13 @@ public class HeadlessFallbackDownloader : IDownloader
     public async Task InitializeAsync()
     {
         await this.primary.InitializeAsync();
+
+        // 兜底下载器也要初始化：漏掉这一步时，命中壳页面会在 DownloadAsync 里抛
+        // "HeadlessDownloader 尚未初始化"，等于兜底永远不生效。
+        if (!ReferenceEquals(this.primary, this.fallback))
+        {
+            await this.fallback.InitializeAsync();
+        }
     }
 
     /// <inheritdoc/>
