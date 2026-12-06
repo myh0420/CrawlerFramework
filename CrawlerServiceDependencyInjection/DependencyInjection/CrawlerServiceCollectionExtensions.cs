@@ -253,7 +253,8 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
             services.TryAddSingleton<ICrawlerMetrics, CrawlerMetrics>();
             services.TryAddSingleton<RobotsTxtParser>();
             
-            // 为IAIHelper注册AIAssistedHelper，并确保使用正确的生命周期
+            // 默认仍是本地规则实现；启用 LLM 时由 AddLlmAIHelper 覆盖为装饰器实现
+            services.TryAddSingleton<AIAssistedHelper>();
             services.TryAddSingleton<IAIHelper, AIAssistedHelper>();
 
             // AIAssistedExtractor is managed by AdvancedParser, not registered directly
@@ -263,6 +264,99 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                 .AddCheck<CrawlerHealthCheck>("crawler_health");
 
             return services;
+        }
+
+        /// <summary>
+        /// 接入 OpenAI 兼容的大模型网关，把 IAIHelper 换成"模型优先、规则兜底"的实现。
+        /// 未启用或配置不全时不做任何替换，保持本地规则行为。
+        /// </summary>
+        /// <param name="services">服务集合.</param>
+        /// <param name="configuration">配置根，读取 crawlerConfig:AI；为空时读 CRAWLER_AI_* 环境变量.</param>
+        /// <returns>服务集合.</returns>
+        public static IServiceCollection AddLlmAIHelper(this IServiceCollection services, IConfiguration? configuration = null)
+        {
+            return services.AddLlmAIHelperCore(ReadLlmOptions(configuration?.GetSection("crawlerConfig:" + LlmOptions.SectionName)));
+        }
+
+        /// <summary>
+        /// 接入大模型网关（代码方式配置）。
+        /// </summary>
+        /// <param name="services">服务集合.</param>
+        /// <param name="configure">配置回调.</param>
+        /// <returns>服务集合.</returns>
+        public static IServiceCollection AddLlmAIHelper(this IServiceCollection services, Action<LlmOptions> configure)
+        {
+            ArgumentNullException.ThrowIfNull(configure);
+
+            var options = new LlmOptions();
+            configure(options);
+            return services.AddLlmAIHelperCore(options);
+        }
+
+        private static IServiceCollection AddLlmAIHelperCore(this IServiceCollection services, LlmOptions options)
+        {
+            services.TryAddSingleton(options);
+
+            if (!options.IsConfigured)
+            {
+                return services;
+            }
+
+            services.AddHttpClient(LlmAIHelper.HttpClientName, client =>
+            {
+                client.Timeout = TimeSpan.FromSeconds(Math.Clamp(options.TimeoutSeconds, 5, 300));
+            });
+
+            services.Replace(ServiceDescriptor.Singleton<IAIHelper>(sp => new LlmAIHelper(
+                sp.GetRequiredService<IHttpClientFactory>(),
+                sp.GetRequiredService<LlmOptions>(),
+                sp.GetRequiredService<AIAssistedHelper>(),
+                sp.GetRequiredService<ILogger<LlmAIHelper>>())));
+
+            return services;
+        }
+
+        private static LlmOptions ReadLlmOptions(IConfigurationSection? section)
+        {
+            var options = new LlmOptions();
+
+            bool ReadBool(string key, bool fallback)
+            {
+                var raw = section?[key] ?? Environment.GetEnvironmentVariable("CRAWLER_AI_" + key.ToUpperInvariant());
+                return bool.TryParse(raw, out var value) ? value : fallback;
+            }
+
+            int ReadInt(string key, int fallback)
+            {
+                var raw = section?[key] ?? Environment.GetEnvironmentVariable("CRAWLER_AI_" + key.ToUpperInvariant());
+                return int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : fallback;
+            }
+
+            double ReadDouble(string key, double fallback)
+            {
+                var raw = section?[key] ?? Environment.GetEnvironmentVariable("CRAWLER_AI_" + key.ToUpperInvariant());
+                return double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ? value : fallback;
+            }
+
+            string ReadString(string key) =>
+                (section?[key] ?? Environment.GetEnvironmentVariable("CRAWLER_AI_" + key.ToUpperInvariant())) ?? string.Empty;
+
+            options.Enabled = ReadBool("enabled", options.Enabled);
+            options.BaseUrl = ReadString("baseUrl");
+            options.Model = ReadString("model");
+            options.ApiKey = ReadString("apiKey");
+            options.ApiKeyEnvironmentVariable = string.IsNullOrWhiteSpace(ReadString("apiKeyEnvironmentVariable"))
+                ? options.ApiKeyEnvironmentVariable
+                : ReadString("apiKeyEnvironmentVariable");
+            options.TimeoutSeconds = ReadInt("timeoutSeconds", options.TimeoutSeconds);
+            options.MaxInputChars = ReadInt("maxInputChars", options.MaxInputChars);
+            options.MaxConcurrency = ReadInt("maxConcurrency", options.MaxConcurrency);
+            options.Temperature = ReadDouble("temperature", options.Temperature);
+            options.MaxOutputTokens = ReadInt("maxOutputTokens", options.MaxOutputTokens);
+            options.CacheEntries = ReadInt("cacheEntries", options.CacheEntries);
+            options.CircuitBreakSeconds = ReadInt("circuitBreakSeconds", options.CircuitBreakSeconds);
+
+            return options;
         }
 
         // 新增：添加 HttpClient 工厂

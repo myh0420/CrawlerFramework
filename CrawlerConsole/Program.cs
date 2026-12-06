@@ -161,6 +161,9 @@ namespace CrawlerFramework.CrawlerConsole
                 config.RespectRobotsTxt = true;
             });
 
+            // 大模型抽取：无 appsettings 时读 CRAWLER_AI_* 环境变量，未启用则不替换本地规则
+            services.AddLlmAIHelper();
+
             // 添加HttpClient并配置
             services.AddHttpClient("CrawlerClient", client =>
             {

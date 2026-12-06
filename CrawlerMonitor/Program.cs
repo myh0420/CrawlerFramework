@@ -193,6 +193,9 @@ internal class Program
             // 添加爬虫核心服务
             services.AddAdvancedCrawler();
 
+            // 大模型抽取：crawlerConfig:AI 里 enabled=true 时才接管 IAIHelper，否则仍是本地规则
+            services.AddLlmAIHelper(configuration);
+
             // 内容块仓库：下载器落盘与定时回收必须用同一个目录，否则 GC 扫的是另一个空目录
             var blobDirectory = storage["blobDirectory"];
             services.AddSingleton(new ContentBlobStore(string.IsNullOrWhiteSpace(blobDirectory) ? null : blobDirectory));
