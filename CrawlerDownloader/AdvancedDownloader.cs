@@ -579,6 +579,9 @@ namespace CrawlerFramework.CrawlerDownloader
                                 {
                                     result.IsSuccess = false;
                                     result.ErrorMessage = antiBotResult.BlockReason;
+
+                                    // 标记成反爬拦截而不是普通失败：引擎据此对该域名整体退避
+                                    result.ErrorType = "AntiBot";
                                     return result;
                                 }
                             }
@@ -597,6 +600,8 @@ namespace CrawlerFramework.CrawlerDownloader
                     }
                     else
                     {
+                        // 429 是域名级限流，不是这一页的问题：下载器内部循环重试等于继续顶着限流打，
+                        // 直接带着 429 交给引擎，由调度器对该域名整体退避后再来。
                         // 4xx 中的确定性失败（404/410 等）重试不会改变结果，直接返回省掉两轮空转
                         if (HttpStatusPolicy.IsPermanentFailure(result.StatusCode))
                         {
@@ -648,6 +653,26 @@ namespace CrawlerFramework.CrawlerDownloader
                             }
                         }
                     }
+                }
+
+                // 429 = 域名在限流我们：下载器内部重试只会继续顶着限流打，而且会掩盖"整域被封"这件事。
+                // 直接带着 429 返回，由引擎交给调度器做域名级退避，冷却结束后再重来。
+                if (lastException is DownloadException { StatusCode: 429 } tooManyRequests)
+                {
+                    this.logger.LogWarning(
+                        "HTTP 429 for {Url}, skip in-downloader retries and hand over to domain backoff",
+                        request.Url);
+
+                    this.metrics?.RecordUrlFailed(new Uri(request.Url).Host, "http_429");
+                    return new DownloadResult
+                    {
+                        Url = request.Url,
+                        IsSuccess = false,
+                        StatusCode = 429,
+                        ErrorMessage = tooManyRequests.Message,
+                        ErrorType = "RateLimited",
+                        RequestId = request.RequestId,
+                    };
                 }
 
                 // 416 = 本地分片已经比服务端文件还长（文件被替换或变短）：丢掉分片，下次从 0 重下

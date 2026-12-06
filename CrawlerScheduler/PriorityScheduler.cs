@@ -687,6 +687,45 @@ public class PriorityScheduler : IScheduler
     }
 
     /// <summary>
+    /// 上报某域名命中封禁（429 / 反爬拦截），对该域名整体退避
+    /// </summary>
+    /// <param name="domain">域名</param>
+    /// <param name="reason">封禁原因</param>
+    public void ReportDomainBlock(string domain, string reason)
+    {
+        if (string.IsNullOrEmpty(domain))
+        {
+            return;
+        }
+
+        _delayManager.ReportBlock(domain);
+
+        var cooldown = _delayManager.GetBlockCooldown(domain);
+        if (cooldown > TimeSpan.Zero)
+        {
+            _logger.LogWarning(
+                "域名 {Domain} 触发封禁退避，{Seconds:F0} 秒内不再请求该域名（原因：{Reason}）",
+                domain,
+                cooldown.TotalSeconds,
+                reason);
+        }
+    }
+
+    /// <summary>
+    /// 上报某域名一次成功，用于逐级解除封禁退避
+    /// </summary>
+    /// <param name="domain">域名</param>
+    public void ReportDomainSuccess(string domain)
+    {
+        if (string.IsNullOrEmpty(domain))
+        {
+            return;
+        }
+
+        _delayManager.ReportSuccess(domain);
+    }
+
+    /// <summary>
     /// 标记请求处理失败，未超过重试上限时自动回到队列
     /// </summary>
     /// <param name="request">失败的请求</param>

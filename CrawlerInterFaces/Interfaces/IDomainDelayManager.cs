@@ -79,5 +79,24 @@ namespace CrawlerFramework.CrawlerInterFaces.Interfaces
         /// 获取域名当前的并发数
         /// </summary>
         int GetCurrentConcurrency(string domain);
+
+        /// <summary>
+        /// 上报一次封禁（429 / 反爬拦截），整段冷却该域名，连续命中时冷却时长按倍数增长
+        /// </summary>
+        /// <param name="domain">域名</param>
+        void ReportBlock(string domain);
+
+        /// <summary>
+        /// 上报一次成功请求，累计到阈值后把冷却等级降一级
+        /// </summary>
+        /// <param name="domain">域名</param>
+        void ReportSuccess(string domain);
+
+        /// <summary>
+        /// 该域名因封禁剩余多久才能再发请求（未处于封禁冷却返回 <see cref="TimeSpan.Zero"/>）
+        /// </summary>
+        /// <param name="domain">域名</param>
+        /// <returns>剩余封禁冷却时间</returns>
+        TimeSpan GetBlockCooldown(string domain);
     }
 }

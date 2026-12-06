@@ -92,6 +92,19 @@ public interface IScheduler : ICrawlerComponent
     /// <param name="retryable">是否允许重试；确定性失败（如 HTTP 404）传 false 直接进死信</param>
     /// <returns>是否已重新入队等待重试</returns>
     Task<bool> FailAsync(CrawlRequest request, string reason, bool retryable = true);
+
+    /// <summary>
+    /// 上报某域名命中封禁（429 / 反爬拦截），调度器会对该域名整体退避而不是继续按原速率打
+    /// </summary>
+    /// <param name="domain">域名</param>
+    /// <param name="reason">封禁原因，用于日志</param>
+    void ReportDomainBlock(string domain, string reason);
+
+    /// <summary>
+    /// 上报某域名一次成功，累计到阈值后逐级解除退避
+    /// </summary>
+    /// <param name="domain">域名</param>
+    void ReportDomainSuccess(string domain);
     /// <summary>
     /// 等待队列中的请求数量
     /// </summary>

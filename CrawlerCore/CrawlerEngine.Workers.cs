@@ -216,6 +216,15 @@ public partial class CrawlerEngine
             if (!downloadResult.IsSuccess)
             {
                 var retryable = !HttpStatusPolicy.IsPermanentFailure(downloadResult.StatusCode);
+
+                // 429 与反爬拦截不是"这一页运气不好"，而是整个域名在拒绝我们：
+                // 交给调度器做域名级退避，否则重试队列会继续按原速率铺满同一域名。
+                if (downloadResult.StatusCode == 429 ||
+                    string.Equals(downloadResult.ErrorType, "AntiBot", StringComparison.OrdinalIgnoreCase))
+                {
+                    this.ReportDomainBlock(request.Url, $"HTTP {downloadResult.StatusCode} {downloadResult.ErrorMessage}".Trim());
+                }
+
                 this.logger.LogWarning(
                     "Download failed for {Url} with HTTP {Status} (retryable: {Retryable})",
                     request.Url,
@@ -228,6 +237,9 @@ public partial class CrawlerEngine
                     retryable);
                 return;
             }
+
+            // 抓成功一次就累计恢复计数，被封过的域名会随成功次数逐级放开
+            this.ReportDomainSuccess(request.Url);
 
             // 记录域名性能数据用于动态调整任务优先级
             try
@@ -682,6 +694,42 @@ public partial class CrawlerEngine
             }
 
             return parseResult;
+        }
+    }
+
+    /// <summary>
+    /// 上报域名封禁，交给调度器做域名级退避.
+    /// </summary>
+    /// <param name="url">出问题的 URL.</param>
+    /// <param name="reason">封禁原因.</param>
+    private void ReportDomainBlock(string url, string reason)
+    {
+        try
+        {
+            var domain = new Uri(url).Host;
+            this.scheduler.ReportDomainBlock(domain, reason);
+        }
+        catch (Exception ex)
+        {
+            // 退避只是节流手段，取不到域名不能影响正常失败处理
+            this.logger.LogDebug(ex, "Failed to report domain block for {Url}", url);
+        }
+    }
+
+    /// <summary>
+    /// 上报域名成功，用于逐级解除封禁退避.
+    /// </summary>
+    /// <param name="url">成功的 URL.</param>
+    private void ReportDomainSuccess(string url)
+    {
+        try
+        {
+            var domain = new Uri(url).Host;
+            this.scheduler.ReportDomainSuccess(domain);
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogDebug(ex, "Failed to report domain success for {Url}", url);
         }
     }
 

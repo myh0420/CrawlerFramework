@@ -117,6 +117,10 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                 var configuredDelay = ReadRequestDelay(basicSection);
                 var configuredConcurrency = ReadPerDomainConcurrency(basicSection);
 
+                // 封禁退避参数和限速参数同源：都从 crawlerConfig 读，缺省时用库内默认值
+                manager.ConfigureBlockBackoff(
+                    ReadBlockBackoff(sp.GetService<IConfiguration>()?.GetSection("crawlerConfig:AntiBot:BlockBackoff")));
+
                 if (configuredDelay.HasValue || configuredConcurrency.HasValue)
                 {
                     manager.Configure(
@@ -152,12 +156,17 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                 static void Apply(SimpleDomainDelayManager target, AppCrawlerConfig config)
                 {
                     var basic = config?.CrawlerConfig?.Basic;
-                    if (basic == null)
+                    if (basic != null)
                     {
-                        return;
+                        target.Configure(basic.RequestDelay, basic.PerDomainMaxConcurrency);
                     }
 
-                    target.Configure(basic.RequestDelay, basic.PerDomainMaxConcurrency);
+                    // 退避参数也要跟着热更新走，否则改了配置得重启才生效
+                    var backoff = config?.CrawlerConfig?.AntiBot?.BlockBackoff;
+                    if (backoff != null)
+                    {
+                        target.ConfigureBlockBackoff(backoff);
+                    }
                 }
 
                 try
@@ -655,6 +664,48 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
             return int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var concurrency)
                 ? concurrency
                 : null;
+        }
+
+        /// <summary>
+        /// 从配置节读取封禁驱动退避参数，缺失的键沿用默认值.
+        /// </summary>
+        /// <param name="section">crawlerConfig:AntiBot:BlockBackoff 配置节.</param>
+        /// <returns>退避配置；整节缺失时返回 null，表示沿用库内默认值.</returns>
+        private static BlockBackoffConfig? ReadBlockBackoff(IConfigurationSection? section)
+        {
+            if (section == null || !section.Exists())
+            {
+                return null;
+            }
+
+            var config = new BlockBackoffConfig();
+
+            if (bool.TryParse(section["enabled"], out var enabled))
+            {
+                config.Enabled = enabled;
+            }
+
+            if (double.TryParse(section["baseCooldownSeconds"], NumberStyles.Float, CultureInfo.InvariantCulture, out var baseSeconds))
+            {
+                config.BaseCooldownSeconds = baseSeconds;
+            }
+
+            if (double.TryParse(section["maxCooldownSeconds"], NumberStyles.Float, CultureInfo.InvariantCulture, out var maxSeconds))
+            {
+                config.MaxCooldownSeconds = maxSeconds;
+            }
+
+            if (double.TryParse(section["multiplier"], NumberStyles.Float, CultureInfo.InvariantCulture, out var multiplier))
+            {
+                config.Multiplier = multiplier;
+            }
+
+            if (int.TryParse(section["recoverAfterSuccesses"], NumberStyles.Integer, CultureInfo.InvariantCulture, out var recover))
+            {
+                config.RecoverAfterSuccesses = recover;
+            }
+
+            return config;
         }
     }
 }

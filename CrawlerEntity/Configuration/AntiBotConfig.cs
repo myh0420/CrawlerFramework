@@ -22,5 +22,10 @@ namespace CrawlerFramework.CrawlerEntity.Configuration
         /// Gets or sets 重试策略配置，定义了当请求失败时的重试次数、延迟和退避算法.
         /// </summary>
         public RetryPolicyConfig RetryPolicy { get; set; } = new RetryPolicyConfig();
+
+        /// <summary>
+        /// Gets or sets 封禁驱动的域名退避配置：命中 429 / 反爬拦截后整段冷却该域名.
+        /// </summary>
+        public BlockBackoffConfig BlockBackoff { get; set; } = new BlockBackoffConfig();
     }
 }

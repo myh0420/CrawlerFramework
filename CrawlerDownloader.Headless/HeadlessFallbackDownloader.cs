@@ -93,6 +93,19 @@ public class HeadlessFallbackDownloader : IDownloader
     {
         var httpResult = await this.primary.DownloadAsync(request);
 
+        // 429 / 反爬拦截是域名在拒绝我们，不是"页面需要 JS 渲染"：
+        // 这时候再用浏览器去拉同一个域名，等于换个方式继续顶限流，还会把封禁信号洗成"成功"。
+        if (IsBlockedResult(httpResult))
+        {
+            this.logger.LogWarning(
+                "Primary download blocked (HTTP {Status} {ErrorType}), skip headless fallback: {Url}",
+                httpResult!.StatusCode,
+                httpResult.ErrorType,
+                request.Url);
+
+            return httpResult;
+        }
+
         if (!HeadlessRenderPolicy.ShouldRender(httpResult, this.minContentLength))
         {
             return httpResult;
@@ -164,6 +177,23 @@ public class HeadlessFallbackDownloader : IDownloader
             IsSuccess = false,
             ErrorMessage = "headless fallback returned no result",
         };
+    }
+
+    /// <summary>
+    /// 判断下载结果是否属于"域名在拒绝我们"（限流 / 反爬），这类结果不该再走浏览器渲染.
+    /// </summary>
+    /// <param name="result">主下载器结果.</param>
+    /// <returns>是否属于封禁类失败.</returns>
+    private static bool IsBlockedResult(DownloadResult? result)
+    {
+        if (result == null || result.IsSuccess)
+        {
+            return false;
+        }
+
+        return result.StatusCode == 429 ||
+               string.Equals(result.ErrorType, "AntiBot", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(result.ErrorType, "RateLimited", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <inheritdoc/>

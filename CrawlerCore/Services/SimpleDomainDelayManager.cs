@@ -7,6 +7,7 @@ namespace  CrawlerFramework.CrawlerCore.Services
     using System;
     using System.Collections.Concurrent;
     using System.Threading.Tasks;
+    using CrawlerFramework.CrawlerEntity.Configuration;
     using CrawlerFramework.CrawlerInterFaces.Interfaces;
 
     /// <summary>
@@ -80,6 +81,16 @@ namespace  CrawlerFramework.CrawlerCore.Services
         private int defaultMaxConcurrency = 5;
 
         /// <summary>
+        /// 每个域名的封禁退避状态：连续命中次数、连续成功次数、冷却截止时间.
+        /// </summary>
+        private readonly ConcurrentDictionary<string, BlockState> blockStates = [];
+
+        /// <summary>
+        /// 封禁退避配置，未配置时用默认值（15 秒起、翻倍、600 秒封顶）.
+        /// </summary>
+        private BlockBackoffConfig blockBackoff = new BlockBackoffConfig();
+
+        /// <summary>
         /// 用配置值覆盖默认延迟与默认每域名并发数；未配置的域名都走这两个默认值.
         /// </summary>
         /// <param name="delay">默认请求间隔，小于等于 0 时退回 1 秒.</param>
@@ -91,6 +102,149 @@ namespace  CrawlerFramework.CrawlerCore.Services
         }
 
         /// <summary>
+        /// 覆盖封禁退避参数；配置非法时退回默认值，不让一个坏配置把域名永久冷却.
+        /// </summary>
+        /// <param name="config">封禁退避配置.</param>
+        public void ConfigureBlockBackoff(BlockBackoffConfig? config)
+        {
+            this.blockBackoff = NormalizeBlockBackoff(config);
+        }
+
+        /// <summary>
+        /// 上报一次封禁：冷却时长按 base × multiplier^(n-1) 增长，封顶 max.
+        /// </summary>
+        /// <param name="domain">域名.</param>
+        public void ReportBlock(string domain)
+        {
+            if (!this.blockBackoff.Enabled || string.IsNullOrEmpty(domain))
+            {
+                return;
+            }
+
+            var lockObj = this.gateLocks.GetOrAdd(domain, _ => new object());
+
+            lock (lockObj)
+            {
+                var state = this.blockStates.GetOrAdd(domain, _ => new BlockState());
+                state.ConsecutiveBlocks++;
+                state.SuccessStreak = 0;
+
+                var seconds = this.ComputeCooldownSeconds(state.ConsecutiveBlocks);
+                var cooldown = TimeSpan.FromSeconds(seconds);
+                var until = DateTime.UtcNow + cooldown;
+
+                if (until > state.CooldownUntil)
+                {
+                    state.CooldownUntil = until;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 上报一次成功：累计 RecoverAfterSuccesses 次后把冷却等级降一级.
+        /// </summary>
+        /// <param name="domain">域名.</param>
+        public void ReportSuccess(string domain)
+        {
+            if (!this.blockBackoff.Enabled || string.IsNullOrEmpty(domain))
+            {
+                return;
+            }
+
+            if (!this.blockStates.TryGetValue(domain, out var state))
+            {
+                return;
+            }
+
+            var lockObj = this.gateLocks.GetOrAdd(domain, _ => new object());
+
+            lock (lockObj)
+            {
+                if (state.ConsecutiveBlocks == 0)
+                {
+                    state.SuccessStreak = 0;
+                    return;
+                }
+
+                state.SuccessStreak++;
+                if (state.SuccessStreak >= this.blockBackoff.RecoverAfterSuccesses)
+                {
+                    state.SuccessStreak = 0;
+                    state.ConsecutiveBlocks--;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 该域名因封禁剩余多久才能再发请求.
+        /// </summary>
+        /// <param name="domain">域名.</param>
+        /// <returns>剩余冷却时间.</returns>
+        public TimeSpan GetBlockCooldown(string domain)
+        {
+            if (!this.blockBackoff.Enabled || string.IsNullOrEmpty(domain))
+            {
+                return TimeSpan.Zero;
+            }
+
+            if (!this.blockStates.TryGetValue(domain, out var state))
+            {
+                return TimeSpan.Zero;
+            }
+
+            // DateTime 是 64 位，读写在 x64 上是原子的，这里只需判断剩余量
+            var remaining = state.CooldownUntil - DateTime.UtcNow;
+            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+        }
+
+        /// <summary>
+        /// 按连续命中次数算冷却秒数.
+        /// </summary>
+        /// <param name="consecutiveBlocks">连续命中次数（从 1 开始）.</param>
+        /// <returns>冷却秒数.</returns>
+        private double ComputeCooldownSeconds(int consecutiveBlocks)
+        {
+            var exponent = Math.Max(0, consecutiveBlocks - 1);
+            var seconds = this.blockBackoff.BaseCooldownSeconds * Math.Pow(this.blockBackoff.Multiplier, exponent);
+            if (double.IsNaN(seconds) || double.IsInfinity(seconds))
+            {
+                return this.blockBackoff.MaxCooldownSeconds;
+            }
+
+            return Math.Clamp(seconds, this.blockBackoff.BaseCooldownSeconds, this.blockBackoff.MaxCooldownSeconds);
+        }
+
+        /// <summary>
+        /// 把配置收敛到可用区间：base > 0、max ≥ base、multiplier ≥ 1、恢复阈值 ≥ 1.
+        /// </summary>
+        /// <param name="config">原始配置.</param>
+        /// <returns>收敛后的配置.</returns>
+        private static BlockBackoffConfig NormalizeBlockBackoff(BlockBackoffConfig? config)
+        {
+            var fallback = new BlockBackoffConfig();
+            if (config == null)
+            {
+                return fallback;
+            }
+
+            var baseSeconds = config.BaseCooldownSeconds > 0 ? config.BaseCooldownSeconds : fallback.BaseCooldownSeconds;
+            var maxSeconds = config.MaxCooldownSeconds > 0 ? config.MaxCooldownSeconds : fallback.MaxCooldownSeconds;
+            if (maxSeconds < baseSeconds)
+            {
+                maxSeconds = baseSeconds;
+            }
+
+            return new BlockBackoffConfig
+            {
+                Enabled = config.Enabled,
+                BaseCooldownSeconds = baseSeconds,
+                MaxCooldownSeconds = maxSeconds,
+                Multiplier = config.Multiplier >= 1.0 ? config.Multiplier : fallback.Multiplier,
+                RecoverAfterSuccesses = config.RecoverAfterSuccesses >= 1 ? config.RecoverAfterSuccesses : 1,
+            };
+        }
+
+        /// <summary>
         /// 距该域名下次可发请求还剩多久，冷却已结束返回 <see cref="TimeSpan.Zero"/>.
         /// </summary>
         /// <param name="domain">域名.</param>
@@ -98,13 +252,21 @@ namespace  CrawlerFramework.CrawlerCore.Services
         /// <returns>剩余冷却时间.</returns>
         public TimeSpan GetRemainingDelay(string domain, string requestType)
         {
+            var blockRemaining = this.GetBlockCooldown(domain);
+
             if (!this.lastAccessTimes.TryGetValue(domain, out var lastAccess))
             {
-                return TimeSpan.Zero;
+                return blockRemaining;
             }
 
             var remaining = lastAccess + this.GetDelayForRequestType(domain, requestType) - DateTime.UtcNow;
-            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+            if (remaining < TimeSpan.Zero)
+            {
+                remaining = TimeSpan.Zero;
+            }
+
+            // 封禁冷却通常比常规限速间隔长得多，两者取大，避免被限速值掩盖
+            return blockRemaining > remaining ? blockRemaining : remaining;
         }
 
         /// <summary>
@@ -125,6 +287,11 @@ namespace  CrawlerFramework.CrawlerCore.Services
         /// <returns>如果可以处理则返回true，否则返回false.</returns>
         public Task<bool> CanProcessAsync(string domain, string requestType)
         {
+            if (this.GetBlockCooldown(domain) > TimeSpan.Zero)
+            {
+                return Task.FromResult(false);
+            }
+
             if (!this.lastAccessTimes.TryGetValue(domain, out DateTime value))
             {
                 return Task.FromResult(true);
@@ -170,6 +337,13 @@ namespace  CrawlerFramework.CrawlerCore.Services
 
             lock (lockObj)
             {
+                // 封禁冷却优先于常规限速：命中过 429 / 反爬的域名整段停手
+                var blockRemaining = this.GetBlockCooldown(domain);
+                if (blockRemaining > TimeSpan.Zero)
+                {
+                    return new DomainGateDecision(false, blockRemaining);
+                }
+
                 var delay = this.GetDelayForRequestType(domain, requestType);
                 var now = DateTime.UtcNow;
 
@@ -362,6 +536,27 @@ namespace  CrawlerFramework.CrawlerCore.Services
             }
 
             return delay;
+        }
+
+        /// <summary>
+        /// 单个域名的封禁退避状态.
+        /// </summary>
+        private sealed class BlockState
+        {
+            /// <summary>
+            /// Gets or sets 连续命中封禁的次数，决定冷却等级.
+            /// </summary>
+            public int ConsecutiveBlocks { get; set; }
+
+            /// <summary>
+            /// Gets or sets 当前冷却等级下累计的成功次数.
+            /// </summary>
+            public int SuccessStreak { get; set; }
+
+            /// <summary>
+            /// Gets or sets 冷却截止时间（UTC）.
+            /// </summary>
+            public DateTime CooldownUntil { get; set; }
         }
     }
 }
