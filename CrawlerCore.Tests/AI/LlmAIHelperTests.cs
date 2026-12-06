@@ -149,6 +149,54 @@ public class LlmAIHelperTests
         Assert.Equal("分段输出", LlmAIHelper.ReadContent(arrayShape));
     }
 
+    [Fact]
+    public async Task ExtractMainContentAsync_WhenRuleContentIsLong_SkipsModel()
+    {
+        var longBody = string.Concat(Enumerable.Repeat("这是一段足够长的正文内容，用来验证规则抽取的长度门槛是否生效。", 12));
+        var html = $"<html><body><h1>标题</h1><p>{longBody}</p></body></html>";
+        var (helper, handler) = CreateHelper(_ => OkResponse("不该被调用"));
+
+        var result = await helper.ExtractMainContentAsync(html, "https://example.com/a");
+
+        Assert.Equal(0, handler.Calls);
+        Assert.Contains("这是一段足够长的正文内容", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ExtractMainContentAsync_WhenThresholdIsZero_AlwaysCallsModel()
+    {
+        var longBody = string.Concat(Enumerable.Repeat("这是一段足够长的正文内容，用来验证强制调用模型的分支。", 12));
+        var html = $"<html><body><p>{longBody}</p></body></html>";
+        var (helper, handler) = CreateHelper(_ => OkResponse("模型结果"), options => options.MinRuleContentChars = 0);
+
+        var result = await helper.ExtractMainContentAsync(html, "https://example.com/a");
+
+        Assert.Equal(1, handler.Calls);
+        Assert.Equal("模型结果", result);
+    }
+
+    [Fact]
+    public async Task AnalyzeStructureAsync_ByDefault_UsesLocalReport()
+    {
+        var (helper, handler) = CreateHelper(_ => OkResponse("模型结构"));
+
+        var result = await helper.AnalyzeStructureAsync(SampleHtml, "https://example.com/a");
+
+        Assert.Equal(0, handler.Calls);
+        Assert.Contains("HTML结构分析报告", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AnalyzeStructureAsync_WhenEnabled_CallsModel()
+    {
+        var (helper, handler) = CreateHelper(_ => OkResponse("模型结构"), options => options.AnalyzeStructureWithLlm = true);
+
+        var result = await helper.AnalyzeStructureAsync(SampleHtml, "https://example.com/a");
+
+        Assert.Equal(1, handler.Calls);
+        Assert.Equal("模型结构", result);
+    }
+
     private static (string System, string User) ParseBody(string body)
     {
         using var document = JsonDocument.Parse(body);

@@ -78,6 +78,18 @@ public sealed class LlmOptions
     public int CircuitBreakSeconds { get; set; } = 60;
 
     /// <summary>
+    /// Gets or sets 走模型前先跑规则抽取的内容长度门槛。规则抽取的正文达到该长度就不再调模型；
+    /// 设为 0 表示每页都调模型（成本最高）。
+    /// </summary>
+    public int MinRuleContentChars { get; set; } = 300;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether 结构分析是否也交给模型。默认关闭：
+    /// 结构分析对抽取结果没有增益，只用于诊断，交给模型等于每页多一次调用。
+    /// </summary>
+    public bool AnalyzeStructureWithLlm { get; set; }
+
+    /// <summary>
     /// Gets a value indicating whether 是否具备调用条件。本地 vLLM / Ollama 可以不配密钥，因此只强制要求地址与模型名。
     /// </summary>
     public bool IsConfigured => this.Enabled

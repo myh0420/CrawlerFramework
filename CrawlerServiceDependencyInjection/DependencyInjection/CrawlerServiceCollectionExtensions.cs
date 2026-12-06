@@ -355,6 +355,8 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
             options.MaxOutputTokens = ReadInt("maxOutputTokens", options.MaxOutputTokens);
             options.CacheEntries = ReadInt("cacheEntries", options.CacheEntries);
             options.CircuitBreakSeconds = ReadInt("circuitBreakSeconds", options.CircuitBreakSeconds);
+            options.MinRuleContentChars = ReadInt("minRuleContentChars", options.MinRuleContentChars);
+            options.AnalyzeStructureWithLlm = ReadBool("analyzeStructureWithLlm", options.AnalyzeStructureWithLlm);
 
             return options;
         }

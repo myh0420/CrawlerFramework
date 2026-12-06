@@ -152,14 +152,26 @@ public sealed class LlmAIHelper : IAIHelper, IDisposable
             return string.Empty;
         }
 
+        // 先跑本地规则：正文够长说明结构规整，没必要花钱调模型
+        var ruleText = await this.fallback.ExtractMainContentAsync(document, url).ConfigureAwait(false);
+        if (this.IsRuleContentStrongEnough(ruleText))
+        {
+            this.logger.LogDebug(
+                "Rule-based content is strong enough ({Length} chars >= {Threshold}), skipping LLM. Url={Url}",
+                ruleText.Length,
+                this.options.MinRuleContentChars,
+                url);
+            return ruleText;
+        }
+
         var text = ToPlainText(document.DocumentNode);
         if (string.IsNullOrWhiteSpace(text))
         {
-            return string.Empty;
+            return ruleText;
         }
 
         var result = await this.CompleteAsync("main", MainContentInstruction, text, url).ConfigureAwait(false);
-        return result ?? await this.fallback.ExtractMainContentAsync(document, url).ConfigureAwait(false);
+        return result ?? ruleText;
     }
 
     /// <summary>
@@ -219,14 +231,31 @@ public sealed class LlmAIHelper : IAIHelper, IDisposable
             return string.Empty;
         }
 
+        // 结构分析只用于诊断，默认仍走本地报告，避免每页多一次模型调用
+        if (!this.options.AnalyzeStructureWithLlm)
+        {
+            return await this.fallback.AnalyzeStructureAsync(document, url).ConfigureAwait(false);
+        }
+
         var text = ToPlainText(document.DocumentNode);
         if (string.IsNullOrWhiteSpace(text))
         {
-            return string.Empty;
+            return await this.fallback.AnalyzeStructureAsync(document, url).ConfigureAwait(false);
         }
 
         var result = await this.CompleteAsync("structure", StructureInstruction, text, url).ConfigureAwait(false);
         return result ?? await this.fallback.AnalyzeStructureAsync(document, url).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 规则抽取的正文是否已足够好，好到不需要模型。
+    /// </summary>
+    /// <param name="ruleText">规则抽取结果。</param>
+    /// <returns>是否跳过模型。</returns>
+    private bool IsRuleContentStrongEnough(string ruleText)
+    {
+        var threshold = this.options.MinRuleContentChars;
+        return threshold > 0 && !string.IsNullOrWhiteSpace(ruleText) && ruleText.Length >= threshold;
     }
 
     /// <summary>
