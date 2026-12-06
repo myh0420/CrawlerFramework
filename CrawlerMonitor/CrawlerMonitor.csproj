@@ -40,6 +40,7 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\CrawlerCore\CrawlerCore.csproj" />
+		<ProjectReference Include="..\CrawlerDownloader.Headless\CrawlerDownloader.Headless.csproj" />
 		<ProjectReference Include="..\CrawlerServiceDependencyInjection\CrawlerServiceDependencyInjection.csproj" />
 		<ProjectReference Include="..\CrawlerStorage\CrawlerStorage.csproj" />
 	</ItemGroup>

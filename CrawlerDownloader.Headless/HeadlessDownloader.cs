@@ -151,6 +151,33 @@ public class HeadlessDownloader : IDownloader, IPlugin
             var page = await context.NewPageAsync();
             page.SetDefaultTimeout((float)this.options.NavigationTimeout.TotalMilliseconds);
 
+            // 渲染前挂监听：SPA 的正文常来自接口 JSON，DOM 里反而拿不到
+            ApiResponseCollector? apiCollector = null;
+            if (this.options.CaptureApiResponses)
+            {
+                apiCollector = new ApiResponseCollector(this.options.MaxCapturedResponses, this.options.MaxCapturedResponseChars);
+                page.Response += async (_, response) =>
+                {
+                    try
+                    {
+                        var contentType = response.Headers.TryGetValue("content-type", out var rawContentType)
+                            ? rawContentType
+                            : string.Empty;
+                        if (!ApiResponseCollector.IsCandidate(response.Status, contentType, response.Request.ResourceType))
+                        {
+                            return;
+                        }
+
+                        var body = await response.BodyAsync().ConfigureAwait(false);
+                        apiCollector.TryAdd(response.Url, response.Status, contentType, body);
+                    }
+                    catch (Exception ex)
+                    {
+                        this.logger.LogDebug(ex, "Failed to capture API response: {Url}", response.Url);
+                    }
+                };
+            }
+
             var response = await page.GotoAsync(request.Url, new PageGotoOptions
             {
                 WaitUntil = WaitUntilState.DOMContentLoaded,
@@ -193,6 +220,7 @@ public class HeadlessDownloader : IDownloader, IPlugin
                 Headers = headers,
                 IsSuccess = response?.Ok ?? false,
                 RequestId = request.RequestId,
+                ApiResponses = apiCollector?.Captured.ToList() ?? [],
             };
         }
         catch (Exception ex)

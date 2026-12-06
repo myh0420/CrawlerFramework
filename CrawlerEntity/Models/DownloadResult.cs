@@ -73,4 +73,9 @@ public class DownloadResult
     /// 请求ID
     /// </summary>
     public string RequestId { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets 渲染期间捕获的后台 API 响应（仅无头渲染路径会产生，受条数与长度上限约束）。
+    /// </summary>
+    public List<CapturedApiResponse> ApiResponses { get; set; } = [];
 }

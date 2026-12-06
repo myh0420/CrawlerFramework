@@ -125,6 +125,9 @@ public partial class AdvancedParser : IParser, IPlugin
                 return result;
             }
 
+            // 渲染阶段捕获的接口数据先挂上：SPA 页面即使 DOM 为空也能拿到结构化内容
+            this.AttachApiResponses(result, downloadResult);
+
             if (string.IsNullOrEmpty(downloadResult.Content))
             {
                 this.logger.LogWarning("ParseAsync called with empty content for {Url}", downloadResult.Url);
@@ -269,6 +272,36 @@ public partial class AdvancedParser : IParser, IPlugin
     // 使用GeneratedRegexAttribute在编译时生成正则表达式
     [System.Text.RegularExpressions.GeneratedRegex(@"\s+")]
     private static partial System.Text.RegularExpressions.Regex WhitespaceRegex();
+
+    /// <summary>
+    /// 把无头渲染捕获的后台接口响应挂到解析结果里.
+    /// </summary>
+    /// <param name="result">解析结果.</param>
+    /// <param name="downloadResult">下载结果.</param>
+    private void AttachApiResponses(ParseResult result, DownloadResult downloadResult)
+    {
+        if (downloadResult.ApiResponses is not { Count: > 0 })
+        {
+            return;
+        }
+
+        var list = new List<Dictionary<string, object>>(downloadResult.ApiResponses.Count);
+        foreach (var api in downloadResult.ApiResponses)
+        {
+            list.Add(new Dictionary<string, object>
+            {
+                ["url"] = api.Url,
+                ["status"] = api.StatusCode,
+                ["contentType"] = api.ContentType,
+                ["originalLength"] = api.OriginalLength,
+                ["truncated"] = api.IsTruncated,
+                ["body"] = api.Body,
+            });
+        }
+
+        result.ExtractedData["apiResponses"] = list;
+        this.logger.LogDebug("Attached {Count} captured API responses for {Url}", list.Count, downloadResult.Url);
+    }
 
     /// <summary>
     /// 初始化默认提取器，包括链接提取器、元数据提取器和内容提取器.

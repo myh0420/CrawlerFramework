@@ -7,6 +7,7 @@ using CrawlerFramework.CrawlerCore;
 using CrawlerFramework.CrawlerCore.Configuration;
 using CrawlerFramework.CrawlerCore.Logging;
 using CrawlerFramework.CrawlerCore.Services;
+using CrawlerFramework.CrawlerDownloader.Headless;
 using CrawlerFramework.CrawlerEntity.Storage;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
 using CrawlerFramework.CrawlerMonitor.Hubs;
@@ -213,6 +214,21 @@ internal class Program
 
             // 添加下载器
             services.AddCrawlerDownloader(useProxies: false);
+
+            // 动态渲染兜底：默认关闭；打开后仅在直连结果是 JS 壳页时才启动浏览器，
+            // 同时捕获 XHR/fetch 的 JSON 响应，SPA 站点可以直接读接口数据。
+            var headless = configuration.GetSection("crawlerConfig:Headless");
+            if (bool.TryParse(headless["enabled"], out var headlessEnabled) && headlessEnabled)
+            {
+                services.AddHeadlessFallback(options =>
+                {
+                    options.Headless = !bool.TryParse(headless["headless"], out var headful) || headful;
+                    options.MaxConcurrentPages = int.TryParse(headless["maxConcurrentPages"], out var pages) ? pages : 2;
+                    options.CaptureApiResponses = !bool.TryParse(headless["captureApiResponses"], out var capture) || capture;
+                    options.MaxCapturedResponses = int.TryParse(headless["maxCapturedResponses"], out var maxResponses) ? maxResponses : 20;
+                    options.MaxCapturedResponseChars = int.TryParse(headless["maxCapturedResponseChars"], out var maxChars) ? maxChars : 32768;
+                });
+            }
 
             // 添加解析器
             services.AddCrawlerParser();

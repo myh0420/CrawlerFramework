@@ -49,4 +49,20 @@ public class HeadlessOptions
         "--no-sandbox",
         "--disable-blink-features=AutomationControlled",
     ];
+
+    /// <summary>
+    /// Gets or sets a value indicating whether 是否捕获渲染期间的 XHR/fetch JSON 响应。
+    /// SPA 站点的正文往往由接口返回，捕获后可以直接读接口数据，不必依赖 DOM。
+    /// </summary>
+    public bool CaptureApiResponses { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets 单页最多保留多少条 API 响应。
+    /// </summary>
+    public int MaxCapturedResponses { get; set; } = 20;
+
+    /// <summary>
+    /// Gets or sets 单条响应体最长保留字符数，超出部分截断，避免接口把存储撑爆。
+    /// </summary>
+    public int MaxCapturedResponseChars { get; set; } = 32768;
 }
