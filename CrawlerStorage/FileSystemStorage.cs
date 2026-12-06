@@ -15,12 +15,13 @@ using CrawlerFramework.CrawlerInterFaces.Interfaces;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using OpenTelemetry.Trace;
 
 /// <summary>
 /// 文件系统存储提供程序.
 /// </summary>
-public class FileSystemStorage : IStorageProvider, IMetadataStore
+public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseIndex
 {
     /// <summary>
     /// 空壳页在错误分布里的桶名（HTTP 成功但没拿到有效内容）.
@@ -68,6 +69,41 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
     private int indexReady;
 
     /// <summary>
+    /// 后台 API 捕获索引文件（每行一个 JSON 条目，追加写）.
+    /// </summary>
+    private readonly string apiIndexPath;
+
+    /// <summary>
+    /// 接口索引的内存副本，key 为「页面地址 + 接口地址」，同键后写覆盖先写.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, ApiResponseIndexEntry> apiIndex = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// 接口索引一次性加载的互斥量.
+    /// </summary>
+    private readonly SemaphoreSlim apiIndexGate = new(1, 1);
+
+    /// <summary>
+    /// 接口索引是否已加载（1 表示完成）.
+    /// </summary>
+    private int apiIndexReady;
+
+    /// <summary>
+    /// 接口索引文件写锁：追加写要保证整行不被打断.
+    /// </summary>
+    private readonly object apiIndexFileLock = new();
+
+    /// <summary>
+    /// 自上次压缩以来追加的行数，超过阈值后重写文件去掉重复行.
+    /// </summary>
+    private int apiIndexAppendedLines;
+
+    /// <summary>
+    /// 触发压缩的追加行数阈值.
+    /// </summary>
+    private const int ApiIndexCompactThreshold = 20000;
+
+    /// <summary>
     /// Initializes a new instance of the <see cref="FileSystemStorage"/> class.
     /// 初始化文件系统存储提供程序.
     /// </summary>
@@ -78,6 +114,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
         this.baseDirectory = baseDirectory ?? CrawlerDefaults.FileSystemDirectory;
         this.contentDirectory = Path.Combine(this.baseDirectory, "content");
         this.metadataDirectory = Path.Combine(this.baseDirectory, "metadata");
+        this.apiIndexPath = Path.Combine(this.metadataDirectory, "api_index.jsonl");
         this.logger = logger ?? NullLogger<FileSystemStorage>.Instance;
 
         this.jsonSettings = new JsonSerializerSettings
@@ -116,6 +153,16 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
 
             await this.SaveUrlStateAsync(urlState);
             this.IndexState(urlState);
+
+            // 接口索引是辅助能力：写失败只影响检索，不能让整页存储失败
+            try
+            {
+                await this.AppendApiIndexAsync(result).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogWarning(ex, "Failed to append API response index for {Url}", result.Request.Url);
+            }
 
             this.logger.LogDebug("Saved content for {Url}", result.Request.Url);
             span.SetAttribute("success", true);
@@ -941,6 +988,326 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore
         catch
         {
             return null;
+        }
+    }
+
+    /// <summary>
+    /// 把本次抓到的接口写入跨页索引.
+    /// </summary>
+    /// <param name="result">爬取结果.</param>
+    /// <returns>任务.</returns>
+    private async Task AppendApiIndexAsync(CrawlResult result)
+    {
+        var captured = ExtractCapturedResponses(result);
+        if (captured.Count == 0)
+        {
+            return;
+        }
+
+        var pageUrl = result.Request.Url;
+        var capturedAt = result.ProcessedAt == default ? DateTime.UtcNow : result.ProcessedAt;
+        var lines = new List<string>(captured.Count);
+
+        foreach (var item in captured)
+        {
+            if (string.IsNullOrWhiteSpace(item.Url))
+            {
+                continue;
+            }
+
+            var entry = new ApiResponseIndexEntry
+            {
+                PageUrl = pageUrl,
+                ApiUrl = item.Url,
+                StatusCode = item.StatusCode,
+                ContentType = item.ContentType,
+                OriginalLength = item.OriginalLength,
+                IsTruncated = item.IsTruncated,
+                CapturedAt = capturedAt,
+            };
+
+            this.apiIndex[BuildApiIndexKey(entry)] = entry;
+            lines.Add(JsonConvert.SerializeObject(entry));
+        }
+
+        if (lines.Count == 0)
+        {
+            return;
+        }
+
+        await this.EnsureDirectoriesForApiIndexAsync().ConfigureAwait(false);
+
+        lock (this.apiIndexFileLock)
+        {
+            File.AppendAllText(this.apiIndexPath, string.Join(Environment.NewLine, lines) + Environment.NewLine, Encoding.UTF8);
+        }
+
+        if (Interlocked.Add(ref this.apiIndexAppendedLines, lines.Count) >= ApiIndexCompactThreshold)
+        {
+            await this.CompactApiIndexAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// 按关键字检索已捕获的接口记录.
+    /// </summary>
+    /// <param name="query">关键字，同时匹配接口地址与页面地址.</param>
+    /// <param name="pageHost">限定页面所属域名.</param>
+    /// <param name="limit">返回条数上限.</param>
+    /// <param name="cancellationToken">取消令牌.</param>
+    /// <returns>按抓取时间倒序的索引条目.</returns>
+    public async Task<IReadOnlyList<ApiResponseIndexEntry>> SearchApiResponsesAsync(
+        string? query,
+        string? pageHost,
+        int limit,
+        CancellationToken cancellationToken = default)
+    {
+        await this.EnsureApiIndexLoadedAsync(cancellationToken).ConfigureAwait(false);
+
+        var take = Math.Clamp(limit <= 0 ? 50 : limit, 1, 500);
+        var keyword = query?.Trim();
+
+        IEnumerable<ApiResponseIndexEntry> items = this.apiIndex.Values;
+
+        if (!string.IsNullOrEmpty(keyword))
+        {
+            items = items.Where(e =>
+                e.ApiUrl.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
+                e.PageUrl.Contains(keyword, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (!string.IsNullOrEmpty(pageHost))
+        {
+            var host = pageHost.Trim();
+            items = items.Where(e => GetHostOrEmpty(e.PageUrl).Equals(host, StringComparison.OrdinalIgnoreCase));
+        }
+
+        return items
+            .OrderByDescending(e => e.CapturedAt)
+            .ThenBy(e => e.ApiUrl, StringComparer.Ordinal)
+            .Take(take)
+            .ToList();
+    }
+
+    /// <summary>
+    /// 从解析结果里取出捕获的接口列表.
+    /// </summary>
+    /// <remarks>
+    /// 解析器写入的是 <c>List&lt;Dictionary&lt;string, object&gt;&gt;</c>（键为小写 url/status/...），
+    /// 而从磁盘读回来的记录又会变成 JArray，两种形态都要能吃。
+    /// 统一先转成 JToken 再按不区分大小写的键名取，避免各写入方各用一套命名就静默丢数据。
+    /// </remarks>
+    /// <param name="result">爬取结果.</param>
+    /// <returns>接口列表.</returns>
+    private static List<CapturedApiResponse> ExtractCapturedResponses(CrawlResult result)
+    {
+        var extracted = result.ParseResult?.ExtractedData;
+        if (extracted == null || !extracted.TryGetValue("apiResponses", out var raw) || raw == null)
+        {
+            return [];
+        }
+
+        try
+        {
+            var token = raw as JToken ?? JToken.FromObject(raw);
+            if (token is not JArray array || array.Count == 0)
+            {
+                return [];
+            }
+
+            var list = new List<CapturedApiResponse>(array.Count);
+            foreach (var item in array.OfType<JObject>())
+            {
+                var url = ReadString(item, "url");
+                if (string.IsNullOrWhiteSpace(url))
+                {
+                    continue;
+                }
+
+                list.Add(new CapturedApiResponse
+                {
+                    Url = url!,
+                    StatusCode = ReadInt(item, "status", "statusCode"),
+                    ContentType = ReadString(item, "contentType") ?? string.Empty,
+                    OriginalLength = ReadInt(item, "originalLength"),
+                    IsTruncated = ReadBool(item, "truncated", "isTruncated"),
+                });
+            }
+
+            return list;
+        }
+        catch (Exception)
+        {
+            // 抓到的结构千奇百怪，索引拿不到就当这次没有接口数据，不影响主流程
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// 按不区分大小写的键名读取字符串字段.
+    /// </summary>
+    /// <param name="obj">JSON 对象.</param>
+    /// <param name="name">键名.</param>
+    /// <returns>字符串值，缺失时返回 null.</returns>
+    private static string? ReadString(JObject obj, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            var value = obj.GetValue(name, StringComparison.OrdinalIgnoreCase)?.Value<string>();
+            if (!string.IsNullOrEmpty(value))
+            {
+                return value;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 按不区分大小写的键名读取整数字段.
+    /// </summary>
+    /// <param name="obj">JSON 对象.</param>
+    /// <param name="name">键名.</param>
+    /// <returns>整数值，缺失或类型不符时返回 0.</returns>
+    private static int ReadInt(JObject obj, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            var token = obj.GetValue(name, StringComparison.OrdinalIgnoreCase);
+            if (token != null && int.TryParse(token.ToString(), out var value))
+            {
+                return value;
+            }
+        }
+
+        return 0;
+    }
+
+    /// <summary>
+    /// 按不区分大小写的键名读取布尔字段.
+    /// </summary>
+    /// <param name="obj">JSON 对象.</param>
+    /// <param name="name">键名.</param>
+    /// <returns>布尔值，缺失或类型不符时返回 false.</returns>
+    private static bool ReadBool(JObject obj, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            var token = obj.GetValue(name, StringComparison.OrdinalIgnoreCase);
+            if (token != null && bool.TryParse(token.ToString(), out var value))
+            {
+                return value;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 首次检索时把索引文件读进内存.
+    /// </summary>
+    /// <param name="cancellationToken">取消令牌.</param>
+    /// <returns>任务.</returns>
+    private async Task EnsureApiIndexLoadedAsync(CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref this.apiIndexReady) == 1)
+        {
+            return;
+        }
+
+        await this.apiIndexGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (this.apiIndexReady == 1)
+            {
+                return;
+            }
+
+            if (File.Exists(this.apiIndexPath))
+            {
+                var lines = await File.ReadAllLinesAsync(this.apiIndexPath, cancellationToken).ConfigureAwait(false);
+                foreach (var line in lines)
+                {
+                    if (string.IsNullOrWhiteSpace(line))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        var entry = JsonConvert.DeserializeObject<ApiResponseIndexEntry>(line);
+                        if (entry != null)
+                        {
+                            this.apiIndex[BuildApiIndexKey(entry)] = entry;
+                        }
+                    }
+                    catch (JsonException)
+                    {
+                        // 单行坏了（写入中途断电等）跳过，不要让整份索引不可用
+                    }
+                }
+            }
+
+            Volatile.Write(ref this.apiIndexReady, 1);
+        }
+        finally
+        {
+            this.apiIndexGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 重写索引文件，去掉被覆盖的重复行.
+    /// </summary>
+    /// <returns>任务.</returns>
+    private async Task CompactApiIndexAsync()
+    {
+        List<string> lines;
+        lock (this.apiIndexFileLock)
+        {
+            lines = this.apiIndex.Values.Select(JsonConvert.SerializeObject).ToList();
+            File.WriteAllText(this.apiIndexPath, string.Join(Environment.NewLine, lines) + Environment.NewLine, Encoding.UTF8);
+            Interlocked.Exchange(ref this.apiIndexAppendedLines, 0);
+        }
+
+        await Task.CompletedTask.ConfigureAwait(false);
+        this.logger.LogInformation("API response index compacted to {Count} entries", lines.Count);
+    }
+
+    /// <summary>
+    /// 确保 metadata 目录存在（构造时已建，这里兜底运行期被删的情况）.
+    /// </summary>
+    /// <returns>任务.</returns>
+    private Task EnsureDirectoriesForApiIndexAsync()
+    {
+        Directory.CreateDirectory(this.metadataDirectory);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// 索引键：同一页面重复抓到同一接口时只保留最新一条.
+    /// </summary>
+    /// <param name="entry">索引条目.</param>
+    /// <returns>键.</returns>
+    private static string BuildApiIndexKey(ApiResponseIndexEntry entry)
+    {
+        return entry.PageUrl + "\u001f" + entry.ApiUrl;
+    }
+
+    /// <summary>
+    /// 取 URL 的 host，取不到时返回空串.
+    /// </summary>
+    /// <param name="url">URL.</param>
+    /// <returns>host.</returns>
+    private static string GetHostOrEmpty(string url)
+    {
+        try
+        {
+            return new Uri(url).Host;
+        }
+        catch
+        {
+            return string.Empty;
         }
     }
 

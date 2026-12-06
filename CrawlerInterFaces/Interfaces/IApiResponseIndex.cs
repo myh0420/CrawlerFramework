@@ -1,0 +1,34 @@
+// CrawlerInterFaces/Interfaces/IApiResponseIndex.cs
+
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using CrawlerFramework.CrawlerEntity.Models;
+
+namespace CrawlerFramework.CrawlerInterFaces.Interfaces
+{
+    /// <summary>
+    /// 后台 API 捕获的跨页检索接口（对标 Scrapling 的 record_requests + network.search）.
+    /// </summary>
+    /// <remarks>
+    /// 逐页读 <c>ExtractedData.apiResponses</c> 只能看"这一页抓到了什么"，
+    /// 要跨页回答"哪个接口在哪几个页面出现过"就需要一份独立索引。
+    /// 存储实现不支持时可以不实现该接口，调用方按可选能力处理。
+    /// </remarks>
+    public interface IApiResponseIndex
+    {
+        /// <summary>
+        /// 按关键字检索已捕获的接口记录.
+        /// </summary>
+        /// <param name="query">关键字，同时匹配接口地址与页面地址；为空表示不过滤.</param>
+        /// <param name="pageHost">限定页面所属域名；为空表示不限.</param>
+        /// <param name="limit">返回条数上限.</param>
+        /// <param name="cancellationToken">取消令牌.</param>
+        /// <returns>按抓取时间倒序的索引条目.</returns>
+        Task<IReadOnlyList<ApiResponseIndexEntry>> SearchApiResponsesAsync(
+            string? query,
+            string? pageHost,
+            int limit,
+            CancellationToken cancellationToken = default);
+    }
+}

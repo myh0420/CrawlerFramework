@@ -222,6 +222,47 @@ public class MonitorController : ControllerBase
     }
 
     /// <summary>
+    /// 跨页检索已捕获的后台接口（对标 Scrapling 的 network.search）.
+    /// </summary>
+    /// <param name="q">关键字，匹配接口地址与页面地址.</param>
+    /// <param name="host">限定页面所属域名.</param>
+    /// <param name="limit">返回条数上限，最大 500.</param>
+    /// <returns>索引条目；存储后端不支持时返回 supported=false.</returns>
+    [HttpGet("api-responses")]
+    public async Task<IActionResult> SearchApiResponses(
+        [FromQuery] string? q = null,
+        [FromQuery] string? host = null,
+        [FromQuery] int limit = 50)
+    {
+        try
+        {
+            if (this.storageProvider is not IApiResponseIndex index)
+            {
+                return this.Ok(new
+                {
+                    supported = false,
+                    total = 0,
+                    items = Array.Empty<object>(),
+                    hint = "当前存储后端没有接口索引，只有文件存储会维护它",
+                });
+            }
+
+            var items = await index.SearchApiResponsesAsync(q, host, limit, this.HttpContext.RequestAborted);
+            return this.Ok(new
+            {
+                supported = true,
+                total = items.Count,
+                items,
+            });
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Failed to search captured API responses");
+            return this.StatusCode(500, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
     /// 启动爬虫.
     /// </summary>
     /// <param name="config">高级爬取配置.</param>
