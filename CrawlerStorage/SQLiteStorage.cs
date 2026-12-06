@@ -549,13 +549,7 @@ using Microsoft.Extensions.Logging.Abstractions;
         /// <returns>入库文本.</returns>
         private static string SerializeExtractedValue(object? value)
         {
-            return value switch
-            {
-                null => string.Empty,
-                string text => text,
-                IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
-                _ => JsonConvert.SerializeObject(value),
-            };
+            return ExtractedValueSerializer.Serialize(value);
         }
 
         /// <summary>
