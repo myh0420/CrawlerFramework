@@ -215,10 +215,10 @@ internal class Program
             // 添加下载器
             services.AddCrawlerDownloader(useProxies: false);
 
-            // 动态渲染兜底：默认关闭；打开后仅在直连结果是 JS 壳页时才启动浏览器，
-            // 同时捕获 XHR/fetch 的 JSON 响应，SPA 站点可以直接读接口数据。
+            // 动态渲染兜底：默认开启，配 enabled=false 才关；浏览器起不来只在日志里报警，不影响直连抓取。
+            // 打开后仅在直连结果是 JS 壳页时才启动浏览器，同时捕获 XHR/fetch 的 JSON 响应。
             var headless = configuration.GetSection("crawlerConfig:Headless");
-            if (bool.TryParse(headless["enabled"], out var headlessEnabled) && headlessEnabled)
+            if (!bool.TryParse(headless["enabled"], out var headlessEnabled) || headlessEnabled)
             {
                 services.AddHeadlessFallback(options =>
                 {

@@ -243,6 +243,62 @@ public class HeadlessFallbackDownloaderTests
     }
 
     [Fact]
+    public async Task DownloadAsync_HeadlessThrows_ReturnsOriginalHttpResult()
+    {
+        var primary = new Mock<IDownloader>();
+        var fallback = new Mock<IDownloader>();
+
+        primary.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult { Url = "https://example.com/dynamic", IsSuccess = true, Content = "<html></html>", StatusCode = 200 });
+
+        // 浏览器未安装/启动失败时不能把异常抛给抓取链路
+        fallback.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ThrowsAsync(new InvalidOperationException("Playwright 浏览器启动失败"));
+
+        var decorator = new HeadlessFallbackDownloader(primary.Object, fallback.Object);
+        var result = await decorator.DownloadAsync(CreateRequest());
+
+        Assert.Equal(200, result.StatusCode);
+        Assert.Equal("<html></html>", result.Content);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_HeadlessFailedButCapturedApis_KeepsCapturedResponses()
+    {
+        var primary = new Mock<IDownloader>();
+        var fallback = new Mock<IDownloader>();
+
+        primary.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult { Url = "https://example.com/dynamic", IsSuccess = true, Content = "<html></html>", StatusCode = 200 });
+
+        fallback.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult
+            {
+                IsSuccess = false,
+                ErrorType = "HeadlessRender",
+                ErrorMessage = "timeout",
+                ApiResponses =
+                [
+                    new CapturedApiResponse
+                    {
+                        Url = "https://example.com/api/list",
+                        StatusCode = 200,
+                        ContentType = "application/json",
+                        Body = "{\"total\":3}",
+                        OriginalLength = 11,
+                    },
+                ],
+            });
+
+        var decorator = new HeadlessFallbackDownloader(primary.Object, fallback.Object);
+        var result = await decorator.DownloadAsync(CreateRequest());
+
+        Assert.Equal("<html></html>", result.Content);
+        Assert.Single(result.ApiResponses);
+        Assert.Equal("https://example.com/api/list", result.ApiResponses[0].Url);
+    }
+
+    [Fact]
     public async Task Lifecycle_InitializesPrimaryAndShutdownsBoth()
     {
         var primary = new Mock<IDownloader>();

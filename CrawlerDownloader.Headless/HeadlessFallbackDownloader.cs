@@ -102,7 +102,15 @@ public class HeadlessFallbackDownloader : IDownloader
             httpResult?.Content?.Length ?? 0,
             request.Url);
 
-        var rendered = await this.fallback.DownloadAsync(request);
+        DownloadResult? rendered = null;
+        try
+        {
+            rendered = await this.fallback.DownloadAsync(request);
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogWarning(ex, "Headless fallback threw, returning original HTTP result: {Url}", request.Url);
+        }
 
         if (rendered != null && rendered.IsSuccess && !string.IsNullOrWhiteSpace(rendered.Content))
         {
@@ -115,6 +123,16 @@ public class HeadlessFallbackDownloader : IDownloader
 
         if (httpResult != null)
         {
+            // 渲染失败但接口抓到了：SPA 的结构化数据往往只在 XHR 里，比空的直连 HTML 值钱，先挂过去
+            if (rendered?.ApiResponses is { Count: > 0 } captured)
+            {
+                httpResult.ApiResponses = captured;
+                this.logger.LogInformation(
+                    "Kept {Count} captured API responses from failed headless render: {Url}",
+                    captured.Count,
+                    request.Url);
+            }
+
             return httpResult;
         }
 

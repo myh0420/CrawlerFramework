@@ -33,6 +33,16 @@ public class HeadlessDownloader : IDownloader, IPlugin
     private readonly SemaphoreSlim pageGate;
 
     /// <summary>
+    /// 初始化闸门，保证浏览器只被并发创建一次。
+    /// </summary>
+    private readonly SemaphoreSlim initGate = new (1, 1);
+
+    /// <summary>
+    /// 初始化失败原因；非空表示本进程不再重试（通常是浏览器未安装）。
+    /// </summary>
+    private string? initializationError;
+
+    /// <summary>
     /// Playwright 实例。
     /// </summary>
     private IPlaywright? playwright;
@@ -97,36 +107,93 @@ public class HeadlessDownloader : IDownloader, IPlugin
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <inheritdoc/>
-    public async Task InitializeAsync()
+    /// <remarks>
+    /// 这里刻意不启动浏览器：Chromium 首次启动要数秒，放在监控服务启动路径上会把 /start 拖到超时；
+    /// 而且浏览器没装时不应该让整个服务起不来。真正的启动推迟到第一次渲染（见 <see cref="DownloadAsync"/>）。
+    /// </remarks>
+    public Task InitializeAsync()
     {
-        if (this.initialized)
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// 惰性启动浏览器，失败原因缓存下来，避免每页都重试一遍。
+    /// </summary>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>异步任务。</returns>
+    private async Task EnsureInitializedAsync(CancellationToken cancellationToken)
+    {
+        if (this.initialized && this.browser != null)
         {
             return;
         }
 
-        this.playwright = await Playwright.CreateAsync();
-        this.browser = await this.playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+        await this.initGate.WaitAsync(cancellationToken);
+        try
         {
-            Headless = this.options.Headless,
-            Args = this.options.LaunchArgs,
-        });
+            if (this.initialized && this.browser != null)
+            {
+                return;
+            }
 
-        this.initialized = true;
-        this.logger.LogInformation(
-            "HeadlessDownloader initialized (headless: {Headless}, maxConcurrentPages: {Concurrency})",
-            this.options.Headless,
-            this.options.MaxConcurrentPages);
+            if (this.initializationError != null)
+            {
+                throw new InvalidOperationException(this.initializationError);
+            }
+
+            try
+            {
+                this.playwright ??= await Playwright.CreateAsync();
+                this.browser ??= await this.playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+                {
+                    Headless = this.options.Headless,
+                    Args = this.options.LaunchArgs,
+                });
+            }
+            catch (Exception ex)
+            {
+                this.initializationError =
+                    $"Playwright 浏览器启动失败（{ex.Message}）。请先执行 playwright install chromium，"
+                    + "或把 PLAYWRIGHT_BROWSERS_PATH 指向已安装的浏览器目录后重启服务。";
+                this.logger.LogError(ex, "{Message}", this.initializationError);
+                throw new InvalidOperationException(this.initializationError, ex);
+            }
+
+            this.initialized = true;
+            this.logger.LogInformation(
+                "HeadlessDownloader initialized (headless: {Headless}, maxConcurrentPages: {Concurrency})",
+                this.options.Headless,
+                this.options.MaxConcurrentPages);
+        }
+        finally
+        {
+            this.initGate.Release();
+        }
     }
 
     /// <inheritdoc/>
     public async Task<DownloadResult> DownloadAsync(CrawlRequest request)
     {
-        if (!this.initialized || this.browser == null)
+        var cancellationToken = request.CancellationToken ?? CancellationToken.None;
+
+        try
         {
-            throw new InvalidOperationException("HeadlessDownloader 尚未初始化，请先调用 InitializeAsync()。");
+            await this.EnsureInitializedAsync(cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            // 浏览器起不来只影响这一页的渲染，不向上抛，让调用方按普通下载失败处理
+            return new DownloadResult
+            {
+                Url = request.Url,
+                StatusCode = 0,
+                IsSuccess = false,
+                ErrorType = "HeadlessInit",
+                ErrorMessage = ex.Message,
+                RequestId = request.RequestId,
+            };
         }
 
-        var cancellationToken = request.CancellationToken ?? CancellationToken.None;
         var stopwatch = Stopwatch.StartNew();
         await this.pageGate.WaitAsync(cancellationToken);
 
