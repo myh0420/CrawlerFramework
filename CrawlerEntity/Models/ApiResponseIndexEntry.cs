@@ -43,6 +43,16 @@ public sealed class ApiResponseIndexEntry
     public bool IsTruncated { get; set; }
 
     /// <summary>
+    /// Gets or sets 响应体摘要（空白折叠后取前若干字符，仅用于检索，不是完整响应）.
+    /// </summary>
+    /// <remarks>
+    /// 只存摘要而不是整段响应，是为了让索引保持"可 grep 的小文件"：
+    /// 完整响应仍在该页面的 content 文件里，按 PageUrl + ApiUrl 回查即可。
+    /// 旧版本写下的索引行没有这个字段，反序列化后为空字符串，按 URL 检索不受影响.
+    /// </remarks>
+    public string BodySnippet { get; set; } = string.Empty;
+
+    /// <summary>
     /// Gets or sets 抓取时间（UTC）.
     /// </summary>
     public DateTime CapturedAt { get; set; }

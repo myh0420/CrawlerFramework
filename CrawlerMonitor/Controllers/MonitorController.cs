@@ -224,7 +224,7 @@ public class MonitorController : ControllerBase
     /// <summary>
     /// 跨页检索已捕获的后台接口（对标 Scrapling 的 network.search）.
     /// </summary>
-    /// <param name="q">关键字，匹配接口地址与页面地址.</param>
+    /// <param name="q">关键字，匹配接口地址、页面地址与响应体摘要.</param>
     /// <param name="host">限定页面所属域名.</param>
     /// <param name="limit">返回条数上限，最大 500.</param>
     /// <returns>索引条目；存储后端不支持时返回 supported=false.</returns>
@@ -258,6 +258,43 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to search captured API responses");
+            return this.StatusCode(500, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// 用已落盘的 content 文件重建接口索引.
+    /// </summary>
+    /// <remarks>
+    /// 索引是派生数据，旧版本写入的行没有响应体摘要，无法按内容检索；
+    /// 升级后调用一次即可把历史数据补齐，不需要重新抓站.
+    /// </remarks>
+    /// <returns>重建结果；存储后端不支持时返回 supported=false.</returns>
+    [HttpPost("api-responses/reindex")]
+    public async Task<IActionResult> RebuildApiResponseIndex()
+    {
+        try
+        {
+            if (this.storageProvider is not IApiResponseIndex index)
+            {
+                return this.Ok(new
+                {
+                    supported = false,
+                    rebuilt = 0,
+                    hint = "当前存储后端没有接口索引，只有文件存储会维护它",
+                });
+            }
+
+            var count = await index.RebuildApiIndexAsync(this.HttpContext.RequestAborted);
+            return this.Ok(new
+            {
+                supported = true,
+                rebuilt = count,
+            });
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Failed to rebuild API response index");
             return this.StatusCode(500, new { error = ex.Message });
         }
     }

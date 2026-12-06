@@ -153,6 +153,80 @@ public sealed class ApiResponseIndexTests : IDisposable
         Assert.Empty(await this.storage.SearchApiResponsesAsync(null, null, 50));
     }
 
+    /// <summary>
+    /// 关键字命中响应体内容，而不只是接口地址.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task Search_MatchesResponseBodyContent()
+    {
+        var body = "{\"name\":\"声纹比对\",\"score\":97}";
+        await this.storage.SaveAsync(Result("https://voice.test/list", "/api/detail?id=7", 200, body.Length, body));
+
+        var hit = Assert.Single(await this.storage.SearchApiResponsesAsync("声纹", null, 50));
+
+        Assert.Equal("/api/detail?id=7", hit.ApiUrl);
+        Assert.Contains("声纹比对", hit.BodySnippet, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 摘要要压成一行并限长，否则索引文件会被格式化过的 JSON 撑爆.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task Snippet_CollapsesWhitespaceAndCapsLength()
+    {
+        var body = "{\n    \"a\": \"" + new string('x', 800) + "\",\n\t\"b\": 1\n}";
+        await this.storage.SaveAsync(Result("https://long.test/p", "/api/long", 200, body.Length, body));
+
+        var hit = Assert.Single(await this.storage.SearchApiResponsesAsync("api/long", null, 50));
+
+        Assert.True(hit.BodySnippet.Length <= 240, $"fragment 长度 ${hit.BodySnippet.Length}");
+        Assert.DoesNotContain('\n', hit.BodySnippet);
+        Assert.DoesNotContain('\t', hit.BodySnippet);
+        Assert.DoesNotContain("  ", hit.BodySnippet);
+    }
+
+    /// <summary>
+    /// 旧版本写下的索引行没有 BodySnippet，按地址检索仍要能用（不能因为缺字段整行读不出来）.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task Search_LegacyLineWithoutSnippet_StillMatchesUrl()
+    {
+        var metadataDir = Path.Combine(this.tempDir, "metadata");
+        Directory.CreateDirectory(metadataDir);
+        var legacyLine = "{\"PageUrl\":\"https://legacy.test/p\",\"ApiUrl\":\"/api/legacy.json\",\"StatusCode\":200,\"ContentType\":\"application/json\",\"OriginalLength\":10,\"IsTruncated\":false,\"CapturedAt\":\"2026-01-01T00:00:00Z\"}";
+        await File.WriteAllTextAsync(Path.Combine(metadataDir, "api_index.jsonl"), legacyLine + Environment.NewLine);
+
+        var reopened = new FileSystemStorage(this.tempDir, NullLogger<FileSystemStorage>.Instance);
+        var hit = Assert.Single(await reopened.SearchApiResponsesAsync("legacy.json", null, 50));
+
+        Assert.Equal("https://legacy.test/p", hit.PageUrl);
+        Assert.Equal(string.Empty, hit.BodySnippet);
+    }
+
+    /// <summary>
+    /// 重建索引要能从 content 文件回填摘要，让历史数据也能按内容检索.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task Rebuild_BackfillsSnippetFromContentFiles()
+    {
+        var body = "{\"title\":\"甲马版画\",\"count\":3}";
+        await this.storage.SaveAsync(Result("https://farm.test/p", "/api/farm.json", 200, body.Length, body));
+
+        // 模拟升级前只有地址可查：删掉索引文件，再用新实例重建
+        File.Delete(Path.Combine(this.tempDir, "metadata", "api_index.jsonl"));
+        var reopened = new FileSystemStorage(this.tempDir, NullLogger<FileSystemStorage>.Instance);
+
+        var rebuilt = await reopened.RebuildApiIndexAsync();
+        var hit = Assert.Single(await reopened.SearchApiResponsesAsync("甲马", null, 50));
+
+        Assert.Equal(1, rebuilt);
+        Assert.Equal("/api/farm.json", hit.ApiUrl);
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {
@@ -169,7 +243,7 @@ public sealed class ApiResponseIndexTests : IDisposable
         }
     }
 
-    private static CrawlResult Result(string pageUrl, string? apiUrl, int statusCode, int length)
+    private static CrawlResult Result(string pageUrl, string? apiUrl, int statusCode, int length, string body = "{}")
     {
         var extracted = new Dictionary<string, object>();
 
@@ -182,7 +256,7 @@ public sealed class ApiResponseIndexTests : IDisposable
                     Url = apiUrl,
                     StatusCode = statusCode,
                     ContentType = "application/json",
-                    Body = "{}",
+                    Body = body,
                     OriginalLength = length,
                     IsTruncated = false,
                 },

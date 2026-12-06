@@ -104,6 +104,11 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
     private const int ApiIndexCompactThreshold = 20000;
 
     /// <summary>
+    /// 索引里每条记录保留的响应体摘要字符数.
+    /// </summary>
+    private const int ApiResponseSnippetChars = 240;
+
+    /// <summary>
     /// Initializes a new instance of the <see cref="FileSystemStorage"/> class.
     /// 初始化文件系统存储提供程序.
     /// </summary>
@@ -1023,6 +1028,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
                 ContentType = item.ContentType,
                 OriginalLength = item.OriginalLength,
                 IsTruncated = item.IsTruncated,
+                BodySnippet = BuildBodySnippet(item.Body),
                 CapturedAt = capturedAt,
             };
 
@@ -1051,7 +1057,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
     /// <summary>
     /// 按关键字检索已捕获的接口记录.
     /// </summary>
-    /// <param name="query">关键字，同时匹配接口地址与页面地址.</param>
+    /// <param name="query">关键字，匹配接口地址、页面地址与响应体摘要.</param>
     /// <param name="pageHost">限定页面所属域名.</param>
     /// <param name="limit">返回条数上限.</param>
     /// <param name="cancellationToken">取消令牌.</param>
@@ -1073,7 +1079,8 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
         {
             items = items.Where(e =>
                 e.ApiUrl.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
-                e.PageUrl.Contains(keyword, StringComparison.OrdinalIgnoreCase));
+                e.PageUrl.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
+                e.BodySnippet.Contains(keyword, StringComparison.OrdinalIgnoreCase));
         }
 
         if (!string.IsNullOrEmpty(pageHost))
@@ -1087,6 +1094,146 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
             .ThenBy(e => e.ApiUrl, StringComparer.Ordinal)
             .Take(take)
             .ToList();
+    }
+
+    /// <summary>
+    /// 用磁盘上的 content 文件重建整份接口索引.
+    /// </summary>
+    /// <remarks>
+    /// 索引是派生数据：早于 BodySnippet 写入的旧行没有摘要，无法按内容检索；
+    /// 索引文件被手工删掉或压缩中断时也需要重建。这里只扫 content 目录，不重新抓取.
+    /// </remarks>
+    /// <param name="cancellationToken">取消令牌.</param>
+    /// <returns>重建后的条目数.</returns>
+    public async Task<int> RebuildApiIndexAsync(CancellationToken cancellationToken = default)
+    {
+        await this.EnsureApiIndexLoadedAsync(cancellationToken).ConfigureAwait(false);
+
+        var entries = new Dictionary<string, ApiResponseIndexEntry>(StringComparer.Ordinal);
+        var files = Directory.Exists(this.contentDirectory)
+            ? Directory.GetFiles(this.contentDirectory, "*.json", SearchOption.AllDirectories)
+            : Array.Empty<string>();
+
+        foreach (var file in files)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            try
+            {
+                var json = await File.ReadAllTextAsync(file, cancellationToken).ConfigureAwait(false);
+                var root = JObject.Parse(json);
+                var pageUrl = root.GetValue("Url", StringComparison.OrdinalIgnoreCase)?.Value<string>();
+                if (string.IsNullOrWhiteSpace(pageUrl))
+                {
+                    continue;
+                }
+
+                var capturedAt = root.GetValue("DownloadedAt", StringComparison.OrdinalIgnoreCase)?.Value<DateTime>() ?? default;
+                var content = root.GetValue("Content", StringComparison.OrdinalIgnoreCase) as JObject;
+                var extracted = content?.GetValue("ExtractedData", StringComparison.OrdinalIgnoreCase) as JObject;
+                if (extracted?.GetValue("apiResponses", StringComparison.OrdinalIgnoreCase) is not JArray array)
+                {
+                    continue;
+                }
+
+                foreach (var item in array.OfType<JObject>())
+                {
+                    var apiUrl = ReadString(item, "url");
+                    if (string.IsNullOrWhiteSpace(apiUrl))
+                    {
+                        continue;
+                    }
+
+                    var entry = new ApiResponseIndexEntry
+                    {
+                        PageUrl = pageUrl!,
+                        ApiUrl = apiUrl!,
+                        StatusCode = ReadInt(item, "status", "statusCode"),
+                        ContentType = ReadString(item, "contentType") ?? string.Empty,
+                        OriginalLength = ReadInt(item, "originalLength"),
+                        IsTruncated = ReadBool(item, "truncated", "isTruncated"),
+                        BodySnippet = BuildBodySnippet(ReadString(item, "body")),
+                        CapturedAt = capturedAt,
+                    };
+
+                    // 同页同接口只留最后写入的一条，和追加路径保持一致的覆盖语义
+                    entries[BuildApiIndexKey(entry)] = entry;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Newtonsoft.Json.JsonException or ArgumentException)
+            {
+                this.logger.LogWarning(ex, "Failed to rebuild API index from {File}", file);
+            }
+        }
+
+        await this.EnsureDirectoriesForApiIndexAsync().ConfigureAwait(false);
+
+        var lines = entries.Values
+            .OrderBy(e => e.CapturedAt)
+            .ThenBy(e => e.PageUrl, StringComparer.Ordinal)
+            .ThenBy(e => e.ApiUrl, StringComparer.Ordinal)
+            .Select(JsonConvert.SerializeObject)
+            .ToList();
+
+        var payload = lines.Count == 0 ? string.Empty : string.Join(Environment.NewLine, lines) + Environment.NewLine;
+        var tempPath = this.apiIndexPath + ".tmp";
+        await File.WriteAllTextAsync(tempPath, payload, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+
+        // 先落临时文件再整体替换，中途退出也不会留下半份索引
+        lock (this.apiIndexFileLock)
+        {
+            File.Move(tempPath, this.apiIndexPath, true);
+            this.apiIndex.Clear();
+            foreach (var pair in entries)
+            {
+                this.apiIndex[pair.Key] = pair.Value;
+            }
+
+            Interlocked.Exchange(ref this.apiIndexAppendedLines, 0);
+        }
+
+        this.logger.LogInformation("API response index rebuilt: {Count} entries from {Files} files", entries.Count, files.Length);
+        return entries.Count;
+    }
+
+    /// <summary>
+    /// 把响应体压成一行摘要，供索引检索用.
+    /// </summary>
+    /// <param name="body">响应体原文.</param>
+    /// <returns>空白折叠后的定长摘要.</returns>
+    private static string BuildBodySnippet(string? body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return string.Empty;
+        }
+
+        var builder = new StringBuilder(Math.Min(body.Length, ApiResponseSnippetChars));
+        var lastWasSpace = false;
+
+        foreach (var ch in body)
+        {
+            if (builder.Length >= ApiResponseSnippetChars)
+            {
+                break;
+            }
+
+            if (char.IsWhiteSpace(ch))
+            {
+                if (!lastWasSpace && builder.Length > 0)
+                {
+                    builder.Append(' ');
+                    lastWasSpace = true;
+                }
+
+                continue;
+            }
+
+            builder.Append(ch);
+            lastWasSpace = false;
+        }
+
+        return builder.ToString().TrimEnd();
     }
 
     /// <summary>
@@ -1129,6 +1276,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
                     Url = url!,
                     StatusCode = ReadInt(item, "status", "statusCode"),
                     ContentType = ReadString(item, "contentType") ?? string.Empty,
+                    Body = ReadString(item, "body") ?? string.Empty,
                     OriginalLength = ReadInt(item, "originalLength"),
                     IsTruncated = ReadBool(item, "truncated", "isTruncated"),
                 });
@@ -1147,7 +1295,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
     /// 按不区分大小写的键名读取字符串字段.
     /// </summary>
     /// <param name="obj">JSON 对象.</param>
-    /// <param name="name">键名.</param>
+    /// <param name="names">候选键名，按顺序取第一个有值的.</param>
     /// <returns>字符串值，缺失时返回 null.</returns>
     private static string? ReadString(JObject obj, params string[] names)
     {
@@ -1167,7 +1315,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
     /// 按不区分大小写的键名读取整数字段.
     /// </summary>
     /// <param name="obj">JSON 对象.</param>
-    /// <param name="name">键名.</param>
+    /// <param name="names">候选键名，按顺序取第一个可解析的.</param>
     /// <returns>整数值，缺失或类型不符时返回 0.</returns>
     private static int ReadInt(JObject obj, params string[] names)
     {
@@ -1187,7 +1335,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
     /// 按不区分大小写的键名读取布尔字段.
     /// </summary>
     /// <param name="obj">JSON 对象.</param>
-    /// <param name="name">键名.</param>
+    /// <param name="names">候选键名，按顺序取第一个可解析的.</param>
     /// <returns>布尔值，缺失或类型不符时返回 false.</returns>
     private static bool ReadBool(JObject obj, params string[] names)
     {

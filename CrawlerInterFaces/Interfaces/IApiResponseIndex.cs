@@ -20,7 +20,7 @@ namespace CrawlerFramework.CrawlerInterFaces.Interfaces
         /// <summary>
         /// 按关键字检索已捕获的接口记录.
         /// </summary>
-        /// <param name="query">关键字，同时匹配接口地址与页面地址；为空表示不过滤.</param>
+        /// <param name="query">关键字，同时匹配接口地址、页面地址与响应体摘要；为空表示不过滤.</param>
         /// <param name="pageHost">限定页面所属域名；为空表示不限.</param>
         /// <param name="limit">返回条数上限.</param>
         /// <param name="cancellationToken">取消令牌.</param>
@@ -30,5 +30,12 @@ namespace CrawlerFramework.CrawlerInterFaces.Interfaces
             string? pageHost,
             int limit,
             CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// 用已落盘的 content 文件重建索引（用于回填旧数据或修复索引文件）.
+        /// </summary>
+        /// <param name="cancellationToken">取消令牌.</param>
+        /// <returns>重建后的条目数.</returns>
+        Task<int> RebuildApiIndexAsync(CancellationToken cancellationToken = default);
     }
 }
