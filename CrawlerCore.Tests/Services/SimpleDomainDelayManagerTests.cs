@@ -60,8 +60,9 @@ public class SimpleDomainDelayManagerTests
         Assert.True(await manager.TryAcquireConcurrencyPermitAsync("c.example.com"));
         Assert.False(await manager.TryAcquireConcurrencyPermitAsync("c.example.com"));
 
+        // 0 秒是"关闭每域名限速"的显式开关，不是非法值：访问过也立刻可处理
         await manager.RecordAccessAsync("c.example.com");
-        Assert.False(await manager.CanProcessAsync("c.example.com"));
+        Assert.True(await manager.CanProcessAsync("c.example.com"));
     }
 
     /// <summary>

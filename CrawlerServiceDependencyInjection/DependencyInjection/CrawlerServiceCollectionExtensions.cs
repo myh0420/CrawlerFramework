@@ -130,19 +130,25 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                     // 配置值与实际生效值不一致时给一条告警，避免以为关掉了限速其实还在 1 秒/页
                     if (configuredDelay is { } delay)
                     {
-                        if (delay <= TimeSpan.Zero)
+                        var delayLogger = sp.GetService<ILoggerFactory>()
+                            ?.CreateLogger("CrawlerFramework.CrawlerCore.Services.SimpleDomainDelayManager");
+
+                        if (delay == TimeSpan.Zero)
                         {
-                            sp.GetService<ILoggerFactory>()?.CreateLogger("CrawlerFramework.CrawlerCore.Services.SimpleDomainDelayManager")
-                                .LogWarning(
-                                    "requestDelay={Delay} 不是有效限速值，已按安全默认 1 秒/域名处理；要放开限速请配置 >= 100ms",
-                                    delay);
+                            delayLogger?.LogWarning(
+                                "requestDelay=0，每域名限速已关闭（封禁退避和 perDomainMaxConcurrency 仍然生效）");
+                        }
+                        else if (delay < TimeSpan.Zero)
+                        {
+                            delayLogger?.LogWarning(
+                                "requestDelay={Delay} 为负数，不是有效的限速值，已按安全默认 1 秒/域名处理；要关闭限速请配置 0",
+                                delay);
                         }
                         else if (delay < TimeSpan.FromMilliseconds(100))
                         {
-                            sp.GetService<ILoggerFactory>()?.CreateLogger("CrawlerFramework.CrawlerCore.Services.SimpleDomainDelayManager")
-                                .LogWarning(
-                                    "requestDelay={Delay} 低于最小间隔，已按 100ms/域名生效",
-                                    delay);
+                            delayLogger?.LogWarning(
+                                "requestDelay={Delay} 低于最小间隔，已按 100ms/域名生效",
+                                delay);
                         }
                     }
                 }
@@ -557,7 +563,7 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                     };
                 }
 
-                return new AdvancedDownloader(
+                var downloader = new AdvancedDownloader(
                     logger: logger,
                     config: config,
                     httpClientManager: httpClientManager,
@@ -570,6 +576,14 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                     robotsTxtParser: robotsTxtParser,
                     metrics: metrics,
                     dataExporter: dataExporter);
+
+                // 体积上限与 RawData 策略：配置缺失时不覆盖库内默认值
+                var downloadsSection = provider.GetService<IConfiguration>()
+                    ?.GetSection("crawlerConfig:" + DownloadsOptionsBinder.SectionName);
+                DownloadsOptionsBinder.Apply(downloader, DownloadsOptionsBinder.Read(downloadsSection));
+                DownloadsOptionsBinder.LogEffective(logger, downloader);
+
+                return downloader;
             });
 
             // 注册 HttpClient

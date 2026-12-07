@@ -68,7 +68,10 @@ using Microsoft.Extensions.Logging.Abstractions;
             try
             {
                 var uri = new Uri(url);
-                var domain = $"{uri.Scheme}://{uri.Host}";
+
+                // 必须带上端口：只用 Scheme+Host 拼，访问 http://host:8080 时 robots.txt 会被请求到 80 端口，
+                // 内网/测试环境（非 80/443）每次都要等满超时，整个域名跟着卡住
+                var domain = uri.GetLeftPart(UriPartial.Authority);
 
                 if (!this.cache.ContainsKey(domain))
                 {

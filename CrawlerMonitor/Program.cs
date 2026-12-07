@@ -253,11 +253,17 @@ internal class Program
             // 动态渲染兜底：默认开启，配 enabled=false 才关；浏览器起不来只在日志里报警，不影响直连抓取。
             // 打开后仅在直连结果是 JS 壳页时才启动浏览器，同时捕获 XHR/fetch 的 JSON 响应。
             var headless = configuration.GetSection("crawlerConfig:Headless");
+            // RawData 策略只有 Downloads 一个入口，无头兜底跟着它走，否则关了也等于没关
+            var includeRawData = !bool.TryParse(
+                configuration.GetSection("crawlerConfig:Downloads")["includeRawData"],
+                out var rawDataFlag) || rawDataFlag;
+
             if (!bool.TryParse(headless["enabled"], out var headlessEnabled) || headlessEnabled)
             {
                 services.AddHeadlessFallback(options =>
                 {
                     options.Headless = !bool.TryParse(headless["headless"], out var headful) || headful;
+                    options.IncludeRawData = includeRawData;
                     options.MaxConcurrentPages = int.TryParse(headless["maxConcurrentPages"], out var pages) ? pages : 2;
                     options.CaptureApiResponses = !bool.TryParse(headless["captureApiResponses"], out var capture) || capture;
                     options.MaxCapturedResponses = int.TryParse(headless["maxCapturedResponses"], out var maxResponses) ? maxResponses : 20;

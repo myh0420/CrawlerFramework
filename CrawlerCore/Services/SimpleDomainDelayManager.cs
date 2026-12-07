@@ -41,6 +41,15 @@ namespace  CrawlerFramework.CrawlerCore.Services
         private TimeSpan defaultDelay = TimeSpan.FromMilliseconds(1000);
 
         /// <summary>
+        /// 是否已按配置关闭每域名限速（requestDelay = 0）.
+        /// </summary>
+        /// <remarks>
+        /// 关的是"两次请求之间的最小间隔"，不管封禁退避和同域并发上限：
+        /// 前者是站点明确回报 429 之后的自我保护，后者是同时打开多少个连接，都跟限速不是一回事。
+        /// </remarks>
+        private bool rateLimitDisabled;
+
+        /// <summary>
         /// 最小延迟时间.
         /// </summary>
         private readonly TimeSpan minimumDelay = TimeSpan.FromMilliseconds(100);
@@ -93,11 +102,30 @@ namespace  CrawlerFramework.CrawlerCore.Services
         /// <summary>
         /// 用配置值覆盖默认延迟与默认每域名并发数；未配置的域名都走这两个默认值.
         /// </summary>
-        /// <param name="delay">默认请求间隔，小于等于 0 时退回 1 秒.</param>
+        /// <param name="delay">
+        /// 默认请求间隔。等于 <see cref="TimeSpan.Zero"/> 表示关闭每域名限速（唯一开关）；
+        /// 负数视为配置错误，退回 1 秒；正数按 [100ms, 10s] 收敛.
+        /// </param>
         /// <param name="maxConcurrency">默认每域名并发上限，小于等于 0 时退回 1.</param>
         public void Configure(TimeSpan delay, int maxConcurrency)
         {
-            this.defaultDelay = delay > TimeSpan.Zero ? this.ClampDelay(delay) : TimeSpan.FromSeconds(1);
+            if (delay == TimeSpan.Zero)
+            {
+                this.rateLimitDisabled = true;
+                this.defaultDelay = TimeSpan.Zero;
+            }
+            else if (delay < TimeSpan.Zero)
+            {
+                // 负数没有"比不限速还快"的含义，只能当写错了处理：宁可慢，不可失控
+                this.rateLimitDisabled = false;
+                this.defaultDelay = TimeSpan.FromSeconds(1);
+            }
+            else
+            {
+                this.rateLimitDisabled = false;
+                this.defaultDelay = this.ClampDelay(delay);
+            }
+
             this.defaultMaxConcurrency = maxConcurrency > 0 ? maxConcurrency : 1;
         }
 
@@ -515,16 +543,27 @@ namespace  CrawlerFramework.CrawlerCore.Services
                 }
             }
 
-            return this.domainDelays.GetValueOrDefault(domain, this.defaultDelay);
+            // 单独给某个域名设过延迟就以它为准，否则看全局开关有没有被关掉
+            if (this.domainDelays.TryGetValue(domain, out var domainDelay))
+            {
+                return domainDelay;
+            }
+
+            return this.rateLimitDisabled ? TimeSpan.Zero : this.defaultDelay;
         }
 
         /// <summary>
-        /// 限制延迟在最小和最大之间.
+        /// 限制延迟在最小和最大之间；0 是"关闭限速"的合法值，原样保留.
         /// </summary>
         /// <param name="delay">延迟时间.</param>
         /// <returns>限制后的延迟时间.</returns>
         private TimeSpan ClampDelay(TimeSpan delay)
         {
+            if (delay <= TimeSpan.Zero)
+            {
+                return TimeSpan.Zero;
+            }
+
             if (delay < this.minimumDelay)
             {
                 return this.minimumDelay;

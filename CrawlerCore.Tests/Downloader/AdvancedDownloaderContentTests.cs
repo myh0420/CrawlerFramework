@@ -232,6 +232,28 @@ public sealed class AdvancedDownloaderContentTests : IDisposable
         Assert.Equal(60_000, result.ContentLength);
     }
 
+    [Fact]
+    public async Task TextResponse_RawDataDisabled_KeepsContentOnlyAndSkipsBlob()
+    {
+        var body = Encoding.UTF8.GetBytes("<html><body>" + new string('e', 5000) + "</body></html>");
+        await using var server = new MiniHttpServer(body, "text/html");
+        var downloader = this.CreateDownloader();
+        downloader.IncludeRawData = false;
+        downloader.MaxInlineBytes = 1024;
+
+        var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+
+        Assert.True(result.IsSuccess);
+        Assert.Empty(result.RawData);
+        Assert.Empty(result.ContentFile);
+        Assert.Contains("eeeee", result.Content);
+        Assert.Equal(body.Length, result.ContentLength);
+        // 连 blobs 目录都不该被建出来：正文已经在 Content 里，没有第二份字节要存
+        Assert.Empty(Directory.Exists(this.blobRoot)
+            ? Directory.GetFiles(this.blobRoot, "*", SearchOption.AllDirectories)
+            : []);
+    }
+
     private AdvancedDownloader CreateDownloader(TimeSpan? timeout = null)
     {
         var config = new AdvancedCrawlConfiguration

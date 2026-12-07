@@ -67,6 +67,12 @@ namespace  CrawlerFramework.CrawlerEntity.Configuration
         public SeedsConfig Seeds { get; set; } = new SeedsConfig();
 
         /// <summary>
+        /// Gets or sets 下载层体积与原始字节策略.
+        /// </summary>
+        [JsonPropertyName("Downloads")]
+        public DownloadsConfig Downloads { get; set; } = new DownloadsConfig();
+
+        /// <summary>
         /// 将当前爬虫配置转换为 AdvancedCrawlConfiguration 实例.
         /// </summary>
         /// <returns>转换后的 AdvancedCrawlConfiguration 实例.</returns>

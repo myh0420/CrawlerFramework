@@ -191,7 +191,10 @@ public partial class CrawlerEngine
         try
         {
             // 检查是否超过最大深度
-            var crawlConfig = request.Configuration as CrawlConfiguration;
+            // 请求自带配置优先，没有就回落到本次运行的配置：通过 AddSeedUrlsAsync 加进来的种子
+            // 一直是 Configuration=null，按原来的写法这里判断为 null 就直接跳过了"跟随链接"，
+            // 表现是"加几个种子就只抓几个页面"，而且一条日志都没有
+            var crawlConfig = (request.Configuration as CrawlConfiguration) ?? this.currentConfig;
             if (crawlConfig != null && request.Depth > crawlConfig.MaxDepth)
             {
                 this.logger.LogDebug("URL {Url} exceeds max depth ({Depth})", request.Url, request.Depth);
@@ -313,7 +316,10 @@ public partial class CrawlerEngine
                     Url = url,
                     Depth = request.Depth + 1,
                     Priority = request.Priority - 1, // 优先级递减
-                    Configuration = request.Configuration,
+
+                    // 把生效中的配置传给下游请求，否则第二层开始又变成"没有配置"，
+                    // 深度限制和继续跟随链接都会在下一跳断掉
+                    Configuration = request.Configuration ?? this.currentConfig,
                 }).ToList();
 
                 var addedCount = await this.scheduler.AddUrlsAsync(discoveredRequests);

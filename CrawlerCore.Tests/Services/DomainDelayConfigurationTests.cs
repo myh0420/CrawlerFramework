@@ -95,6 +95,67 @@ public class DomainDelayConfigurationTests
         Assert.True(second.Remaining > TimeSpan.FromMilliseconds(600));
     }
 
+    /// <summary>
+    /// requestDelay = 0 是"关闭每域名限速"的显式开关：连续两次都能立刻放行.
+    /// </summary>
+    [Fact]
+    public void RequestDelay_Zero_DisablesRateLimit()
+    {
+        var manager = BuildDelayManager(new Dictionary<string, string?>
+        {
+            ["crawlerConfig:Basic:requestDelay"] = "00:00:00",
+        });
+
+        var gate = Assert.IsAssignableFrom<IAtomicDomainGate>(manager);
+        var first = gate.TryReserveSlot("cfg5.example.com", "default");
+        var second = gate.TryReserveSlot("cfg5.example.com", "default");
+
+        Assert.True(first.Granted);
+        Assert.True(second.Granted);
+        Assert.Equal(TimeSpan.Zero, second.Remaining);
+    }
+
+    /// <summary>
+    /// 关掉限速不影响封禁退避：站点回报过封禁之后该停还是得停.
+    /// </summary>
+    [Fact]
+    public void RequestDelay_Zero_StillHonorsBlockBackoff()
+    {
+        var manager = BuildDelayManager(new Dictionary<string, string?>
+        {
+            ["crawlerConfig:Basic:requestDelay"] = "00:00:00",
+            ["crawlerConfig:AntiBot:BlockBackoff:enabled"] = "true",
+            ["crawlerConfig:AntiBot:BlockBackoff:baseCooldownSeconds"] = "30",
+        });
+
+        var gate = Assert.IsAssignableFrom<IAtomicDomainGate>(manager);
+        manager.ReportBlock("cfg6.example.com");
+
+        var decision = gate.TryReserveSlot("cfg6.example.com", "default");
+
+        Assert.False(decision.Granted);
+        Assert.True(decision.Remaining > TimeSpan.FromSeconds(25), $"实际剩余 {decision.Remaining}");
+    }
+
+    /// <summary>
+    /// 负数不是"比不限速还快"，按配置错误处理：退回 1 秒而不是放行.
+    /// </summary>
+    [Fact]
+    public void RequestDelay_Negative_FallsBackToOneSecond()
+    {
+        var manager = BuildDelayManager(new Dictionary<string, string?>
+        {
+            ["crawlerConfig:Basic:requestDelay"] = "-00:00:05",
+        });
+
+        var gate = Assert.IsAssignableFrom<IAtomicDomainGate>(manager);
+        Assert.True(gate.TryReserveSlot("cfg7.example.com", "default").Granted);
+
+        var second = gate.TryReserveSlot("cfg7.example.com", "default");
+        Assert.False(second.Granted);
+        Assert.True(second.Remaining > TimeSpan.FromMilliseconds(900), $"实际剩余 {second.Remaining}");
+    }
+
     private static IDomainDelayManager BuildDelayManager(Dictionary<string, string?> values)
     {
         var configuration = new ConfigurationBuilder()

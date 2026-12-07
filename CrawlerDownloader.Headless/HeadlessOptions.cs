@@ -65,4 +65,13 @@ public class HeadlessOptions
     /// Gets or sets 单条响应体最长保留字符数，超出部分截断，避免接口把存储撑爆。
     /// </summary>
     public int MaxCapturedResponseChars { get; set; } = 32768;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether 渲染结果是否也写一份原始字节到 RawData。
+    /// </summary>
+    /// <remarks>
+    /// 与 <c>crawlerConfig:Downloads:includeRawData</c> 同一个开关：直连抓取关掉之后，
+    /// 无头兜底这条路径如果还写字节，等于绕过了这个开关——两处必须一致。
+    /// </remarks>
+    public bool IncludeRawData { get; set; } = true;
 }

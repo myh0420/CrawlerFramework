@@ -225,6 +225,15 @@ namespace CrawlerFramework.CrawlerDownloader
         public long MaxInlineBytes { get; set; } = 1L * 1024 * 1024;
 
         /// <summary>
+        /// Gets or sets a value indicating whether 文本正文是否连原始字节一起塞进 RawData（默认 true）.
+        /// </summary>
+        /// <remarks>
+        /// 文本页面的 <c>Content</c> 与 RawData 是同一份内容的两份表示。关掉后只保留解码后的字符串，
+        /// 库里少一列 BLOB；<c>ContentFile</c> 那条"大文件落盘"的路径不受影响。
+        /// </remarks>
+        public bool IncludeRawData { get; set; } = true;
+
+        /// <summary>
         /// Gets or sets 单个文件落盘的大小上限（默认 64MB）。超过即按 413 确定性失败，不重试、不留分片.
         /// </summary>
         /// <remarks>
@@ -1018,11 +1027,13 @@ namespace CrawlerFramework.CrawlerDownloader
                 var (bytes, truncated) = await this.ReadBodyBytesAsync(response, textLimit, cancellationToken);
                 var content = await this.DecodeBodyAsync(bytes, response);
 
-                var rawData = bytes;
+                var rawData = this.IncludeRawData ? bytes : [];
                 var contentFile = string.Empty;
                 var sha256 = string.Empty;
 
-                if (bytes.Length > this.MaxInlineBytes)
+                // 不需要原始字节时就不落盘：正文已经在 Content 里，再写一份 block 只是把同一段
+                // 文本存两遍（Content 字符串 + blobs 文件），并不省下任何信息
+                if (this.IncludeRawData && bytes.Length > this.MaxInlineBytes)
                 {
                     // 中等体积文本：正文仍交给解析器，但字节落盘，库里只存路径
                     var blob = await this.blobStore.WriteAsync(bytes, mediaType, cancellationToken);

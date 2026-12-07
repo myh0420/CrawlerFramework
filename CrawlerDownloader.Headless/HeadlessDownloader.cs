@@ -280,7 +280,7 @@ public class HeadlessDownloader : IDownloader, IPlugin
             {
                 Url = request.Url,
                 Content = html,
-                RawData = System.Text.Encoding.UTF8.GetBytes(html),
+                RawData = this.options.IncludeRawData ? System.Text.Encoding.UTF8.GetBytes(html) : [],
 
                 // 渲染结果也要带长度：否则落库 ContentLength=0，统计里看不出这次到底抓到多少内容
                 ContentLength = html?.Length ?? 0,
