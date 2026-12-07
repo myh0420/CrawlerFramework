@@ -40,18 +40,37 @@ public partial class AdvancedParser : IParser, IPlugin
     private readonly CrawlerMetrics? metrics;
 
     /// <summary>
+    /// 字段抽取配置；未配置时为 null.
+    /// </summary>
+    private readonly CrawlerEntity.Configuration.SelectorExtractionConfig? selectorConfig;
+
+    /// <summary>
+    /// 元素指纹存储；未配置时为 null.
+    /// </summary>
+    private readonly ISelectorFingerprintStore? fingerprintStore;
+
+    /// <summary>
     /// Initializes a new instance of the <see cref="AdvancedParser"/> class.
     /// 构造函数，初始化HTML文档对象、提取器字典和日志记录器、AI助手和指标服务.
     /// </summary>
     /// <param name="logger">日志记录器.</param>
     /// <param name="aiHelper">AI助手.</param>
     /// <param name="metrics">指标服务.</param>
-    public AdvancedParser(ILogger<AdvancedParser> logger, IAIHelper? aiHelper = null, CrawlerMetrics? metrics = null)
+    /// <param name="selectorConfig">字段抽取配置（为空则不启用）.</param>
+    /// <param name="fingerprintStore">元素指纹存储.</param>
+    public AdvancedParser(
+        ILogger<AdvancedParser> logger,
+        IAIHelper? aiHelper = null,
+        CrawlerMetrics? metrics = null,
+        CrawlerEntity.Configuration.SelectorExtractionConfig? selectorConfig = null,
+        ISelectorFingerprintStore? fingerprintStore = null)
     {
         this.extractors = [];
         this.logger = logger;
         this.aiHelper = aiHelper;
         this.metrics = metrics;
+        this.selectorConfig = selectorConfig;
+        this.fingerprintStore = fingerprintStore;
 
         this.InitializeDefaultExtractors();
     }
@@ -320,6 +339,12 @@ public partial class AdvancedParser : IParser, IPlugin
         this.AddExtractor("links", new LinkExtractor());
         this.AddExtractor("metadata", new MetadataExtractor());
         this.AddExtractor("content", new ContentExtractor());
+
+        // 配置驱动的字段抽取：没配规则就不挂，省一次全量 DOM 遍历
+        if (this.selectorConfig?.Enabled == true && this.selectorConfig.Rules.Count > 0 && this.fingerprintStore != null)
+        {
+            this.AddExtractor("selector", new SelectorExtractor(this.selectorConfig, this.fingerprintStore, this.logger));
+        }
 
         // 如果AI助手可用，添加AI辅助提取器
         if (this.aiHelper != null)

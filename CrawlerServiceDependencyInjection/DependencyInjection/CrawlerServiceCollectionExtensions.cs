@@ -590,8 +590,73 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
         /// </remarks>
         public static IServiceCollection AddCrawlerParser(this IServiceCollection services)
         {
-            services.TryAddSingleton<IParser, AdvancedParser>();
+            // 字段抽取默认关闭：只有配置里 enabled=true 才挂提取器，
+            // 指纹存储也按需创建，不为不用这个能力的部署多写一个文件
+            services.TryAddSingleton<IParser>(sp =>
+            {
+                var config = ReadSelectorExtraction(
+                    sp.GetService<IConfiguration>()?.GetSection("crawlerConfig:Parsing:SelectorExtraction"));
+
+                ISelectorFingerprintStore? store = null;
+                if (config?.Enabled == true && config.Rules.Count > 0)
+                {
+                    store = new FileSelectorFingerprintStore(
+                        config.FingerprintPath,
+                        config.MaxFingerprints,
+                        sp.GetRequiredService<ILogger<FileSelectorFingerprintStore>>());
+                }
+
+                return new AdvancedParser(
+                    sp.GetRequiredService<ILogger<AdvancedParser>>(),
+                    sp.GetService<IAIHelper>(),
+                    sp.GetService<CrawlerMetrics>(),
+                    config,
+                    store);
+            });
+
             return services;
+        }
+
+        /// <summary>
+        /// 读取字段抽取配置.
+        /// </summary>
+        /// <param name="section">配置节点.</param>
+        /// <returns>配置；节点不存在时返回 null.</returns>
+        private static SelectorExtractionConfig? ReadSelectorExtraction(IConfigurationSection? section)
+        {
+            if (section == null || !section.Exists())
+            {
+                return null;
+            }
+
+            var config = new SelectorExtractionConfig
+            {
+                Enabled = bool.TryParse(section["Enabled"], out var enabled) && enabled,
+                Adaptive = !bool.TryParse(section["Adaptive"], out var adaptive) || adaptive,
+                MinScore = double.TryParse(section["MinScore"], out var minScore) ? minScore : 0.55,
+                FingerprintPath = section["FingerprintPath"] is { Length: > 0 } path ? path : "metadata/selector_fingerprints.json",
+                MaxFingerprints = int.TryParse(section["MaxFingerprints"], out var max) ? max : 5000,
+            };
+
+            foreach (var ruleSection in section.GetSection("Rules").GetChildren())
+            {
+                var name = ruleSection["Name"];
+                var xpath = ruleSection["XPath"];
+                if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(xpath))
+                {
+                    continue;
+                }
+
+                config.Rules.Add(new SelectorFieldRule
+                {
+                    Name = name,
+                    XPath = xpath,
+                    Attribute = ruleSection["Attribute"],
+                    Multiple = bool.TryParse(ruleSection["Multiple"], out var multiple) && multiple,
+                });
+            }
+
+            return config;
         }
 
         /// <summary>
