@@ -667,6 +667,92 @@ using Microsoft.Extensions.Logging.Abstractions;
         }
 
         /// <summary>
+        /// 按保留期与条数上限裁剪索引.
+        /// </summary>
+        /// <param name="options">清理参数.</param>
+        /// <param name="cancellationToken">取消令牌.</param>
+        /// <returns>删除（dryRun 时为预计删除）的条目数.</returns>
+        public async Task<int> PruneApiIndexAsync(ApiIndexPruneOptions options, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+
+            var cutoff = (options.CutoffUtc.Kind == DateTimeKind.Utc ? options.CutoffUtc : options.CutoffUtc.ToUniversalTime());
+            var max = options.MaxEntries;
+
+            await this.AcquireAsync(cancellationToken);
+            try
+            {
+                if (options.DryRun)
+                {
+                    using var expiredCommand = new MySqlCommand(
+                        "SELECT COUNT(*) FROM ApiResponseIndex WHERE CapturedAt < @Cutoff",
+                        this.connection);
+                    expiredCommand.Parameters.AddWithValue("@Cutoff", cutoff);
+                    var expired = Convert.ToInt32(await expiredCommand.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+
+                    using var remainingCommand = new MySqlCommand(
+                        "SELECT COUNT(*) FROM ApiResponseIndex WHERE CapturedAt >= @Cutoff",
+                        this.connection);
+                    remainingCommand.Parameters.AddWithValue("@Cutoff", cutoff);
+                    var remaining = Convert.ToInt32(await remainingCommand.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+
+                    return expired + (max > 0 ? Math.Max(0, remaining - max) : 0);
+                }
+
+                using var transaction = await this.connection.BeginTransactionAsync(cancellationToken);
+                try
+                {
+                    using var deleteExpired = new MySqlCommand(
+                        "DELETE FROM ApiResponseIndex WHERE CapturedAt < @Cutoff",
+                        this.connection,
+                        transaction as MySqlTransaction);
+                    deleteExpired.Parameters.AddWithValue("@Cutoff", cutoff);
+                    var removed = await deleteExpired.ExecuteNonQueryAsync(cancellationToken);
+
+                    if (max > 0)
+                    {
+                        // MySQL 不允许在 IN 子查询里直接引用被删表，套一层派生表绕开；
+                        // LIMIT 用最大无符号数表示"从第 max 条之后全删"
+                        using var deleteBeyondMax = new MySqlCommand(
+                            @"DELETE FROM ApiResponseIndex WHERE EntryKey IN (
+                                  SELECT EntryKey FROM (
+                                      SELECT EntryKey FROM ApiResponseIndex
+                                      ORDER BY CapturedAt DESC
+                                      LIMIT 18446744073709551615 OFFSET @Max
+                                  ) AS t
+                              )",
+                            this.connection,
+                            transaction as MySqlTransaction);
+                        deleteBeyondMax.Parameters.AddWithValue("@Max", max);
+                        removed += await deleteBeyondMax.ExecuteNonQueryAsync(cancellationToken);
+                    }
+
+                    await transaction.CommitAsync(cancellationToken);
+
+                    if (removed > 0)
+                    {
+                        this.logger.LogInformation(
+                            "API response index pruned in MySQL: removed {Removed} (cutoff {Cutoff:o}, max {Max})",
+                            removed,
+                            cutoff,
+                            max);
+                    }
+
+                    return removed;
+                }
+                catch
+                {
+                    await transaction.RollbackAsync(cancellationToken);
+                    throw;
+                }
+            }
+            finally
+            {
+                this.dbLock.Release();
+            }
+        }
+
+        /// <summary>
         /// 生成索引主键：（页面地址 + 接口地址）的 SHA256 十六进制.
         /// </summary>
         /// <param name="pageUrl">页面地址.</param>

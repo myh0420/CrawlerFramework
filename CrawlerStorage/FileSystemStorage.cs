@@ -1174,6 +1174,81 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
     }
 
     /// <summary>
+    /// 按保留期与条数上限裁剪索引.
+    /// </summary>
+    /// <param name="options">清理参数.</param>
+    /// <param name="cancellationToken">取消令牌.</param>
+    /// <returns>删除（dryRun 时为预计删除）的条目数.</returns>
+    public async Task<int> PruneApiIndexAsync(ApiIndexPruneOptions options, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        await this.EnsureApiIndexLoadedAsync(cancellationToken).ConfigureAwait(false);
+
+        var cutoff = options.CutoffUtc.Kind == DateTimeKind.Utc
+            ? options.CutoffUtc
+            : options.CutoffUtc.ToUniversalTime();
+
+        var all = this.apiIndex.Values.ToList();
+        var kept = all
+            .Where(e => e.CapturedAt >= cutoff)
+            .OrderByDescending(e => e.CapturedAt)
+            .ThenBy(e => e.ApiUrl, StringComparer.Ordinal)
+            .ToList();
+
+        if (options.MaxEntries > 0 && kept.Count > options.MaxEntries)
+        {
+            kept = kept.Take(options.MaxEntries).ToList();
+        }
+
+        var removed = all.Count - kept.Count;
+        if (removed <= 0)
+        {
+            return 0;
+        }
+
+        if (options.DryRun)
+        {
+            return removed;
+        }
+
+        var lines = kept
+            .OrderBy(e => e.CapturedAt)
+            .ThenBy(e => e.PageUrl, StringComparer.Ordinal)
+            .ThenBy(e => e.ApiUrl, StringComparer.Ordinal)
+            .Select(JsonConvert.SerializeObject)
+            .ToList();
+
+        var payload = lines.Count == 0 ? string.Empty : string.Join(Environment.NewLine, lines) + Environment.NewLine;
+        var tempPath = this.apiIndexPath + ".tmp";
+
+        await this.EnsureDirectoriesForApiIndexAsync().ConfigureAwait(false);
+        await File.WriteAllTextAsync(tempPath, payload, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+
+        lock (this.apiIndexFileLock)
+        {
+            File.Move(tempPath, this.apiIndexPath, true);
+
+            this.apiIndex.Clear();
+            foreach (var entry in kept)
+            {
+                this.apiIndex[BuildApiIndexKey(entry)] = entry;
+            }
+
+            Interlocked.Exchange(ref this.apiIndexAppendedLines, 0);
+        }
+
+        this.logger.LogInformation(
+            "API response index pruned: removed {Removed}, kept {Kept} (cutoff {Cutoff:o}, max {Max})",
+            removed,
+            kept.Count,
+            cutoff,
+            options.MaxEntries);
+
+        return removed;
+    }
+
+    /// <summary>
     /// 从解析结果里取出捕获的接口列表（形态归一由 ApiResponseIndexFactory 负责）.
     /// </summary>
     /// <param name="result">爬取结果.</param>

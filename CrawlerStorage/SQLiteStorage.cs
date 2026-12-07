@@ -543,6 +543,111 @@ using Microsoft.Extensions.Logging.Abstractions;
         }
 
         /// <summary>
+        /// 按保留期与条数上限裁剪索引.
+        /// </summary>
+        /// <param name="options">清理参数.</param>
+        /// <param name="cancellationToken">取消令牌.</param>
+        /// <returns>删除（dryRun 时为预计删除）的条目数.</returns>
+        public async Task<int> PruneApiIndexAsync(ApiIndexPruneOptions options, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+
+            var cutoff = (options.CutoffUtc.Kind == DateTimeKind.Utc ? options.CutoffUtc : options.CutoffUtc.ToUniversalTime()).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+            var max = options.MaxEntries;
+
+            await this.dbLock.WaitAsync(cancellationToken);
+            try
+            {
+                if (options.DryRun)
+                {
+                    var expired = await CountAsync(
+                        "SELECT COUNT(*) FROM ApiResponseIndex WHERE CapturedAt IS NULL OR CapturedAt < @p0",
+                        cutoff).ConfigureAwait(false);
+
+                    var beyondMax = max > 0
+                        ? await CountAsync(
+                            @"SELECT COUNT(*) FROM (
+                                  SELECT 1 FROM ApiResponseIndex
+                                  WHERE CapturedAt >= @p0
+                                  ORDER BY CapturedAt DESC
+                                  LIMIT -1 OFFSET @p1
+                              )",
+                            cutoff,
+                            max).ConfigureAwait(false)
+                        : 0;
+
+                    return expired + beyondMax;
+                }
+
+                using var transaction = this.connection.BeginTransaction();
+                try
+                {
+                    using var deleteExpired = new SQLiteCommand(
+                        "DELETE FROM ApiResponseIndex WHERE CapturedAt IS NULL OR CapturedAt < @Cutoff",
+                        this.connection,
+                        transaction);
+                    deleteExpired.Parameters.AddWithValue("@Cutoff", cutoff);
+                    var removed = await deleteExpired.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+                    if (max > 0)
+                    {
+                        // 先按时间淘汰，再对剩余部分留最新 N 条：两个条件叠加时以"时间优先"为准
+                        using var deleteBeyondMax = new SQLiteCommand(
+                            @"DELETE FROM ApiResponseIndex WHERE rowid IN (
+                                  SELECT rowid FROM ApiResponseIndex
+                                  ORDER BY CapturedAt DESC
+                                  LIMIT -1 OFFSET @Max
+                              )",
+                            this.connection,
+                            transaction);
+                        deleteBeyondMax.Parameters.AddWithValue("@Max", max);
+                        removed += await deleteBeyondMax.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    }
+
+                    transaction.Commit();
+
+                    if (removed > 0)
+                    {
+                        this.logger.LogInformation(
+                            "API response index pruned in SQLite: removed {Removed} (cutoff {Cutoff}, max {Max})",
+                            removed,
+                            cutoff,
+                            max);
+                    }
+
+                    return removed;
+                }
+                catch
+                {
+                    transaction.Rollback();
+                    throw;
+                }
+            }
+            finally
+            {
+                this.dbLock.Release();
+            }
+        }
+
+        /// <summary>
+        /// 执行一个计数查询（参数按 @p0、@p1... 顺序绑定）.
+        /// </summary>
+        /// <param name="sql">SQL.</param>
+        /// <param name="args">参数.</param>
+        /// <returns>计数值.</returns>
+        private async Task<int> CountAsync(string sql, params object[] args)
+        {
+            using var command = new SQLiteCommand(sql, this.connection);
+            for (var i = 0; i < args.Length; i++)
+            {
+                command.Parameters.AddWithValue("@p" + i.ToString(CultureInfo.InvariantCulture), args[i]);
+            }
+
+            var value = await command.ExecuteScalarAsync().ConfigureAwait(false);
+            return value == null || value == DBNull.Value ? 0 : Convert.ToInt32(value, CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>
         /// 把提取值转成可入库的文本：标量按原样，复杂对象存 JSON.
         /// </summary>
         /// <param name="value">提取值.</param>

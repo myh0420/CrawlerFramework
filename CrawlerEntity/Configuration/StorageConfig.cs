@@ -32,6 +32,51 @@ namespace CrawlerFramework.CrawlerEntity.Configuration
         /// Gets or sets 内容块垃圾回收配置.
         /// </summary>
         public BlobGcConfig BlobGc { get; set; } = new();
+
+        /// <summary>
+        /// Gets or sets 接口索引的保留与清理配置.
+        /// </summary>
+        public ApiIndexRetentionConfig ApiIndexRetention { get; set; } = new();
+    }
+
+    /// <summary>
+    /// 接口索引保留策略.
+    /// </summary>
+    /// <remarks>
+    /// 索引只增不改：每抓一页加几条，不清理就会无限长。
+    /// 默认关闭、默认只试运行，原因和内容块回收一致——自动删数据必须显式打开。
+    /// </remarks>
+    public class ApiIndexRetentionConfig
+    {
+        /// <summary>
+        /// Gets or sets a value indicating whether 是否开启定时清理.
+        /// </summary>
+        public bool Enabled { get; set; }
+
+        /// <summary>
+        /// Gets or sets 保留天数（按抓取时间）.
+        /// </summary>
+        public int RetentionDays { get; set; } = 30;
+
+        /// <summary>
+        /// Gets or sets 最多保留条目数（按抓取时间留最新）；小于等于 0 表示不限.
+        /// </summary>
+        public int MaxEntries { get; set; } = 100000;
+
+        /// <summary>
+        /// Gets or sets 清理间隔（小时）.
+        /// </summary>
+        public int IntervalHours { get; set; } = 24;
+
+        /// <summary>
+        /// Gets or sets 启动后延迟多少分钟再跑第一次.
+        /// </summary>
+        public int InitialDelayMinutes { get; set; } = 5;
+
+        /// <summary>
+        /// Gets or sets a value indicating whether 只统计不删除.
+        /// </summary>
+        public bool DryRun { get; set; } = true;
     }
 
     /// <summary>

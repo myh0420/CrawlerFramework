@@ -37,5 +37,17 @@ namespace CrawlerFramework.CrawlerInterFaces.Interfaces
         /// <param name="cancellationToken">取消令牌.</param>
         /// <returns>重建后的条目数.</returns>
         Task<int> RebuildApiIndexAsync(CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// 按保留期与条数上限裁剪索引.
+        /// </summary>
+        /// <remarks>
+        /// 索引是只增不改的派生表：每抓一页加几条，从不回收，长期跑会无限增长。
+        /// 裁剪口径固定为"先按时间淘汰，再按条数留最新"，两个条件可单独使用.
+        /// </remarks>
+        /// <param name="options">清理参数.</param>
+        /// <param name="cancellationToken">取消令牌.</param>
+        /// <returns>删除（dryRun 时为预计删除）的条目数.</returns>
+        Task<int> PruneApiIndexAsync(ApiIndexPruneOptions options, CancellationToken cancellationToken = default);
     }
 }

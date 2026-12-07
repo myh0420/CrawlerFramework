@@ -240,6 +240,9 @@ internal class Program
                 sp.GetRequiredService<ILogger<BlobGarbageCollector>>()));
             services.AddHostedService<BlobGcHostedService>();
 
+            // 接口索引保留策略（默认关闭，见 crawlerConfig:Storage:ApiIndexRetention）
+            services.AddHostedService<ApiIndexRetentionHostedService>();
+
             services.AddCrawlerCore();
 
             // 或者使用SQLite: services.AddSQLiteStorage("crawler.db");

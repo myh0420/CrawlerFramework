@@ -243,7 +243,7 @@ public class MonitorController : ControllerBase
                     supported = false,
                     total = 0,
                     items = Array.Empty<object>(),
-                    hint = "当前存储后端没有接口索引，只有文件存储会维护它",
+                    hint = "当前存储后端没有实现接口索引（文件 / SQLite / MySQL 已支持）",
                 });
             }
 
@@ -281,7 +281,7 @@ public class MonitorController : ControllerBase
                 {
                     supported = false,
                     rebuilt = 0,
-                    hint = "当前存储后端没有接口索引，只有文件存储会维护它",
+                    hint = "当前存储后端没有实现接口索引（文件 / SQLite / MySQL 已支持）",
                 });
             }
 
@@ -295,6 +295,62 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to rebuild API response index");
+            return this.StatusCode(500, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// 按保留期与条数上限裁剪接口索引.
+    /// </summary>
+    /// <remarks>
+    /// 索引只增不改，长期跑会无限增长。这里给运维一个手动入口，
+    /// 定时清理走 <c>crawlerConfig:Storage:ApiIndexRetention</c>。
+    /// 默认 dryRun=true，只返回预计删除条数，确认后再显式关闭.
+    /// </remarks>
+    /// <param name="days">保留天数，按抓取时间；小于 1 时按 30 天.</param>
+    /// <param name="max">最多保留条数；小于等于 0 表示不限.</param>
+    /// <param name="dryRun">是否只统计不删除.</param>
+    /// <returns>删除（dryRun 时为预计删除）的条目数；后端不支持时 supported=false.</returns>
+    [HttpPost("api-responses/prune")]
+    public async Task<IActionResult> PruneApiResponseIndex(
+        [FromQuery] int days = 30,
+        [FromQuery] int max = 0,
+        [FromQuery] bool dryRun = true)
+    {
+        try
+        {
+            if (this.storageProvider is not IApiResponseIndex index)
+            {
+                return this.Ok(new
+                {
+                    supported = false,
+                    removed = 0,
+                    hint = "当前存储后端没有实现接口索引（文件 / SQLite / MySQL 已支持）",
+                });
+            }
+
+            var retentionDays = days < 1 ? 30 : days;
+            var removed = await index.PruneApiIndexAsync(
+                new ApiIndexPruneOptions
+                {
+                    CutoffUtc = DateTime.UtcNow.AddDays(-retentionDays),
+                    MaxEntries = max,
+                    DryRun = dryRun,
+                },
+                this.HttpContext.RequestAborted);
+
+            return this.Ok(new
+            {
+                supported = true,
+                dryRun,
+                days = retentionDays,
+                max,
+                removed,
+            });
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Failed to prune API response index");
             return this.StatusCode(500, new { error = ex.Message });
         }
     }
