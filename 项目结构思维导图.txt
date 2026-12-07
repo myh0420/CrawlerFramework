@@ -1,73 +1,246 @@
 ```
 └── CrawlerFramework
-    ├── CrawlerCore
+    ├── CrawlerCore                          # 引擎与横切能力（无外部存储依赖）
+    │   ├── AI
+    │   │   ├── AIAssistedHelper.cs          # 规则失败时的 AI 兜底
+    │   │   ├── LlmAIHelper.cs               # LLM 客户端（OpenAI 兼容协议）
+    │   │   └── LlmOptions.cs                # AI 配置：enabled / 模型 / 成本闸门阈值
     │   ├── AntiBot
-    │   │   ├── AntiBotDetectionService.cs  # 反爬检测服务
+    │   │   ├── AntiBotDetectionService.cs   # 反爬检测服务
     │   │   ├── AntiBotEvasionService.cs     # 反爬规避服务
     │   │   ├── CaptchaDetector.cs           # 验证码检测器
-    │   │   ├── CookieTrackingDetector.cs    # Cookie跟踪检测器
-    │   │   ├── IAntiBotDetector.cs          # 反爬检测器接口
-    │   │   ├── IpBlockDetector.cs           # IP封锁检测器
-    │   │   ├── JsChallengeDetector.cs       # JS挑战检测器
+    │   │   ├── CookieTrackingDetector.cs    # Cookie 跟踪检测器
+    │   │   ├── IpBlockDetector.cs           # IP 封锁检测器
+    │   │   ├── JsChallengeDetector.cs       # JS 挑战检测器
     │   │   ├── RateLimitDetector.cs         # 速率限制检测器
-    │   │   ├── RequestDelayDetector.cs      # 请求延迟检测器
-    │   │   └── UserAgentDetector.cs         # 用户代理检测器
+    │   │   ├── RequestDelayDetector.cs      # 请求延迟要求检测器
+    │   │   └── UserAgentDetector.cs         # User-Agent 校验检测器
     │   ├── Configuration
-    │   │   ├── AntiBotConfig.cs             # 反爬配置
-    │   │   ├── AppCrawlerConfig.cs          # 应用爬虫配置
-    │   │   ├── ConfigService.cs             # 配置服务
-    │   │   ├── ConfigServiceFactory.cs      # 配置服务工厂
-    │   │   ├── IConfigService.cs            # 配置服务接口
-    │   │   ├── JsonConfigService.cs         # JSON配置服务
-    │   │   ├── ProxyConfig.cs               # 代理配置
-    │   │   └── ...                          # 其他配置类
+    │   │   ├── ConfigService.cs             # 配置服务门面
+    │   │   ├── ConfigServiceFactory.cs      # 配置服务工厂（带安全服务注入）
+    │   │   ├── ConfigValidator.cs           # 配置校验
+    │   │   ├── ConsulConfigService.cs       # Consul 配置中心
+    │   │   └── JsonConfigService.cs         # JSON 配置 + 敏感字段加解密
+    │   ├── ErrorHandling
+    │   │   └── ErrorHandlingService.cs      # 统一错误分类与记录
+    │   ├── Exceptions                     # AntiBot / Config / Crawler / Download /
+    │   │                                    # Parse / Plugin / RobotsTxt / Storage
+    │   ├── Export
+    │   │   ├── CsvExporter.cs
+    │   │   ├── DataExporter.cs
+    │   │   ├── DataExportService.cs
+    │   │   ├── ExcelExporter.cs
+    │   │   ├── IDataExporter.cs
+    │   │   ├── JsonExporter.cs
+    │   │   └── MarkdownExporter.cs          # 人读摘要：正文预览 + 接口表格
+    │   ├── Extractors
+    │   │   ├── AIAssistedExtractor.cs       # AI 结构化抽取
+    │   │   ├── BaseExtractors.cs
+    │   │   └── HtmlTextCollector.cs         # HTML 正文抽取
+    │   ├── Health
+    │   │   ├── CrawlerHealthCheck.cs        # /health 依赖的探活
+    │   │   └── HealthCheckService.cs
+    │   ├── Logging
+    │   │   └── RollingFileLoggerProvider.cs # 滚动文件日志
+    │   ├── Metrics
+    │   │   ├── CrawlerMetrics.cs
+    │   │   ├── ICrawlerMetrics.cs
+    │   │   └── TelemetryService.cs          # OTel（当前仅 ConsoleExporter）
+    │   ├── Plugins
+    │   │   ├── PluginBase.cs
+    │   │   └── PluginLoader.cs
+    │   ├── Retry
+    │   │   └── AdaptiveRetryStrategy.cs
+    │   ├── Robots
+    │   │   ├── RobotsRule.cs
+    │   │   ├── RobotsTxt.cs
+    │   │   └── RobotsTxtParser.cs
     │   ├── Security
-    │   │   ├── AesSecurityService.cs        # AES加密服务
-    │   │   └── ISecurityService.cs          # 安全服务接口
-    │   ├── CrawlerEngine.cs                 # 爬虫引擎
-    │   └── ...                              # 其他核心组件
-    ├── CrawlerConsole
-    │   ├── Program.cs                       # 控制台程序
-    │   └── ...                              # 其他控制台组件
+    │   │   ├── AesSecurityService.cs        # AES-256-GCM 敏感配置加密
+    │   │   └── ISecurityService.cs
+    │   ├── Services
+    │   │   ├── BlobGarbageCollectionResult.cs
+    │   │   ├── BlobGarbageCollector.cs      # 离线 GC 未引用 blob
+    │   │   ├── DomainConfigCache.cs
+    │   │   ├── EncodingDetector.cs
+    │   │   ├── SimpleDomainDelayManager.cs  # 每域名限速 + 封禁退避计时
+    │   │   └── SimpleUrlFilter.cs
+    │   ├── Utils
+    │   │   ├── AsyncStreamProcessor.cs
+    │   │   ├── HttpClientManagerOptions.cs
+    │   │   ├── HttpClientPool.cs
+    │   │   ├── ObjectPool.cs
+    │   │   ├── ServiceLocator.cs
+    │   │   └── SimpleHttpClientManager.cs
+    │   ├── CrawlerEngine.cs                 # 引擎主体
+    │   ├── CrawlerEngine.Lifecycle.cs       # partial：启停、状态机
+    │   ├── CrawlerEngine.Statistics.cs      # partial：统计计数
+    │   └── CrawlerEngine.Workers.cs         # partial：并发 worker
     ├── CrawlerDownloader
     │   ├── Services
-    │   │   ├── ProxyManager.cs              # 代理管理器
-    │   │   └── RotatingUserAgentService.cs  # 旋转用户代理服务
-    │   ├── AdvancedDownloader.cs            # 高级下载器
-    │   └── ...                              # 其他下载器组件
+    │   │   ├── ProxyManager.cs
+    │   │   └── RotatingUserAgentService.cs
+    │   ├── Utils
+    │   │   ├── LoggerAdapter.cs
+    │   │   └── LoggerAdapter{T}.cs
+    │   └── AdvancedDownloader.cs            # 主下载器（gzip/deflate、限速、重试）
+    ├── CrawlerDownloader.Headless           # 无头渲染兜底（独立程序集）
+    │   ├── ApiResponseCollector.cs          # CDP 侧后台接口捕获
+    │   ├── HeadlessDownloader.cs            # Playwright 渲染
+    │   ├── HeadlessFallbackDownloader.cs    # 空壳页才走渲染 + 惰性启动
+    │   ├── HeadlessOptions.cs
+    │   ├── HeadlessRenderPolicy.cs          # 判定何时需要渲染
+    │   ├── HeadlessServiceCollectionExtensions.cs
+    │   └── PlaywrightBrowserLocator.cs      # 浏览器路径探测
+    ├── CrawlerParser
+    │   └── AdvancedParser.cs                # 规则 + AI 解析、挂接 apiResponses
+    ├── CrawlerStorage
+    │   ├── ApiResponseIndexFactory.cs       # 由捕获结果生成索引条目
+    │   ├── ExtractedData.cs
+    │   ├── ExtractedValueSerializer.cs      # 标量原样 / 复杂值 JSON
+    │   ├── FileSystemStorage.cs             # 文件后端（JSON + jsonl 索引）
+    │   ├── Image.cs
+    │   ├── Link.cs
+    │   ├── MongoDBStorage.cs                # 未实现接口索引
+    │   ├── MySQLStorage.cs                  # 索引表 + EntryKey 主键
+    │   └── SQLiteStorage.cs                 # 索引表 + rowid 表
+    ├── CrawlerScheduler
+    │   ├── PriorityScheduler.cs
+    │   └── UrlStateSnapshotStore.cs
     ├── CrawlerInterFaces
     │   ├── Interfaces
-    │   │   ├── IAntiBotEvasionService.cs    # 反爬规避服务接口
-    │   │   └── ...                          # 其他接口
-    │   └── ...                              # 其他接口组件
-    ├── CrawlerModels
-    │   ├── Configuration
-    │   │   └── ...                          # 配置模型
+    │   │   ├── AntiBot/IAntiBotDetector.cs
+    │   │   ├── Configuration/IConfigService.cs
+    │   │   ├── Configuration/IConfigValidator.cs
+    │   │   ├── Configuration/ConfigChangedEventArgs.cs
+    │   │   ├── Configuration/ValidationResult.cs
+    │   │   ├── IAIHelper.cs
+    │   │   ├── IAntiBotEvasionService.cs
+    │   │   ├── IApiResponseIndex.cs         # 检索 / 回填 / 清理
+    │   │   ├── IAtomicDomainGate.cs
+    │   │   ├── IContentExtractor.cs
+    │   │   ├── ICrawlerComponent.cs
+    │   │   ├── IDomainDelayManager.cs
+    │   │   ├── IPlugin.cs
+    │   │   ├── IStorageProvider.cs
+    │   │   └── IUrlFilter.cs
+    │   └── Models
+    │       └── AntiBotDetectionResult.cs
+    ├── CrawlerEntity                         # 纯数据契约（无实现）
+    │   ├── Configuration                  # AppCrawlerConfig / StorageConfig / AntiBotConfig /
+    │   │                                    # BlockBackoffConfig / PerformanceConfig /
+    │   │                                    # SeedsConfig / ProxyConfig 等 21 个配置类
+    │   ├── Enums
+    │   │   ├── ContentQuality.cs
+    │   │   └── CrawlEnums.cs
+    │   ├── Events
+    │   │   └── CrawlEvents.cs
     │   ├── Models
-    │   │   ├── CrawlRequest.cs              # 爬取请求模型
-    │   │   └── ...                          # 其他模型
-    │   └── ...                              # 其他模型组件
-    ├── CrawlerMonitor
-    │   ├── Controllers
-    │   ├── Views
-    │   └── ...                              # 监控组件
-    ├── CrawlerParser
-    │   ├── AdvancedParser.cs                # 高级解析器
-    │   └── ...                              # 其他解析器组件
-    ├── CrawlerScheduler
-    │   └── PriorityScheduler.cs             # 优先级调度器
+    │   │   ├── ApiIndexPruneOptions.cs      # 清理参数：cutoff / max / dryRun
+    │   │   ├── ApiResponseIndexEntry.cs     # 索引条目（含 BodySnippet）
+    │   │   ├── CapturedApiResponse.cs
+    │   │   ├── CrawlErrorSummary.cs
+    │   │   ├── CrawlMetadata.cs
+    │   │   ├── CrawlRequest.cs
+    │   │   ├── CrawlResult.cs
+    │   │   ├── CrawlState.cs
+    │   │   ├── CrawlStatistics.cs
+    │   │   ├── DomainStatistics.cs
+    │   │   ├── DownloadResult.cs
+    │   │   ├── HttpStatusPolicy.cs
+    │   │   ├── ParseResult.cs
+    │   │   ├── StorageModels.cs
+    │   │   └── UrlState.cs
+    │   └── Storage
+    │       └── ContentBlobStore.cs          # 内容寻址存储
     ├── CrawlerServiceDependencyInjection
-    │   └── ...                              # 依赖注入组件
-    ├── CrawlerStorage
-    │   ├── FileSystemStorage.cs             # 文件系统存储
-    │   ├── MongoDBStorage.cs                # MongoDB存储
-    │   ├── MySQLStorage.cs                  # MySQL存储
-    │   └── ...                              # 其他存储组件
-    ├── CrawlerCore.Tests
-    │   └── ...                              # 测试组件
+    │   └── DependencyInjection
+    │       └── CrawlerServiceCollectionExtensions.cs
+    ├── CrawlerMonitor                        # ASP.NET Core 监控台
+    │   ├── Controllers
+    │   │   ├── ConfigController.cs
+    │   │   ├── ExportController.cs
+    │   │   ├── HomeController.cs
+    │   │   └── MonitorController.cs         # 控制 / 状态 / 索引检索 / reindex / prune
+    │   ├── Filters
+    │   │   └── LoopbackOnlyAttribute.cs     # 仅回环可访问
+    │   ├── Hubs
+    │   │   ├── CrawlerEventBroadcaster.cs
+    │   │   └── CrawlerHub.cs
+    │   ├── Models
+    │   │   └── ErrorViewModel.cs
+    │   ├── Services
+    │   │   ├── ApiIndexRetentionHostedService.cs  # 索引定时清理（失败 10 分钟重试）
+    │   │   ├── BlobGcHostedService.cs
+    │   │   └── CapabilityProbe.cs            # 启动能力自检
+    │   ├── Views
+    │   │   ├── Config/Index.cshtml
+    │   │   ├── Home/index.cshtml
+    │   │   ├── Home/ErrorStats.cshtml
+    │   │   ├── Shared/_Layout.cshtml
+    │   │   └── ...
+    │   ├── appsettings.json                  # crawlerConfig:Storage / Headless / AI / AntiBot
+    │   └── Program.cs
+    ├── CrawlerConsole
+    │   ├── BlobGcCommand.cs                  # 控制台 GC 入口
+    │   ├── Program.cs
+    │   ├── Program_UseConfig.cs
+    │   └── Example/CrawlerDownloaderExample.cs
+    ├── CrawlerCore.Tests                     # 246 个测试
+    │   ├── AI/                               # LLM 调用与注册
+    │   ├── Configuration/                    # 默认值
+    │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
+    │   ├── Export/                           # Markdown 导出
+    │   ├── Parser/                           # 接口挂接 / 正文抽取
+    │   ├── Services/                         # 限额、退避、延迟
+    │   └── Storage/                          # 文件 / SQLite / MySQL / Mongo / 索引 / 清理
     ├── Tools
-    │   └── ...                              # 工具组件
-    └── CrawlerFramework.sln                 # 解决方案文件
+    ├── .github/workflows
+    ├── crawler_data                          # 运行期数据（内容、索引、状态回填）
+    └── CrawlerFramework.sln                  # 注意：不含测试项目
+```
+
+### 抓取主链路
+
+```
+MonitorController /start
+└── CrawlerEngine
+    ├── PriorityScheduler（种子 + 队列）
+    ├── AdvancedDownloader
+    │   ├── SimpleDomainDelayManager（每域名限速 / 封禁退避）
+    │   └── HeadlessFallbackDownloader（仅空壳页触发）
+    │       └── HeadlessDownloader（Playwright）
+    │           └── ApiResponseCollector（CDP 捕获后台接口）
+    ├── AdvancedParser
+    │   ├── 规则抽取 → 内容不足且 AI 开启时 LlmAIHelper 兜底
+    │   └── AttachApiResponses → apiResponses[]
+    └── StorageProvider.BatchSaveAsync
+        ├── ExtractedData（原始抽取结果，含 apiResponses）
+        ├── ContentBlobStore（HTML 等大内容）
+        └── ApiResponseIndex（索引条目）
+```
+
+### 接口索引与保留策略
+
+```
+AdvancedParser.AttachApiResponses
+└── ExtractedData.apiResponses
+    └── ApiResponseIndexFactory.CreateEntries（空白折叠 240 字符 → BodySnippet）
+        └── IApiResponseIndex
+            ├── FileSystemStorage  → metadata/api_index.jsonl
+            ├── SQLiteStorage      → ApiResponseIndex 表（rowid）
+            └── MySQLStorage       → ApiResponseIndex 表（EntryKey = SHA256）
+                ├── SearchApiResponsesAsync   → GET  /api/Monitor/api-responses?q=
+                ├── RebuildApiIndexAsync      → POST /api/Monitor/api-responses/reindex
+                └── PruneApiIndexAsync        → POST /api/Monitor/api-responses/prune
+                    └── ApiIndexRetentionHostedService（定时：先时间后条数，默认 dryRun）
+```
+
+### 后台托管服务
+
+```
+BlobGcHostedService           # 未引用 blob 定期回收
+ApiIndexRetentionHostedService # 索引定期清理：先 InitializeAsync，失败 10 分钟重试
 ```
 
 ### 安全相关组件关系图
@@ -93,11 +266,10 @@ JsonConfigService
 └── ProxyConfig
     └── EncryptedProxyUrls
 
-CrawlerEngine
-├── AntiBotDetectionService
-├── JsonConfigService
-└── CrawlerDownloader
-    └── AdvancedDownloader
+CrawlerMonitor
+├── LoopbackOnlyAttribute        # 端点只允许回环访问
+├── 可选 API Key 鉴权
+└── CapabilityProbe              # 启动自检：无头 / AI / 存储能力是否可用
 ```
 
 ### 安全增强功能点
@@ -105,13 +277,13 @@ CrawlerEngine
 1. **反爬策略增强**
    - 文件: CrawlerCore/AntiBot/AntiBotDetectionService.cs
    - 新增检测器: CookieTrackingDetector, UserAgentDetector, RequestDelayDetector
-   - 功能: 检测Cookie跟踪、用户代理验证、请求延迟要求
+   - 功能: 检测 Cookie 跟踪、用户代理验证、请求延迟要求
 
 2. **数据安全**
    - 文件: CrawlerCore/Security/AesSecurityService.cs
-   - 功能: AES-256加密敏感配置字段
-   - 集成: JsonConfigService中实现配置加密解密
-   - 受保护数据: 代理URL等敏感配置信息
+   - 功能: AES-256 加密敏感配置字段
+   - 集成: JsonConfigService 中实现配置加密解密
+   - 受保护数据: 代理 URL 等敏感配置信息
 
 3. **安全服务接口**
    - 文件: CrawlerCore/Security/ISecurityService.cs
@@ -119,5 +291,17 @@ CrawlerEngine
 
 4. **反爬规避服务**
    - 文件: CrawlerCore/AntiBot/AntiBotEvasionService.cs
-   - 功能: 实现动态用户代理、随机请求延迟、Cookie管理等规避策略
+   - 功能: 实现动态用户代理、随机请求延迟、Cookie 管理等规避策略
+
+5. **封禁退避**
+   - 文件: CrawlerCore/Services/SimpleDomainDelayManager.cs + CrawlerEntity/Configuration/BlockBackoffConfig.cs
+   - 功能: 命中封禁后该域名退避（base 15s、×2、上限 600s），连续 3 次正常才恢复
+
+6. **监控面收敛**
+   - 文件: CrawlerMonitor/Filters/LoopbackOnlyAttribute.cs
+   - 功能: 控制与查询端点仅回环可访问；可选 API Key；无鉴权时不对外暴露
+
+7. **接口索引清理的安全边界**
+   - 文件: CrawlerMonitor/Services/ApiIndexRetentionHostedService.cs
+   - 功能: 只删索引条目，不删原始抽取数据；默认关闭且默认 dryRun=true
 ```
