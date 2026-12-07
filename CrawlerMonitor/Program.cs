@@ -243,6 +243,9 @@ internal class Program
             // 接口索引保留策略（默认关闭，见 crawlerConfig:Storage:ApiIndexRetention）
             services.AddHostedService<ApiIndexRetentionHostedService>();
 
+            // 历史原始字节清理（默认关闭 + dryRun，见 crawlerConfig:Storage:RawDataCleanup）
+            services.AddHostedService<RawDataCleanupHostedService>();
+
             services.AddCrawlerCore();
 
             // 或者使用SQLite: services.AddSQLiteStorage("crawler.db");

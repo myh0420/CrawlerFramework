@@ -37,6 +37,52 @@ namespace CrawlerFramework.CrawlerEntity.Configuration
         /// Gets or sets 接口索引的保留与清理配置.
         /// </summary>
         public ApiIndexRetentionConfig ApiIndexRetention { get; set; } = new();
+
+        /// <summary>
+        /// Gets or sets 历史原始字节（RawData）的清理配置.
+        /// </summary>
+        public RawDataCleanupConfig RawDataCleanup { get; set; } = new();
+    }
+
+    /// <summary>
+    /// 历史原始字节清理策略.
+    /// </summary>
+    /// <remarks>
+    /// <para>与索引清理不同，这里清的是原始数据本身：清掉之后无法再从记录里还原压缩前的字节，
+    /// 所以默认关闭、默认只试运行。</para>
+    /// <para>只影响 <c>RawData</c>，不动解码后的正文（<c>Content</c>）与内容块引用（<c>ContentFile</c>）。</para>
+    /// </remarks>
+    public class RawDataCleanupConfig
+    {
+        /// <summary>
+        /// Gets or sets a value indicating whether 是否开启定时清理.
+        /// </summary>
+        public bool Enabled { get; set; }
+
+        /// <summary>
+        /// Gets or sets 保留天数：处理时间早于该天数的记录才会被清.
+        /// </summary>
+        public int RetentionDays { get; set; } = 30;
+
+        /// <summary>
+        /// Gets or sets 单轮最多处理条数（从最旧的开始）；小于等于 0 表示不限.
+        /// </summary>
+        public int MaxRecords { get; set; } = 5000;
+
+        /// <summary>
+        /// Gets or sets 清理间隔（小时）.
+        /// </summary>
+        public int IntervalHours { get; set; } = 24;
+
+        /// <summary>
+        /// Gets or sets 启动后延迟多少分钟再跑第一次.
+        /// </summary>
+        public int InitialDelayMinutes { get; set; } = 5;
+
+        /// <summary>
+        /// Gets or sets a value indicating whether 只统计不删除.
+        /// </summary>
+        public bool DryRun { get; set; } = true;
     }
 
     /// <summary>

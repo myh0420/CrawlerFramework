@@ -8,6 +8,7 @@ namespace CrawlerFramework.CrawlerStorage
     using System.Collections.Generic;
     using System.Data;
     using System.Data.SQLite;
+    using System.Diagnostics;
     using System.Globalization;
     using System.IO;
     using System.Linq;
@@ -25,7 +26,7 @@ using Microsoft.Extensions.Logging.Abstractions;
     /// <summary>
     /// SQLite 存储实现.
     /// </summary>
-    public class SQLiteStorage : IStorageProvider, IMetadataStore, IApiResponseIndex, IDisposable
+    public class SQLiteStorage : IStorageProvider, IMetadataStore, IApiResponseIndex, IRawDataMaintenance, IDisposable
     {
         /// <summary>
         /// SQLite 存储实现.
@@ -648,6 +649,116 @@ using Microsoft.Extensions.Logging.Abstractions;
             finally
             {
                 this.dbLock.Release();
+            }
+        }
+
+        /// <summary>
+        /// 清理历史原始字节：把 <c>CrawlResults.RawData</c> 置 NULL，正文与内容块引用不动.
+        /// </summary>
+        /// <remarks>
+        /// <para>先数后改，两步都在同一把 <c>dbLock</c> 里：SQLite 单连接非线程安全，
+        /// 边数边被别的写入插队会让"预计释放"和"实际清掉"对不上.</para>
+        /// <para>UPDATE 里用子查询带 LIMIT 取最旧的 N 条，避免一次锁住整表跑几十万行；
+        /// SQLite 的 <c>LIMIT -1</c> 表示不限.</para>
+        /// </remarks>
+        /// <param name="options">清理参数.</param>
+        /// <param name="cancellationToken">取消令牌.</param>
+        /// <returns>清理统计.</returns>
+        public async Task<RawDataCleanupResult> ClearRawDataAsync(RawDataCleanupOptions options, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+
+            var stopwatch = Stopwatch.StartNew();
+            var result = new RawDataCleanupResult { DryRun = options.DryRun };
+            var cutoff = options.CutoffUtc?.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+
+            // SQLite 的 LIMIT -1 表示不限，直接写成字面量，省得把 -1 当参数绑进去
+            var limitSql = options.MaxRecords > 0 ? "@Limit" : "-1";
+
+            await this.dbLock.WaitAsync(cancellationToken);
+            try
+            {
+                using (var eligibleCommand = new SQLiteCommand(
+                    @"SELECT COUNT(*) FROM CrawlResults
+                      WHERE RawData IS NOT NULL AND (@Cutoff IS NULL OR ProcessedAt < @Cutoff)",
+                    this.connection))
+                {
+                    eligibleCommand.Parameters.AddWithValue("@Cutoff", (object?)cutoff ?? DBNull.Value);
+                    result.Eligible = Convert.ToInt64(await eligibleCommand.ExecuteScalarAsync(cancellationToken) ?? 0, CultureInfo.InvariantCulture);
+                }
+
+                // 只统计本次会处理的那一段（最旧的 N 条），字节数才算得准
+                using (var selectedCommand = new SQLiteCommand(
+                    @"SELECT COUNT(*), COALESCE(SUM(L), 0) FROM (
+                          SELECT LENGTH(RawData) AS L FROM CrawlResults
+                          WHERE RawData IS NOT NULL AND (@Cutoff IS NULL OR ProcessedAt < @Cutoff)
+                          ORDER BY ProcessedAt ASC
+                          LIMIT " + limitSql + @"
+                      )",
+                    this.connection))
+                {
+                    selectedCommand.Parameters.AddWithValue("@Cutoff", (object?)cutoff ?? DBNull.Value);
+                    if (options.MaxRecords > 0)
+                    {
+                        selectedCommand.Parameters.AddWithValue("@Limit", options.MaxRecords);
+                    }
+                    using var reader = await selectedCommand.ExecuteReaderAsync(cancellationToken);
+                    if (await reader.ReadAsync(cancellationToken))
+                    {
+                        result.Selected = reader.GetInt64(0);
+                        result.EstimatedBytesFreed = reader.GetInt64(1);
+                    }
+                }
+
+                result.Scanned = await this.CountAsync("SELECT COUNT(*) FROM CrawlResults WHERE RawData IS NOT NULL").ConfigureAwait(false);
+
+                if (options.DryRun || result.Selected == 0)
+                {
+                    return result;
+                }
+
+                using var transaction = this.connection.BeginTransaction();
+                try
+                {
+                    using var updateCommand = new SQLiteCommand(
+                        @"UPDATE CrawlResults SET RawData = NULL
+                          WHERE Url IN (
+                              SELECT Url FROM CrawlResults
+                              WHERE RawData IS NOT NULL AND (@Cutoff IS NULL OR ProcessedAt < @Cutoff)
+                              ORDER BY ProcessedAt ASC
+                              LIMIT " + limitSql + @"
+                          )",
+                        this.connection,
+                        transaction);
+                    updateCommand.Parameters.AddWithValue("@Cutoff", (object?)cutoff ?? DBNull.Value);
+                    if (options.MaxRecords > 0)
+                    {
+                        updateCommand.Parameters.AddWithValue("@Limit", options.MaxRecords);
+                    }
+                    result.Cleared = await updateCommand.ExecuteNonQueryAsync(cancellationToken);
+                    transaction.Commit();
+                }
+                catch
+                {
+                    transaction.Rollback();
+                    throw;
+                }
+
+                return result;
+            }
+            finally
+            {
+                stopwatch.Stop();
+                result.ElapsedMilliseconds = stopwatch.ElapsedMilliseconds;
+                this.dbLock.Release();
+
+                this.logger.LogInformation(
+                    "Raw data cleanup in SQLite: eligible {Eligible}, selected {Selected}, cleared {Cleared}, ~{Bytes} bytes, dryRun={DryRun}",
+                    result.Eligible,
+                    result.Selected,
+                    result.Cleared,
+                    result.EstimatedBytesFreed,
+                    result.DryRun);
             }
         }
 

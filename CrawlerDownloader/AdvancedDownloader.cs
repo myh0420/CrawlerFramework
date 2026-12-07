@@ -39,7 +39,21 @@ namespace CrawlerFramework.CrawlerDownloader
         /// <summary>
         /// 初始化AdvancedDownloader类的新实例.
         /// </summary>
-        private readonly SimpleHttpClientManager httpClientManager;
+        /// <remarks>
+        /// 不是 readonly：<see cref="ShutdownAsync"/> 会把它释放掉，同一个进程里再次启动爬虫时
+        /// 必须换一个新的实例，否则每个请求都是 ObjectDisposedException.
+        /// </remarks>
+        private SimpleHttpClientManager httpClientManager;
+
+        /// <summary>
+        /// 重建客户端管理器用的工厂；为空时无法在重启后恢复下载能力.
+        /// </summary>
+        private readonly Func<SimpleHttpClientManager>? httpClientManagerFactory;
+
+        /// <summary>
+        /// 客户端管理器是否已被 <see cref="ShutdownAsync"/> 释放.
+        /// </summary>
+        private bool httpClientManagerDisposed;
 
         /// <summary>
         /// 日志记录器.
@@ -144,6 +158,7 @@ namespace CrawlerFramework.CrawlerDownloader
         /// <param name="metrics">指标服务.</param>
         /// <param name="dataExporter">数据导出服务.</param>
         /// <param name="blobStore">内容块存储，为空时使用数据目录下的默认 blobs.</param>
+        /// <param name="httpClientManagerFactory">重建客户端管理器用的工厂；传入后停止再启动可以继续下载.</param>
         /// <remarks>
         /// 此构造函数用于初始化AdvancedDownloader类的新实例。
         /// 它接受多个参数，包括日志记录器、高级爬取配置、HTTP客户端管理器、用户代理服务、代理管理器、错误处理服务、反爬虫检测服务、反爬规避服务、重试策略、Robots.txt解析器、指标服务和数据导出服务。
@@ -163,11 +178,13 @@ namespace CrawlerFramework.CrawlerDownloader
             RobotsTxtParser? robotsTxtParser = null,
             CrawlerMetrics? metrics = null,
             DataExportService? dataExporter = null,
-            ContentBlobStore? blobStore = null)
+            ContentBlobStore? blobStore = null,
+            Func<SimpleHttpClientManager>? httpClientManagerFactory = null)
         {
             this.logger = logger;
             this.config = config;
             this.httpClientManager = httpClientManager;
+            this.httpClientManagerFactory = httpClientManagerFactory;
             this.userAgentService = userAgentService;
             this.proxyManager = proxyManager;
             this.errorHandlingService = errorHandlingService;
@@ -356,6 +373,23 @@ namespace CrawlerFramework.CrawlerDownloader
         /// </remarks>
         public Task InitializeAsync()
         {
+            // 停止过一轮之后再启动：ShutdownAsync 已经 Dispose 过客户端管理器，
+            // 不换新的话后面每个请求都会 ObjectDisposedException（实测第二次启动 0 页，日志全是这个异常）
+            if (this.httpClientManagerDisposed)
+            {
+                if (this.httpClientManagerFactory != null)
+                {
+                    this.httpClientManager = this.httpClientManagerFactory();
+                    this.httpClientManagerDisposed = false;
+                    this.logger.LogInformation("Recreated HTTP client manager for a new crawl run");
+                }
+                else
+                {
+                    this.logger.LogWarning(
+                        "HTTP 客户端管理器已在上一轮停止时释放，且没有注入重建工厂：本轮所有下载都会失败");
+                }
+            }
+
             // 超期分片没人会来续，初始化时顺手回收，避免中断过的下载永久占磁盘
             var removed = this.blobStore.CleanupStalePartials(this.PartialRetention);
             if (removed > 0)
@@ -381,6 +415,7 @@ namespace CrawlerFramework.CrawlerDownloader
         public Task ShutdownAsync()
         {
             this.httpClientManager?.Dispose();
+            this.httpClientManagerDisposed = true;
 
             // 释放缓存的代理客户端与处理器
             this.DisposeAllProxyClients();

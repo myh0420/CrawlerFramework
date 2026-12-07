@@ -538,11 +538,20 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                 return new SimpleHttpClientManager(new HttpClientManagerOptions { MaxClients = config.MaxConcurrentTasks });
             });
 
+            // 停止会释放共享的 SimpleHttpClientManager，同进程内再次 /start 必须能拿到新的：
+            // 单例本身没法"复活"，这里给下载器一个重建工厂
+            services.TryAddSingleton<Func<SimpleHttpClientManager>>(sp => () =>
+            {
+                var config = sp.GetRequiredService<AdvancedCrawlConfiguration>();
+                return new SimpleHttpClientManager(new HttpClientManagerOptions { MaxClients = config.MaxConcurrentTasks });
+            });
+
             services.TryAddSingleton<IDownloader>(provider =>
             {
                 var logger = provider.GetRequiredService<ILogger<AdvancedDownloader>>();
                 var config = provider.GetRequiredService<AdvancedCrawlConfiguration>();
                 var httpClientManager = provider.GetRequiredService<SimpleHttpClientManager>();
+                var httpClientManagerFactory = provider.GetService<Func<SimpleHttpClientManager>>();
                 var userAgentService = provider.GetRequiredService<RotatingUserAgentService>();
                 var proxyManager = provider.GetRequiredService<ProxyManager>();
                 var errorHandlingService = provider.GetService<IErrorHandlingService>();
@@ -575,7 +584,8 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                     retryStrategy: retryStrategy,
                     robotsTxtParser: robotsTxtParser,
                     metrics: metrics,
-                    dataExporter: dataExporter);
+                    dataExporter: dataExporter,
+                    httpClientManagerFactory: httpClientManagerFactory);
 
                 // 体积上限与 RawData 策略：配置缺失时不覆盖库内默认值
                 var downloadsSection = provider.GetService<IConfiguration>()

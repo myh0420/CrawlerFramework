@@ -7,6 +7,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers;
 using System.Diagnostics;
 using CrawlerFramework.CrawlerCore;
 using CrawlerFramework.CrawlerEntity.Configuration;
+using CrawlerFramework.CrawlerEntity.Enums;
 using CrawlerFramework.CrawlerEntity.Models;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
 using CrawlerFramework.CrawlerMonitor.Filters;
@@ -392,6 +393,76 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to prune API response index");
+            return this.StatusCode(500, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// 清理历史原始字节（RawData）.
+    /// </summary>
+    /// <remarks>
+    /// <para>只清 <c>RawData</c>，保留解码后的正文和内容块引用；默认 dryRun=true 只报数字。
+    /// 定时清理走 <c>crawlerConfig:Storage:RawDataCleanup</c>。</para>
+    /// <para>爬虫运行时拒绝执行：文件后端要重写整份 JSON，与正在写入的结果会互相覆盖。</para>
+    /// </remarks>
+    /// <param name="days">保留天数，按处理时间；小于 1 时按 30 天.</param>
+    /// <param name="max">单轮最多处理条数；小于等于 0 表示不限.</param>
+    /// <param name="dryRun">是否只统计不删除.</param>
+    /// <returns>清理统计；后端不支持时 supported=false.</returns>
+    [HttpPost("raw-data/cleanup")]
+    public async Task<IActionResult> CleanupRawData(
+        [FromQuery] int days = 30,
+        [FromQuery] int max = 5000,
+        [FromQuery] bool dryRun = true)
+    {
+        try
+        {
+            if (this.storageProvider is not IRawDataMaintenance maintenance)
+            {
+                return this.Ok(new
+                {
+                    supported = false,
+                    hint = "当前存储后端不支持原地清理 RawData（文件 / SQLite / MySQL 已支持，MongoDB 未实现）",
+                });
+            }
+
+            if (this.crawlerEngine.CurrentStatus == CrawlerStatus.Running)
+            {
+                return this.Conflict(new
+                {
+                    supported = true,
+                    error = "爬虫正在运行，请先停止再清理：清理会重写正在写入的记录",
+                });
+            }
+
+            var retentionDays = days < 1 ? 30 : days;
+            var result = await maintenance.ClearRawDataAsync(
+                new RawDataCleanupOptions
+                {
+                    CutoffUtc = DateTime.UtcNow.AddDays(-retentionDays),
+                    MaxRecords = max,
+                    DryRun = dryRun,
+                },
+                this.HttpContext.RequestAborted);
+
+            return this.Ok(new
+            {
+                supported = true,
+                dryRun = result.DryRun,
+                days = retentionDays,
+                max,
+                scanned = result.Scanned,
+                eligible = result.Eligible,
+                selected = result.Selected,
+                cleared = result.Cleared,
+                estimatedBytesFreed = result.EstimatedBytesFreed,
+                failures = result.Failures,
+                elapsedMs = result.ElapsedMilliseconds,
+            });
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Failed to clean up historical raw data");
             return this.StatusCode(500, new { error = ex.Message });
         }
     }

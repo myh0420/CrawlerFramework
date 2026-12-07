@@ -254,6 +254,28 @@ public sealed class AdvancedDownloaderContentTests : IDisposable
             : []);
     }
 
+    [Fact]
+    public async Task Restart_AfterShutdown_RecreatesClientManagerAndStillDownloads()
+    {
+        // 监控台是"点停止再点启动"的长驻进程：ShutdownAsync 会 Dispose 客户端管理器，
+        // 不重建的话第二轮每个请求都是 ObjectDisposedException（实测 0 页，日志全是这个异常）
+        var body = Encoding.UTF8.GetBytes("<html><body>restart ok</body></html>");
+        await using var server = new MiniHttpServer(body, "text/html");
+        var downloader = this.CreateDownloader();
+
+        var first = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+        Assert.True(first.IsSuccess);
+
+        await downloader.ShutdownAsync();
+        await downloader.InitializeAsync();
+
+        var second = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+
+        Assert.True(second.IsSuccess);
+        Assert.Contains("restart ok", second.Content);
+        Assert.Equal(2, server.Requests.Count);
+    }
+
     private AdvancedDownloader CreateDownloader(TimeSpan? timeout = null)
     {
         var config = new AdvancedCrawlConfiguration
@@ -269,7 +291,8 @@ public sealed class AdvancedDownloaderContentTests : IDisposable
             new SimpleHttpClientManager(maxClients: 2),
             new RotatingUserAgentService(null),
             new ProxyManager(null),
-            blobStore: new ContentBlobStore(this.blobRoot));
+            blobStore: new ContentBlobStore(this.blobRoot),
+            httpClientManagerFactory: () => new SimpleHttpClientManager(maxClients: 2));
 
         config.RetryPolicy.MaxRetries = 0;
         downloader.Timeout = timeout ?? TimeSpan.FromSeconds(10);

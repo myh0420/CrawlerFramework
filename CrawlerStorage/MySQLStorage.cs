@@ -7,6 +7,7 @@ namespace CrawlerFramework.CrawlerStorage
     using System;
     using System.Collections.Generic;
     using System.Data;
+    using System.Diagnostics;
     using System.Globalization;
     using System.Linq;
     using System.Security.Cryptography;
@@ -25,7 +26,7 @@ using Microsoft.Extensions.Logging.Abstractions;
     /// <summary>
     /// MySQL 存储实现，用于存储爬取结果和元数据.
     /// </summary>
-    public class MySQLStorage : IStorageProvider, IMetadataStore, IApiResponseIndex, IDisposable
+    public class MySQLStorage : IStorageProvider, IMetadataStore, IApiResponseIndex, IRawDataMaintenance, IDisposable
     {
         /// <summary>
         /// 是否已完成初始化.
@@ -771,6 +772,122 @@ using Microsoft.Extensions.Logging.Abstractions;
             finally
             {
                 this.dbLock.Release();
+            }
+        }
+
+        /// <summary>
+        /// 清理历史原始字节：把 <c>CrawlResults.RawData</c> 置 NULL，正文与内容块引用不动.
+        /// </summary>
+        /// <remarks>
+        /// <para>与索引清理不同，LONGBLOB 置 NULL 会真正释放行外存储，不会像 DELETE + 重新插入那样
+        /// 在表空间里留一整块"已删除但未回收"的区域，所以这里不要求 OPTIMIZE TABLE。</para>
+        /// <para>UPDATE 的 <c>IN</c> 子查询指向同一张表，MySQL 不允许直接写，套一层派生表绕开。</para>
+        /// </remarks>
+        /// <param name="options">清理参数.</param>
+        /// <param name="cancellationToken">取消令牌.</param>
+        /// <returns>清理统计.</returns>
+        public async Task<RawDataCleanupResult> ClearRawDataAsync(RawDataCleanupOptions options, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+
+            var stopwatch = Stopwatch.StartNew();
+            var result = new RawDataCleanupResult { DryRun = options.DryRun };
+            var cutoff = options.CutoffUtc?.ToUniversalTime() ?? (DateTime?)null;
+
+            // 不限条数时用 MySQL 的最大无符号数，而不是把 long.MaxValue 当参数绑进 LIMIT
+            var limitSql = options.MaxRecords > 0 ? "@Limit" : "18446744073709551615";
+
+            await this.AcquireAsync(cancellationToken);
+            try
+            {
+                using (var eligibleCommand = new MySqlCommand(
+                    @"SELECT COUNT(*) FROM CrawlResults
+                      WHERE RawData IS NOT NULL AND (@Cutoff IS NULL OR ProcessedAt < @Cutoff)",
+                    this.connection))
+                {
+                    eligibleCommand.Parameters.AddWithValue("@Cutoff", (object?)cutoff ?? DBNull.Value);
+                    result.Eligible = Convert.ToInt64(await eligibleCommand.ExecuteScalarAsync(cancellationToken) ?? 0, CultureInfo.InvariantCulture);
+                }
+
+                using (var selectedCommand = new MySqlCommand(
+                    @"SELECT COUNT(*), COALESCE(SUM(L), 0) FROM (
+                          SELECT OCTET_LENGTH(RawData) AS L FROM CrawlResults
+                          WHERE RawData IS NOT NULL AND (@Cutoff IS NULL OR ProcessedAt < @Cutoff)
+                          ORDER BY ProcessedAt ASC
+                          LIMIT " + limitSql + @"
+                      ) AS t",
+                    this.connection))
+                {
+                    selectedCommand.Parameters.AddWithValue("@Cutoff", (object?)cutoff ?? DBNull.Value);
+                    if (options.MaxRecords > 0)
+                    {
+                        selectedCommand.Parameters.AddWithValue("@Limit", options.MaxRecords);
+                    }
+
+                    using var reader = await selectedCommand.ExecuteReaderAsync(cancellationToken);
+                    if (await reader.ReadAsync(cancellationToken))
+                    {
+                        result.Selected = reader.GetInt64(0);
+                        result.EstimatedBytesFreed = reader.GetInt64(1);
+                    }
+                }
+
+                using (var scannedCommand = new MySqlCommand(
+                    "SELECT COUNT(*) FROM CrawlResults WHERE RawData IS NOT NULL",
+                    this.connection))
+                {
+                    result.Scanned = Convert.ToInt64(await scannedCommand.ExecuteScalarAsync(cancellationToken) ?? 0, CultureInfo.InvariantCulture);
+                }
+
+                if (options.DryRun || result.Selected == 0)
+                {
+                    return result;
+                }
+
+                using var transaction = await this.connection.BeginTransactionAsync(cancellationToken);
+                try
+                {
+                    using var updateCommand = new MySqlCommand(
+                        @"UPDATE CrawlResults SET RawData = NULL
+                          WHERE Url IN (
+                              SELECT Url FROM (
+                                  SELECT Url FROM CrawlResults
+                                  WHERE RawData IS NOT NULL AND (@Cutoff IS NULL OR ProcessedAt < @Cutoff)
+                                  ORDER BY ProcessedAt ASC
+                                  LIMIT " + limitSql + @"
+                              ) AS t
+                          )",
+                        this.connection,
+                        transaction as MySqlTransaction);
+                    updateCommand.Parameters.AddWithValue("@Cutoff", (object?)cutoff ?? DBNull.Value);
+                    if (options.MaxRecords > 0)
+                    {
+                        updateCommand.Parameters.AddWithValue("@Limit", options.MaxRecords);
+                    }
+                    result.Cleared = await updateCommand.ExecuteNonQueryAsync(cancellationToken);
+                    await transaction.CommitAsync(cancellationToken);
+                }
+                catch
+                {
+                    await transaction.RollbackAsync(cancellationToken);
+                    throw;
+                }
+
+                return result;
+            }
+            finally
+            {
+                stopwatch.Stop();
+                result.ElapsedMilliseconds = stopwatch.ElapsedMilliseconds;
+                this.dbLock.Release();
+
+                this.logger.LogInformation(
+                    "Raw data cleanup in MySQL: eligible {Eligible}, selected {Selected}, cleared {Cleared}, ~{Bytes} bytes, dryRun={DryRun}",
+                    result.Eligible,
+                    result.Selected,
+                    result.Cleared,
+                    result.EstimatedBytesFreed,
+                    result.DryRun);
             }
         }
 

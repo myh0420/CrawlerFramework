@@ -21,7 +21,7 @@ using OpenTelemetry.Trace;
 /// <summary>
 /// 文件系统存储提供程序.
 /// </summary>
-public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseIndex
+public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseIndex, IRawDataMaintenance
 {
     /// <summary>
     /// 空壳页在错误分布里的桶名（HTTP 成功但没拿到有效内容）.
@@ -334,6 +334,158 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
         }
 
         return referenced;
+    }
+
+    /// <summary>
+    /// 清理历史原始字节：把内容文件里的 <c>Content.RawData</c> 置空，其它字段原样保留.
+    /// </summary>
+    /// <remarks>
+    /// <para>文件后端一条结果就是一个 JSON，所以"清理"等于重写整份文件；为了不把几百兆一次性读进内存，
+    /// 先扫一遍只记下候选（路径、处理时间、base64 长度），再按从旧到新取前 N 条重写。</para>
+    /// <para>写入走 <c>.tmp</c> + <c>File.Move(覆盖)</c>，中途挂掉不会留下半份 JSON。
+    /// blobs 目录一概不动：<c>ContentFile</c> 可能是二进制页面的唯一副本。</para>
+    /// </remarks>
+    /// <param name="options">清理参数.</param>
+    /// <param name="cancellationToken">取消令牌.</param>
+    /// <returns>清理统计.</returns>
+    public async Task<RawDataCleanupResult> ClearRawDataAsync(RawDataCleanupOptions options, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        var stopwatch = Stopwatch.StartNew();
+        var result = new RawDataCleanupResult { DryRun = options.DryRun };
+        var cutoffUtc = options.CutoffUtc?.ToUniversalTime();
+        var files = Directory.GetFiles(this.contentDirectory, "*.json", SearchOption.AllDirectories);
+        result.Scanned = files.LongLength;
+
+        var candidates = new List<(string File, DateTime DownloadedAt, long Bytes)>();
+        foreach (var file in files)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var json = await File.ReadAllTextAsync(file, cancellationToken);
+                var content = JsonConvert.DeserializeObject<ContentFile>(json);
+                var rawData = content?.Content?.RawData;
+                if (content == null || string.IsNullOrEmpty(rawData))
+                {
+                    continue;
+                }
+
+                if (cutoffUtc.HasValue && ToUtc(content.DownloadedAt) >= cutoffUtc.Value)
+                {
+                    continue;
+                }
+
+                candidates.Add((file, content.DownloadedAt, Base64ByteLength(rawData)));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // 单个坏文件不影响整批：记一笔，跳过
+                result.Failures++;
+                this.logger.LogWarning(ex, "Failed to inspect content file {File} for raw data cleanup", file);
+            }
+        }
+
+        result.Eligible = candidates.Count;
+
+        var selected = options.MaxRecords > 0
+            ? candidates.OrderBy(c => c.DownloadedAt).Take(options.MaxRecords).ToList()
+            : candidates.OrderBy(c => c.DownloadedAt).ToList();
+        result.Selected = selected.Count;
+
+        foreach (var candidate in selected)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (options.DryRun)
+            {
+                result.EstimatedBytesFreed += candidate.Bytes;
+                continue;
+            }
+
+            try
+            {
+                var json = await File.ReadAllTextAsync(candidate.File, cancellationToken);
+                var content = JsonConvert.DeserializeObject<ContentFile>(json);
+                if (content?.Content?.RawData == null)
+                {
+                    // 上一轮或别的进程已经清过了
+                    continue;
+                }
+
+                content.Content.RawData = null;
+                var rewritten = JsonConvert.SerializeObject(content, this.jsonSettings);
+                var tempPath = candidate.File + ".tmp";
+                await File.WriteAllTextAsync(tempPath, rewritten, cancellationToken);
+                File.Move(tempPath, candidate.File, overwrite: true);
+
+                result.Cleared++;
+                result.EstimatedBytesFreed += candidate.Bytes;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                result.Failures++;
+                this.logger.LogWarning(ex, "Failed to clear raw data in {File}", candidate.File);
+            }
+        }
+
+        stopwatch.Stop();
+        result.ElapsedMilliseconds = stopwatch.ElapsedMilliseconds;
+
+        this.logger.LogInformation(
+            "Raw data cleanup on file storage: scanned {Scanned}, eligible {Eligible}, selected {Selected}, cleared {Cleared}, ~{Bytes} bytes, dryRun={DryRun}, failures {Failures}",
+            result.Scanned,
+            result.Eligible,
+            result.Selected,
+            result.Cleared,
+            result.EstimatedBytesFreed,
+            result.DryRun,
+            result.Failures);
+
+        return result;
+    }
+
+    /// <summary>
+    /// 把落盘时间折算成 UTC.
+    /// </summary>
+    /// <remarks>
+    /// JSON 里存的是 UTC，但 Newtonsoft 反序列化后 Kind 可能是 Local 或 Unspecified，
+    /// 直接和 UTC 比较会差 8 小时，导致"30 天前"筛错一天.
+    /// </remarks>
+    /// <param name="value">落盘时间.</param>
+    /// <returns>UTC 时间.</returns>
+    private static DateTime ToUtc(DateTime value) => value.Kind switch
+    {
+        DateTimeKind.Utc => value,
+        DateTimeKind.Local => value.ToUniversalTime(),
+        _ => DateTime.SpecifyKind(value, DateTimeKind.Utc),
+    };
+
+    /// <summary>
+    /// 由 base64 长度推算原始字节数，不解码.
+    /// </summary>
+    /// <param name="base64">base64 字符串.</param>
+    /// <returns>字节数.</returns>
+    private static long Base64ByteLength(string base64)
+    {
+        if (base64.Length == 0)
+        {
+            return 0;
+        }
+
+        var padding = 0;
+        if (base64[^1] == '=')
+        {
+            padding++;
+        }
+
+        if (base64.Length > 1 && base64[^2] == '=')
+        {
+            padding++;
+        }
+
+        return (base64.Length / 4L * 3) - padding;
     }
 
     /// <summary>
