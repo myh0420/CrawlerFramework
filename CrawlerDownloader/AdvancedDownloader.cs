@@ -10,6 +10,7 @@ namespace CrawlerFramework.CrawlerDownloader
     using System.IO;
     using System.IO.Compression;
     using System.Net.Http;
+    using System.Security.Cryptography;
     using System.Text;
     using System.Threading;
     using System.Threading.Tasks;
@@ -1065,7 +1066,12 @@ namespace CrawlerFramework.CrawlerDownloader
 
                 var rawData = this.IncludeRawData ? bytes : [];
                 var contentFile = string.Empty;
-                var sha256 = string.Empty;
+
+                // 内容指纹与"存不存原始字节"解耦：字节已经在内存里，算一次哈希的开销
+                // （8MB 上限下约 10-30ms）远小于一次请求，换来的是"这条记录的内容有没有变"
+                // 可判断。落 blobs 时复用同一份字节，哈希值必然与 ContentFile 一致。
+                // 注意：截断页算的是截断后的字节，它是"这条记录"的指纹，不是远端资源的指纹。
+                var sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
                 // 不需要原始字节时就不落盘：正文已经在 Content 里，再写一份 block 只是把同一段
                 // 文本存两遍（Content 字符串 + blobs 文件），并不省下任何信息
@@ -1074,7 +1080,6 @@ namespace CrawlerFramework.CrawlerDownloader
                     // 中等体积文本：正文仍交给解析器，但字节落盘，库里只存路径
                     var blob = await this.blobStore.WriteAsync(bytes, mediaType, cancellationToken);
                     contentFile = blob.RelativePath;
-                    sha256 = blob.Sha256;
                     rawData = [];
                 }
 

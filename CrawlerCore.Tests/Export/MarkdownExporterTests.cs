@@ -47,6 +47,27 @@ public sealed class MarkdownExporterTests : IDisposable
     }
 
     /// <summary>
+    /// 内容指纹要出现在文档里：没有原始字节的部署只能靠它判断内容有没有变；没有指纹时不要留空行.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task Export_WritesContentFingerprintOnlyWhenPresent()
+    {
+        var withHash = Path.Combine(this.tempDir, "hash.md");
+        var result = Result("https://a.test/h", "有指纹", "正文");
+        result.DownloadResult!.ContentSha256 = "abcdef0123456789";
+
+        await this.exporter.ExportAsync(new[] { result }, withHash);
+        var text = await File.ReadAllTextAsync(withHash);
+        Assert.Contains("内容 SHA256：`abcdef0123456789`", text, StringComparison.Ordinal);
+
+        var withoutHash = Path.Combine(this.tempDir, "nohash.md");
+        await this.exporter.ExportAsync(new[] { Result("https://a.test/n", "无指纹", "正文") }, withoutHash);
+        var raw = await File.ReadAllTextAsync(withoutHash);
+        Assert.DoesNotContain("内容 SHA256", raw, StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// 长正文只保留预览，不能把整页塞进文档.
     /// </summary>
     /// <returns>异步任务.</returns>

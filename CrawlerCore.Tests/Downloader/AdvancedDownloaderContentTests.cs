@@ -103,6 +103,11 @@ public sealed class AdvancedDownloaderContentTests : IDisposable
         Assert.True(result.IsTruncated);
         Assert.Equal(50_000, result.ContentLength);
         Assert.Equal(50_000, result.RawData.Length);
+
+        // 截断页算的是截断后的字节：它是"这条记录"的指纹，不是远端整份资源的指纹
+        Assert.Equal(
+            Convert.ToHexString(SHA256.HashData(body.AsSpan(0, 50_000).ToArray())).ToLowerInvariant(),
+            result.ContentSha256);
     }
 
     [Fact]
@@ -254,6 +259,9 @@ public sealed class AdvancedDownloaderContentTests : IDisposable
         Assert.Empty(result.ContentFile);
         Assert.Contains("ddddd", result.Content);
         Assert.Equal(body.Length, result.ContentLength);
+
+        // 不存原始字节也要有内容指纹：否则"这条记录有没有变"无从判断
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(body)).ToLowerInvariant(), result.ContentSha256);
     }
 
     [Fact]

@@ -32,7 +32,7 @@
     │   │   ├── ExcelExporter.cs
     │   │   ├── IDataExporter.cs
     │   │   ├── JsonExporter.cs
-    │   │   └── MarkdownExporter.cs          # 人读摘要：正文预览 + 接口表格
+    │   │   └── MarkdownExporter.cs          # 人读摘要：正文预览 + 接口表格 + 内容指纹
     │   ├── Extractors
     │   │   ├── AIAssistedExtractor.cs       # AI 结构化抽取
     │   │   ├── BaseExtractors.cs
@@ -346,5 +346,10 @@ CrawlerMonitor
 11. **原始字节默认不落库（默认值翻转）**
    - 落点: AdvancedDownloader.IncludeRawData / HeadlessOptions.IncludeRawData / Program.cs 无头推导 / appsettings 示例
    - 配置: crawlerConfig:Downloads:includeRawData=false（要证据链时显式设 true）
-   - 功能: 文本页只留 Content，不写 RawData、不写 blobs 副本；ContentSha256 仅在落 blobs 时才计算
+   - 功能: 文本页只留 Content，不写 RawData、不写 blobs 副本（ContentSha256 仍照算，见第 12 条）
+
+12. **内容指纹常态化**
+   - 落点: AdvancedDownloader（文本路径先算 hash 再决定存不存）/ HeadlessDownloader（渲染结果按 UTF-8 字节算）/ MarkdownExporter（导出多一行）
+   - 功能: ContentSha256 与存储策略解耦，直连与无头各算各的；截断页覆盖截断后字节
+   - 未做: DataProcessing:removeDuplicateContent 仍是空配置，去重需单独一轮
 ```

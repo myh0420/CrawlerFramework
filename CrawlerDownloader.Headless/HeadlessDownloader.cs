@@ -276,14 +276,20 @@ public class HeadlessDownloader : IDownloader, IPlugin
                 }
             }
 
+            // 渲染结果同样要算内容指纹：直连、无头两条路径的 ContentSha256 必须同源同算法，
+            // 否则同一条记录换了兜底路径就"看起来变了"。字节只编码一次，关掉 RawData 也照样能算。
+            var renderedBytes = System.Text.Encoding.UTF8.GetBytes(html ?? string.Empty);
+            var renderedSha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(renderedBytes)).ToLowerInvariant();
+
             return new DownloadResult
             {
                 Url = request.Url,
                 Content = html,
-                RawData = this.options.IncludeRawData ? System.Text.Encoding.UTF8.GetBytes(html) : [],
+                RawData = this.options.IncludeRawData ? renderedBytes : [],
 
                 // 渲染结果也要带长度：否则落库 ContentLength=0，统计里看不出这次到底抓到多少内容
                 ContentLength = html?.Length ?? 0,
+                ContentSha256 = renderedSha256,
                 ContentType = headers.TryGetValue("content-type", out var contentType) ? contentType : "text/html",
                 StatusCode = response?.Status ?? 0,
                 DownloadTimeMs = stopwatch.ElapsedMilliseconds,

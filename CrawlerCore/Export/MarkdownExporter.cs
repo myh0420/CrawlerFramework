@@ -135,6 +135,13 @@ namespace CrawlerFramework.CrawlerCore.Export
             }
 
             builder.Append(CultureInfo.InvariantCulture, $"- 内容长度：{result.DownloadResult?.ContentLength ?? 0} 字符\n");
+
+            // 内容指纹：没有原始字节的部署里，这是唯一能判断"这条记录的内容有没有变"的依据
+            if (!string.IsNullOrWhiteSpace(result.DownloadResult?.ContentSha256))
+            {
+                builder.Append(CultureInfo.InvariantCulture, $"- 内容 SHA256：`{result.DownloadResult!.ContentSha256}`\n");
+            }
+
             builder.Append(CultureInfo.InvariantCulture, $"- 下载耗时：{result.DownloadResult?.DownloadTimeMs ?? 0} ms\n");
 
             if (result.ProcessedAt != default)
