@@ -36,7 +36,10 @@
     │   ├── Extractors
     │   │   ├── AIAssistedExtractor.cs       # AI 结构化抽取
     │   │   ├── BaseExtractors.cs
-    │   │   └── HtmlTextCollector.cs         # HTML 正文抽取
+    │   │   ├── ElementFingerprintMatcher.cs # 元素相似度打分（自愈用）
+    │   │   ├── FileSelectorFingerprintStore.cs # 选择器指纹落盘
+    │   │   ├── HtmlTextCollector.cs         # HTML 正文抽取
+    │   │   └── SelectorExtractor.cs         # 配置驱动字段抽取 + XPath 失效自愈
     │   ├── Health
     │   │   ├── CrawlerHealthCheck.cs        # /health 依赖的探活
     │   │   └── HealthCheckService.cs
@@ -122,6 +125,7 @@
     │   │   ├── ICrawlerComponent.cs
     │   │   ├── IDomainDelayManager.cs
     │   │   ├── IPlugin.cs
+    │   │   ├── ISelectorFingerprintStore.cs  # 指纹存取（可换后端）
     │   │   ├── IStorageProvider.cs
     │   │   └── IUrlFilter.cs
     │   └── Models
@@ -304,4 +308,9 @@ CrawlerMonitor
 7. **接口索引清理的安全边界**
    - 文件: CrawlerMonitor/Services/ApiIndexRetentionHostedService.cs
    - 功能: 只删索引条目，不删原始抽取数据；默认关闭且默认 dryRun=true
+
+8. **配置驱动字段抽取与选择器自愈**
+   - 文件: CrawlerCore/Extractors/SelectorExtractor.cs + ElementFingerprintMatcher.cs + FileSelectorFingerprintStore.cs
+   - 配置: crawlerConfig:Parsing:SelectorExtraction（默认 enabled=false，空的 rules 不挂提取器）
+   - 功能: 规则 XPath 落空时按元素指纹重定位；输出 `<字段>__match` 标记 exact / lastGood / adaptive / miss
 ```
