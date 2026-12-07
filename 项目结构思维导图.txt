@@ -334,7 +334,7 @@ CrawlerMonitor
 
 9. **下载体积上限与原始字节开关**
    - 文件: CrawlerEntity/Configuration/DownloadsConfig.cs + CrawlerServiceDependencyInjection/DependencyInjection/DownloadsOptionsBinder.cs
-   - 配置: crawlerConfig:Downloads（maxContentBytes 8MB / maxInlineBytes 1MB / maxFileBytes 64MB / includeRawData true / partialRetentionHours 24）
+   - 配置: crawlerConfig:Downloads（maxContentBytes 8MB / maxInlineBytes 1MB / maxFileBytes 64MB / includeRawData false / partialRetentionHours 24）
    - 功能: 直连与无头兜底共用同一开关；includeRawData=false 时不写 RawData 也不落 blobs 副本
 
 10. **历史 RawData 原地清理**
@@ -342,4 +342,9 @@ CrawlerMonitor
    - 后端: FileSystemStorage / SQLiteStorage / MySQLStorage 实现；MongoDB 不实现，端点返回 supported=false
    - 配置: crawlerConfig:Storage:RawDataCleanup（enabled false / retentionDays 30 / maxRecords 5000 / dryRun true）
    - 功能: 只把 RawData 置空，Content 与 ContentFile 不动；最旧优先截断；爬虫运行时 409
+
+11. **原始字节默认不落库（默认值翻转）**
+   - 落点: AdvancedDownloader.IncludeRawData / HeadlessOptions.IncludeRawData / Program.cs 无头推导 / appsettings 示例
+   - 配置: crawlerConfig:Downloads:includeRawData=false（要证据链时显式设 true）
+   - 功能: 文本页只留 Content，不写 RawData、不写 blobs 副本；ContentSha256 仅在落 blobs 时才计算
 ```

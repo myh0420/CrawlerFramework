@@ -41,6 +41,7 @@ public sealed class AdvancedDownloaderContentTests : IDisposable
         var body = Encoding.UTF8.GetBytes("<html><body>" + new string('a', 2000) + "</body></html>");
         await using var server = new MiniHttpServer(body, "text/html");
         var downloader = this.CreateDownloader();
+        downloader.IncludeRawData = true;
 
         var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
 
@@ -73,6 +74,7 @@ public sealed class AdvancedDownloaderContentTests : IDisposable
         var body = Encoding.UTF8.GetBytes("<html><body>" + new string('b', 5000) + "</body></html>");
         await using var server = new MiniHttpServer(body, "text/html");
         var downloader = this.CreateDownloader();
+        downloader.IncludeRawData = true;
         downloader.MaxInlineBytes = 1024;
 
         var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
@@ -92,6 +94,7 @@ public sealed class AdvancedDownloaderContentTests : IDisposable
         var body = Encoding.UTF8.GetBytes(new string('c', 200_000));
         await using var server = new MiniHttpServer(body, "text/html");
         var downloader = this.CreateDownloader();
+        downloader.IncludeRawData = true;
         downloader.MaxContentBytes = 50_000;
 
         var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
@@ -230,6 +233,27 @@ public sealed class AdvancedDownloaderContentTests : IDisposable
         Assert.True(result.IsSuccess);
         Assert.True(result.IsTruncated);
         Assert.Equal(60_000, result.ContentLength);
+    }
+
+    [Fact]
+    public async Task TextResponse_RawDataNotConfigured_DefaultsToContentOnly()
+    {
+        // 默认不保留原始字节：库内默认值和 DownloadsConfig 的默认值必须一致，
+        // 否则"没配置"会悄悄变成"保留"，存储随抓取量线性涨上去
+        var body = Encoding.UTF8.GetBytes("<html><body>" + new string('d', 3000) + "</body></html>");
+        await using var server = new MiniHttpServer(body, "text/html");
+        var downloader = this.CreateDownloader();
+        var configuredDefault = new CrawlerFramework.CrawlerEntity.Configuration.DownloadsConfig().IncludeRawData;
+
+        var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+
+        Assert.False(configuredDefault);
+        Assert.False(downloader.IncludeRawData);
+        Assert.True(result.IsSuccess);
+        Assert.Empty(result.RawData);
+        Assert.Empty(result.ContentFile);
+        Assert.Contains("ddddd", result.Content);
+        Assert.Equal(body.Length, result.ContentLength);
     }
 
     [Fact]

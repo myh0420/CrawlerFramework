@@ -742,10 +742,13 @@ setx CRAWLER_DATA_DIR "D:\crawler-data"
 
 ### 正文内容的落盘规则（blobs）
 
-大文件和二进制内容不再整包进数据库，而是落到数据目录下的 `blobs/`，库里只保存相对路径：
+大文件和二进制内容不再整包进数据库，而是落到数据目录下的 `blobs/`，库里只保存相对路径。
+
+文本页的前两行只在 `crawlerConfig:Downloads:includeRawData=true` 时成立。**默认是 false**：只保留解码后的 `Content`，不写 `RawData`，也不额外写一份 blobs（同一段文本没必要存两份）。需要按原始字节重新解码或留抓取证据时再打开。
 
 | 情况 | 处理 |
 |---|---|
+| 文本类，`includeRawData=false`（默认） | 只留 `Content`，`RawData` 为空、`ContentFile` 为空，不写 blobs |
 | 文本类，≤ `MaxInlineBytes`（默认 1MB） | 留在内存，`DownloadResult.RawData` 有值 |
 | 文本类，1MB ～ `MaxContentBytes`（默认 8MB） | 字节落盘，`Content` 照常交给解析器，`ContentFile` 指向文件 |
 | 文本类 > `MaxContentBytes` | 读到上限即停，`IsTruncated = true` |

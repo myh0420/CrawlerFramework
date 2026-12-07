@@ -63,7 +63,11 @@ public class AdvancedCrawlConfiguration : CrawlConfiguration
     /// <summary>
     /// 是否包含原始数据（RawData）
     /// </summary>
-    public bool IncludeRawData { get; set; } = true;
+    /// <remarks>
+    /// 这个属性目前没有被任何下载路径读取，真正的开关在 <c>DownloadsConfig.IncludeRawData</c>；
+    /// 保留只为兼容旧的配置绑定，默认值跟着一起改成 false，免得上层误以为 RawData 还在。
+    /// </remarks>
+    public bool IncludeRawData { get; set; }
 
     // 数据清洗设置
     /// <summary>

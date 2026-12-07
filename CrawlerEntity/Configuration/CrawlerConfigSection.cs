@@ -132,8 +132,8 @@ namespace  CrawlerFramework.CrawlerEntity.Configuration
                     MinContentLength = this.DataProcessing.MinContentLength,
                 },
 
-                // 是否包含原始数据
-                IncludeRawData = true,
+                // 是否包含原始数据（跟 DownloadsConfig 默认值保持 false）
+                IncludeRawData = false,
             };
         }
     }

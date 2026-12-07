@@ -72,6 +72,7 @@ public class HeadlessOptions
     /// <remarks>
     /// 与 <c>crawlerConfig:Downloads:includeRawData</c> 同一个开关：直连抓取关掉之后，
     /// 无头兜底这条路径如果还写字节，等于绕过了这个开关——两处必须一致。
+    /// 两边默认都是 false，由 <c>Program.cs</c> 从同一份配置一次性下发。
     /// </remarks>
-    public bool IncludeRawData { get; set; } = true;
+    public bool IncludeRawData { get; set; }
 }

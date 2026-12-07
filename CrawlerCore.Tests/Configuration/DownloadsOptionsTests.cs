@@ -71,7 +71,7 @@ public sealed class DownloadsOptionsTests : IDisposable
         Assert.Equal(fallback.MaxContentBytes, config!.MaxContentBytes);
         Assert.Equal(fallback.MaxInlineBytes, config.MaxInlineBytes);
         Assert.Equal(fallback.MaxFileBytes, config.MaxFileBytes);
-        Assert.True(config.IncludeRawData);
+        Assert.False(config.IncludeRawData);
         Assert.Equal(fallback.PartialRetentionHours, config.PartialRetentionHours);
     }
 
@@ -106,7 +106,14 @@ public sealed class DownloadsOptionsTests : IDisposable
         DownloadsOptionsBinder.Apply(downloader, null);
 
         Assert.Equal(before, downloader.MaxContentBytes);
-        Assert.True(downloader.IncludeRawData);
+        Assert.False(downloader.IncludeRawData);
+    }
+
+    [Fact]
+    public void Defaults_DoNotKeepRawData()
+    {
+        Assert.False(new DownloadsConfig().IncludeRawData);
+        Assert.False(this.CreateDownloader().IncludeRawData);
     }
 
     private IConfigurationSection Section(Dictionary<string, string?> values)

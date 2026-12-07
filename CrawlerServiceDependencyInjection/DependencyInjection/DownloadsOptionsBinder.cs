@@ -82,7 +82,7 @@ public static class DownloadsOptionsBinder
             downloader.MaxContentBytes / 1024,
             downloader.MaxInlineBytes / 1024,
             downloader.MaxFileBytes / 1024,
-            downloader.IncludeRawData ? "保留" : "不保留（只存 Content）");
+            downloader.IncludeRawData ? "保留" : "不保留（只存 Content，要原始字节就把 Downloads:includeRawData 设成 true）");
     }
 
     /// <summary>

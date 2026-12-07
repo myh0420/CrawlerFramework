@@ -256,10 +256,11 @@ internal class Program
             // 动态渲染兜底：默认开启，配 enabled=false 才关；浏览器起不来只在日志里报警，不影响直连抓取。
             // 打开后仅在直连结果是 JS 壳页时才启动浏览器，同时捕获 XHR/fetch 的 JSON 响应。
             var headless = configuration.GetSection("crawlerConfig:Headless");
-            // RawData 策略只有 Downloads 一个入口，无头兜底跟着它走，否则关了也等于没关
-            var includeRawData = !bool.TryParse(
+            // RawData 策略只有 Downloads 一个入口，无头兜底跟着它走，否则关了也等于没关。
+            // 缺省不保留：没写这一项时两边都取 false，不能靠"解析失败即 true"兜底。
+            var includeRawData = bool.TryParse(
                 configuration.GetSection("crawlerConfig:Downloads")["includeRawData"],
-                out var rawDataFlag) || rawDataFlag;
+                out var rawDataFlag) && rawDataFlag;
 
             if (!bool.TryParse(headless["enabled"], out var headlessEnabled) || headlessEnabled)
             {

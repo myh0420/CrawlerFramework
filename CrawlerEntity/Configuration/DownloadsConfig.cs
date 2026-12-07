@@ -30,14 +30,16 @@ public class DownloadsConfig
     public long MaxFileBytes { get; set; } = 64L * 1024 * 1024;
 
     /// <summary>
-    /// Gets or sets a value indicating whether 是否把正文原始字节一起写进 RawData（默认 true）.
+    /// Gets or sets a value indicating whether 是否把正文原始字节一起写进 RawData（默认 false）.
     /// </summary>
     /// <remarks>
-    /// 文本页面里 <c>Content</c>（解码后的字符串）和 RawData（原始字节）是同一份内容的两份表示，
-    /// 关掉可以省掉一份存储，代价是失去按原始字节重新解码（换字符集、查 BOM）的能力。
+    /// 文本页面里 <c>Content</c>（解码后的字符串）和 RawData（原始字节）是同一份内容的两份表示。
+    /// 默认不写：绝大多数抓取只要文本，而 RawData 会按页翻倍占空间，还会牵连 blobs 多存一份。
+    /// 需要按原始字节重新解码（换字符集、查 BOM）、或要留可复核的抓取证据时，把
+    /// <c>crawlerConfig:Downloads:includeRawData</c> 显式设成 true。
     /// 二进制内容不受影响：它们本来就直接落盘，不走 RawData.
     /// </remarks>
-    public bool IncludeRawData { get; set; } = true;
+    public bool IncludeRawData { get; set; }
 
     /// <summary>
     /// Gets or sets 断点分片的保留时长（小时，默认 24），超期分片在初始化时回收.
