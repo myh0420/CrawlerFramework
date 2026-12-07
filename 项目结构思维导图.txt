@@ -132,8 +132,8 @@
     │       └── AntiBotDetectionResult.cs
     ├── CrawlerEntity                         # 纯数据契约（无实现）
     │   ├── Configuration                  # AppCrawlerConfig / StorageConfig / AntiBotConfig /
-    │   │                                    # BlockBackoffConfig / PerformanceConfig /
-    │   │                                    # SeedsConfig / ProxyConfig 等 21 个配置类
+    │   │                                    # BlockBackoffConfig / PerformanceConfig / DownloadsConfig /
+    │   │                                    # SeedsConfig / ProxyConfig 等 23 个配置类
     │   ├── Enums
     │   │   ├── ContentQuality.cs
     │   │   └── CrawlEnums.cs
@@ -159,7 +159,8 @@
     │       └── ContentBlobStore.cs          # 内容寻址存储
     ├── CrawlerServiceDependencyInjection
     │   └── DependencyInjection
-    │       └── CrawlerServiceCollectionExtensions.cs
+    │       ├── CrawlerServiceCollectionExtensions.cs
+    │       └── DownloadsOptionsBinder.cs       # downloads 段读取 + 下发到下载器
     ├── CrawlerMonitor                        # ASP.NET Core 监控台
     │   ├── Controllers
     │   │   ├── ConfigController.cs
@@ -313,4 +314,9 @@ CrawlerMonitor
    - 文件: CrawlerCore/Extractors/SelectorExtractor.cs + ElementFingerprintMatcher.cs + FileSelectorFingerprintStore.cs
    - 配置: crawlerConfig:Parsing:SelectorExtraction（默认 enabled=false，空的 rules 不挂提取器）
    - 功能: 规则 XPath 落空时按元素指纹重定位；输出 `<字段>__match` 标记 exact / lastGood / adaptive / miss
+
+9. **下载体积上限与原始字节开关**
+   - 文件: CrawlerEntity/Configuration/DownloadsConfig.cs + CrawlerServiceDependencyInjection/DependencyInjection/DownloadsOptionsBinder.cs
+   - 配置: crawlerConfig:Downloads（maxContentBytes 8MB / maxInlineBytes 1MB / maxFileBytes 64MB / includeRawData true / partialRetentionHours 24）
+   - 功能: 直连与无头兜底共用同一开关；includeRawData=false 时不写 RawData 也不落 blobs 副本
 ```
