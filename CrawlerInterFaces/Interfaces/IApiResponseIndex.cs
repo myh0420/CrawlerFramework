@@ -39,6 +39,19 @@ namespace CrawlerFramework.CrawlerInterFaces.Interfaces
         Task<int> RebuildApiIndexAsync(CancellationToken cancellationToken = default);
 
         /// <summary>
+        /// 按保留策略重建索引：只把未过期的条目写回，超过条数上限时留最新的.
+        /// </summary>
+        /// <remarks>
+        /// 不带保留策略的重建会把已清理但仍留在原始数据里的条目全部恢复，
+        /// 所以"保留 30 天"要生效，回填也必须走这个重载.
+        /// <paramref name="retention"/>.DryRun 为 true 时只返回保留后的条数，不改索引。
+        /// </remarks>
+        /// <param name="retention">保留参数；为 null 等价于全量重建.</param>
+        /// <param name="cancellationToken">取消令牌.</param>
+        /// <returns>保留后写入（dryRun 时为预计写入）的条目数.</returns>
+        Task<int> RebuildApiIndexAsync(ApiIndexPruneOptions? retention, CancellationToken cancellationToken = default);
+
+        /// <summary>
         /// 按保留期与条数上限裁剪索引.
         /// </summary>
         /// <remarks>

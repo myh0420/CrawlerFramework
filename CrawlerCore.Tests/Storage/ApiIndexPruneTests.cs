@@ -138,6 +138,80 @@ public sealed class ApiIndexPruneTests : IDisposable
         Assert.DoesNotContain(left, e => e.ApiUrl == "/api/1");
     }
 
+    /// <summary>
+    /// 文件后端：带保留策略的重建不会把过期条目恢复回来.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task FileSystem_Rebuild_AppliesRetention()
+    {
+        var storage = new FileSystemStorage(this.tempDir, NullLogger<FileSystemStorage>.Instance);
+        await storage.SaveAsync(Result("https://a.test/old", "/api/old", DateTime.UtcNow.AddDays(-40)));
+        await storage.SaveAsync(Result("https://a.test/new", "/api/new", DateTime.UtcNow.AddDays(-1)));
+        var index = (CrawlerFramework.CrawlerInterFaces.Interfaces.IApiResponseIndex)storage;
+
+        await index.PruneApiIndexAsync(new ApiIndexPruneOptions { CutoffUtc = DateTime.UtcNow.AddDays(-30) });
+        Assert.Single(await index.SearchApiResponsesAsync(null, null, 50));
+
+        // 不带保留策略的重建会把旧条目恢复，这正是要修的坑
+        Assert.Equal(2, await index.RebuildApiIndexAsync());
+
+        // 带上保留策略后只留下未过期的
+        var rebuilt = await index.RebuildApiIndexAsync(new ApiIndexPruneOptions { CutoffUtc = DateTime.UtcNow.AddDays(-30) });
+
+        Assert.Equal(1, rebuilt);
+        var left = await index.SearchApiResponsesAsync(null, null, 50);
+        Assert.Equal("/api/new", Assert.Single(left).ApiUrl);
+    }
+
+    /// <summary>
+    /// 文件后端：带保留策略的重建在 dryRun 下只报条数，不改索引.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task FileSystem_Rebuild_DryRunKeepsIndex()
+    {
+        var storage = new FileSystemStorage(this.tempDir, NullLogger<FileSystemStorage>.Instance);
+        await storage.SaveAsync(Result("https://a.test/1", "/api/1", DateTime.UtcNow.AddDays(-3)));
+        await storage.SaveAsync(Result("https://a.test/2", "/api/2", DateTime.UtcNow.AddDays(-2)));
+        await storage.SaveAsync(Result("https://a.test/3", "/api/3", DateTime.UtcNow.AddDays(-1)));
+        var index = (CrawlerFramework.CrawlerInterFaces.Interfaces.IApiResponseIndex)storage;
+
+        var wouldWrite = await index.RebuildApiIndexAsync(new ApiIndexPruneOptions
+        {
+            CutoffUtc = DateTime.UtcNow.AddDays(-30),
+            MaxEntries = 2,
+            DryRun = true,
+        });
+
+        Assert.Equal(2, wouldWrite);
+        Assert.Equal(3, (await index.SearchApiResponsesAsync(null, null, 50)).Count);
+    }
+
+    /// <summary>
+    /// SQLite 后端：带保留策略的重建同样生效，且 dryRun 不动表.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task SQLite_Rebuild_AppliesRetention()
+    {
+        using var storage = new SQLiteStorage(this.databasePath, NullLogger<SQLiteStorage>.Instance);
+        await storage.InitializeAsync();
+        await storage.SaveAsync(Result("https://a.test/old", "/api/old", DateTime.UtcNow.AddDays(-40)));
+        await storage.SaveAsync(Result("https://a.test/new", "/api/new", DateTime.UtcNow.AddDays(-1)));
+
+        await storage.PruneApiIndexAsync(new ApiIndexPruneOptions { CutoffUtc = DateTime.UtcNow.AddDays(-30) });
+
+        var options = new ApiIndexPruneOptions { CutoffUtc = DateTime.UtcNow.AddDays(-30), DryRun = true };
+        Assert.Equal(1, await storage.RebuildApiIndexAsync(options));
+        Assert.Single(await storage.SearchApiResponsesAsync(null, null, 50));
+
+        options.DryRun = false;
+        Assert.Equal(1, await storage.RebuildApiIndexAsync(options));
+        var left = await storage.SearchApiResponsesAsync(null, null, 50);
+        Assert.Equal("/api/new", Assert.Single(left).ApiUrl);
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {

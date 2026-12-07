@@ -47,6 +47,11 @@ public class MonitorController : ControllerBase
     private readonly CapabilityProbe capabilityProbe;
 
     /// <summary>
+    /// 配置（读取保留策略等运行时参数）.
+    /// </summary>
+    private readonly IConfiguration? configuration;
+
+    /// <summary>
     /// 初始化 <see cref="MonitorController"/> 类的新实例.
     /// </summary>
     /// <param name="crawlerEngine">爬虫引擎.</param>
@@ -54,14 +59,17 @@ public class MonitorController : ControllerBase
     /// <param name="metadataStore">元数据存储.</param>
     /// <param name="capabilityProbe">能力体检.</param>
     /// <param name="logger">日志记录器.</param>
+    /// <param name="configuration">配置.</param>
     public MonitorController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider,
-        IMetadataStore metadataStore, CapabilityProbe capabilityProbe, ILogger<MonitorController> logger)
+        IMetadataStore metadataStore, CapabilityProbe capabilityProbe, ILogger<MonitorController> logger,
+        IConfiguration? configuration = null)
     {
         this.crawlerEngine = crawlerEngine ?? throw new ArgumentNullException(nameof(crawlerEngine), "爬虫引擎参数不能为空");
         this.storageProvider = storageProvider ?? throw new ArgumentNullException(nameof(storageProvider), "存储提供程序参数不能为空");
         this.metadataStore = metadataStore ?? throw new ArgumentNullException(nameof(metadataStore), "元数据存储参数不能为空");
         this.capabilityProbe = capabilityProbe ?? throw new ArgumentNullException(nameof(capabilityProbe), "能力体检参数不能为空");
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger), "日志记录器参数不能为空");
+        this.configuration = configuration;
     }
 
     /// <summary>
@@ -269,9 +277,15 @@ public class MonitorController : ControllerBase
     /// 索引是派生数据，旧版本写入的行没有响应体摘要，无法按内容检索；
     /// 升级后调用一次即可把历史数据补齐，不需要重新抓站.
     /// </remarks>
+    /// <param name="applyRetention">是否在重建时套用保留策略；为空时按配置的 enabled 决定.</param>
+    /// <param name="days">保留天数；为空时取配置值.</param>
+    /// <param name="max">最多保留条数；为空时取配置值，小于等于 0 表示不限.</param>
     /// <returns>重建结果；存储后端不支持时返回 supported=false.</returns>
     [HttpPost("api-responses/reindex")]
-    public async Task<IActionResult> RebuildApiResponseIndex()
+    public async Task<IActionResult> RebuildApiResponseIndex(
+        [FromQuery] bool? applyRetention = null,
+        [FromQuery] int? days = null,
+        [FromQuery] int? max = null)
     {
         try
         {
@@ -285,11 +299,29 @@ public class MonitorController : ControllerBase
                 });
             }
 
-            var count = await index.RebuildApiIndexAsync(this.HttpContext.RequestAborted);
+            var retention = this.ReadApiIndexRetention();
+            var useRetention = applyRetention ?? retention?.Enabled ?? false;
+
+            ApiIndexPruneOptions? filter = null;
+            if (useRetention)
+            {
+                filter = new ApiIndexPruneOptions
+                {
+                    CutoffUtc = DateTime.UtcNow.AddDays(-Math.Max(1, days ?? retention?.RetentionDays ?? 30)),
+                    MaxEntries = max ?? retention?.MaxEntries ?? 0,
+                    // 重建本来就要落盘，dryRun 对这里只影响调用方是否想先算一遍
+                    DryRun = false,
+                };
+            }
+
+            var count = await index.RebuildApiIndexAsync(filter, this.HttpContext.RequestAborted);
             return this.Ok(new
             {
                 supported = true,
                 rebuilt = count,
+                retentionApplied = filter != null,
+                days = filter == null ? (int?)null : Math.Max(1, days ?? retention?.RetentionDays ?? 30),
+                max = filter?.MaxEntries,
             });
         }
         catch (Exception ex)
@@ -297,6 +329,15 @@ public class MonitorController : ControllerBase
             this.logger.LogError(ex, "Failed to rebuild API response index");
             return this.StatusCode(500, new { error = ex.Message });
         }
+    }
+
+    /// <summary>
+    /// 读取接口索引的保留配置.
+    /// </summary>
+    /// <returns>配置；未配置时返回 null.</returns>
+    private ApiIndexRetentionConfig? ReadApiIndexRetention()
+    {
+        return this.configuration?.GetSection("crawlerConfig:Storage:ApiIndexRetention")?.Get<ApiIndexRetentionConfig>();
     }
 
     /// <summary>

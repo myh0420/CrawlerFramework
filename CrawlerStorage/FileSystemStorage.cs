@@ -1102,6 +1102,12 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
     /// <returns>重建后的条目数.</returns>
     public async Task<int> RebuildApiIndexAsync(CancellationToken cancellationToken = default)
     {
+        return await this.RebuildApiIndexAsync(null, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<int> RebuildApiIndexAsync(ApiIndexPruneOptions? retention, CancellationToken cancellationToken = default)
+    {
         await this.EnsureApiIndexLoadedAsync(cancellationToken).ConfigureAwait(false);
 
         var entries = new Dictionary<string, ApiResponseIndexEntry>(StringComparer.Ordinal);
@@ -1145,7 +1151,19 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
 
         await this.EnsureDirectoriesForApiIndexAsync().ConfigureAwait(false);
 
-        var lines = entries.Values
+        // 重建也走保留策略，否则刚清掉的条目会被下一次回填全部恢复
+        var kept = ApiIndexRetentionFilter.Apply(entries.Values, retention);
+
+        if (retention?.DryRun == true)
+        {
+            this.logger.LogInformation(
+                "API response index rebuild dry run: {Kept} of {Total} entries would be written",
+                kept.Count,
+                entries.Count);
+            return kept.Count;
+        }
+
+        var lines = kept
             .OrderBy(e => e.CapturedAt)
             .ThenBy(e => e.PageUrl, StringComparer.Ordinal)
             .ThenBy(e => e.ApiUrl, StringComparer.Ordinal)
@@ -1161,16 +1179,20 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
         {
             File.Move(tempPath, this.apiIndexPath, true);
             this.apiIndex.Clear();
-            foreach (var pair in entries)
+            foreach (var entry in kept)
             {
-                this.apiIndex[pair.Key] = pair.Value;
+                this.apiIndex[BuildApiIndexKey(entry)] = entry;
             }
 
             Interlocked.Exchange(ref this.apiIndexAppendedLines, 0);
         }
 
-        this.logger.LogInformation("API response index rebuilt: {Count} entries from {Files} files", entries.Count, files.Length);
-        return entries.Count;
+        this.logger.LogInformation(
+            "API response index rebuilt: {Count} of {Total} entries from {Files} files",
+            kept.Count,
+            entries.Count,
+            files.Length);
+        return kept.Count;
     }
 
     /// <summary>

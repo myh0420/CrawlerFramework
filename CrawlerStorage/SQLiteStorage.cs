@@ -133,8 +133,8 @@ using Microsoft.Extensions.Logging.Abstractions;
                 // 批量插入CrawlResults
                 var crawlResultsCommand = new SQLiteCommand(
                     @"INSERT OR REPLACE INTO CrawlResults 
-                      (Url, Content, RawData, ContentType, StatusCode, DownloadTimeMs, Depth, Referrer, Title, TextContent, ErrorMessage, IsSuccess, ContentFile, ContentSha256, ContentLength, IsTruncated)
-                      VALUES (@Url, @Content, @RawData, @ContentType, @StatusCode, @DownloadTimeMs, @Depth, @Referrer, @Title, @TextContent, @ErrorMessage, @IsSuccess, @ContentFile, @ContentSha256, @ContentLength, @IsTruncated)",
+                      (Url, Content, RawData, ContentType, StatusCode, DownloadTimeMs, ProcessedAt, Depth, Referrer, Title, TextContent, ErrorMessage, IsSuccess, ContentFile, ContentSha256, ContentLength, IsTruncated)
+                      VALUES (@Url, @Content, @RawData, @ContentType, @StatusCode, @DownloadTimeMs, @ProcessedAt, @Depth, @Referrer, @Title, @TextContent, @ErrorMessage, @IsSuccess, @ContentFile, @ContentSha256, @ContentLength, @IsTruncated)",
                     this.connection,
                     transaction);
 
@@ -174,6 +174,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                 crawlResultsCommand.Parameters.Add("@ContentType", DbType.String);
                 crawlResultsCommand.Parameters.Add("@StatusCode", DbType.Int32);
                 crawlResultsCommand.Parameters.Add("@DownloadTimeMs", DbType.Int64);
+                crawlResultsCommand.Parameters.Add("@ProcessedAt", DbType.DateTime);
                 crawlResultsCommand.Parameters.Add("@Depth", DbType.Int32);
                 crawlResultsCommand.Parameters.Add("@Referrer", DbType.String);
                 crawlResultsCommand.Parameters.Add("@Title", DbType.String);
@@ -249,6 +250,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                     crawlResultsParams["@ContentType"].Value = result.DownloadResult.ContentType;
                     crawlResultsParams["@StatusCode"].Value = result.DownloadResult.StatusCode;
                     crawlResultsParams["@DownloadTimeMs"].Value = result.DownloadResult.DownloadTimeMs;
+                crawlResultsParams["@ProcessedAt"].Value = result.ProcessedAt == default ? DateTime.UtcNow : result.ProcessedAt;
                     crawlResultsParams["@Depth"].Value = result.Request.Depth;
                     crawlResultsParams["@Referrer"].Value = result.Request.Referrer ?? (object)DBNull.Value;
                     crawlResultsParams["@Title"].Value = result.ParseResult?.Title ?? (object)DBNull.Value;
@@ -441,6 +443,12 @@ using Microsoft.Extensions.Logging.Abstractions;
         /// <returns>重建后的条目数.</returns>
         public async Task<int> RebuildApiIndexAsync(CancellationToken cancellationToken = default)
         {
+            return await this.RebuildApiIndexAsync(null, cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <inheritdoc />
+        public async Task<int> RebuildApiIndexAsync(ApiIndexPruneOptions? retention, CancellationToken cancellationToken = default)
+        {
             var rows = new List<(string PageUrl, string DataValue, DateTime CapturedAt)>();
 
             await this.dbLock.WaitAsync(cancellationToken);
@@ -494,6 +502,17 @@ using Microsoft.Extensions.Logging.Abstractions;
                 }
             }
 
+            var kept = ApiIndexRetentionFilter.Apply(entries.Values, retention);
+
+            if (retention?.DryRun == true)
+            {
+                this.logger.LogInformation(
+                    "API response index rebuild dry run in SQLite: {Kept} of {Total} entries would be written",
+                    kept.Count,
+                    entries.Count);
+                return kept.Count;
+            }
+
             await this.dbLock.WaitAsync(cancellationToken);
             try
             {
@@ -517,7 +536,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                 insertCommand.Parameters.Add("@BodySnippet", DbType.String);
                 insertCommand.Parameters.Add("@CapturedAt", DbType.DateTime);
 
-                foreach (var entry in entries.Values)
+                foreach (var entry in kept)
                 {
                     insertCommand.Parameters["@PageUrl"].Value = entry.PageUrl;
                     insertCommand.Parameters["@ApiUrl"].Value = entry.ApiUrl;
@@ -538,8 +557,11 @@ using Microsoft.Extensions.Logging.Abstractions;
                 this.dbLock.Release();
             }
 
-            this.logger.LogInformation("API response index rebuilt in SQLite: {Count} entries", entries.Count);
-            return entries.Count;
+            this.logger.LogInformation(
+                "API response index rebuilt in SQLite: {Count} of {Total} entries",
+                kept.Count,
+                entries.Count);
+            return kept.Count;
         }
 
         /// <summary>

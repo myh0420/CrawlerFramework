@@ -255,14 +255,15 @@ using Microsoft.Extensions.Logging.Abstractions;
                 // 批量插入CrawlResults
                 var crawlResultsCommand = new MySqlCommand(
                     @"INSERT INTO CrawlResults 
-                      (Url, Content, RawData, ContentType, StatusCode, DownloadTimeMs, Depth, Referrer, Title, TextContent, ErrorMessage, IsSuccess, ContentFile, ContentSha256, ContentLength, IsTruncated)
-                      VALUES (@Url, @Content, @RawData, @ContentType, @StatusCode, @DownloadTimeMs, @Depth, @Referrer, @Title, @TextContent, @ErrorMessage, @IsSuccess, @ContentFile, @ContentSha256, @ContentLength, @IsTruncated)
+                      (Url, Content, RawData, ContentType, StatusCode, DownloadTimeMs, ProcessedAt, Depth, Referrer, Title, TextContent, ErrorMessage, IsSuccess, ContentFile, ContentSha256, ContentLength, IsTruncated)
+                      VALUES (@Url, @Content, @RawData, @ContentType, @StatusCode, @DownloadTimeMs, @ProcessedAt, @Depth, @Referrer, @Title, @TextContent, @ErrorMessage, @IsSuccess, @ContentFile, @ContentSha256, @ContentLength, @IsTruncated)
                       ON DUPLICATE KEY UPDATE
                       Content = VALUES(Content),
                       RawData = VALUES(RawData),
                       ContentType = VALUES(ContentType),
                       StatusCode = VALUES(StatusCode),
                       DownloadTimeMs = VALUES(DownloadTimeMs),
+                      ProcessedAt = VALUES(ProcessedAt),
                       Depth = VALUES(Depth),
                       Referrer = VALUES(Referrer),
                       Title = VALUES(Title),
@@ -341,6 +342,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                     crawlResultsCommand.Parameters.AddWithValue("@ContentType", Truncate(result.DownloadResult.ContentType, 255) is { } contentType ? (object)contentType : DBNull.Value);
                     crawlResultsCommand.Parameters.AddWithValue("@StatusCode", result.DownloadResult.StatusCode);
                     crawlResultsCommand.Parameters.AddWithValue("@DownloadTimeMs", result.DownloadResult.DownloadTimeMs);
+                    crawlResultsCommand.Parameters.AddWithValue("@ProcessedAt", result.ProcessedAt == default ? DateTime.UtcNow : result.ProcessedAt);
                     crawlResultsCommand.Parameters.AddWithValue("@Depth", result.Request.Depth);
                     crawlResultsCommand.Parameters.AddWithValue("@Referrer", string.IsNullOrEmpty(result.Request.Referrer) || result.Request.Referrer.Length > MaxLongUrlLength ? DBNull.Value : (object)result.Request.Referrer);
                     crawlResultsCommand.Parameters.AddWithValue("@Title", Truncate(result.ParseResult?.Title, 1024) is { } title ? (object)title : DBNull.Value);
@@ -554,6 +556,12 @@ using Microsoft.Extensions.Logging.Abstractions;
         /// <returns>重建后的条目数.</returns>
         public async Task<int> RebuildApiIndexAsync(CancellationToken cancellationToken = default)
         {
+            return await this.RebuildApiIndexAsync(null, cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <inheritdoc />
+        public async Task<int> RebuildApiIndexAsync(ApiIndexPruneOptions? retention, CancellationToken cancellationToken = default)
+        {
             var rows = new List<(string PageUrl, string DataValue, DateTime CapturedAt)>();
 
             await this.AcquireAsync(cancellationToken);
@@ -609,6 +617,17 @@ using Microsoft.Extensions.Logging.Abstractions;
                 }
             }
 
+            var kept = ApiIndexRetentionFilter.Apply(entries.Values, retention);
+
+            if (retention?.DryRun == true)
+            {
+                this.logger.LogInformation(
+                    "API response index rebuild dry run in MySQL: {Kept} of {Total} entries would be written",
+                    kept.Count,
+                    entries.Count);
+                return kept.Count;
+            }
+
             await this.AcquireAsync(cancellationToken);
             try
             {
@@ -633,7 +652,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                         this.connection,
                         transaction as MySqlTransaction);
 
-                    foreach (var entry in entries.Values)
+                    foreach (var entry in kept)
                     {
                         insertCommand.Parameters.Clear();
                         insertCommand.Parameters.AddWithValue("@EntryKey", BuildApiIndexKey(entry.PageUrl, entry.ApiUrl));
@@ -662,8 +681,11 @@ using Microsoft.Extensions.Logging.Abstractions;
                 this.dbLock.Release();
             }
 
-            this.logger.LogInformation("API response index rebuilt in MySQL: {Count} entries", entries.Count);
-            return entries.Count;
+            this.logger.LogInformation(
+                "API response index rebuilt in MySQL: {Count} of {Total} entries",
+                kept.Count,
+                entries.Count);
+            return kept.Count;
         }
 
         /// <summary>
