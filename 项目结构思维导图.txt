@@ -125,6 +125,7 @@
     │   │   ├── ICrawlerComponent.cs
     │   │   ├── IDomainDelayManager.cs
     │   │   ├── IPlugin.cs
+    │   │   ├── IRawDataMaintenance.cs        # 历史 RawData 原地清理（可后端不实现）
     │   │   ├── ISelectorFingerprintStore.cs  # 指纹存取（可换后端）
     │   │   ├── IStorageProvider.cs
     │   │   └── IUrlFilter.cs
@@ -153,6 +154,8 @@
     │   │   ├── DownloadResult.cs
     │   │   ├── HttpStatusPolicy.cs
     │   │   ├── ParseResult.cs
+    │   │   ├── RawDataCleanupOptions.cs     # 清理参数：cutoff / maxRecords / dryRun
+    │   │   ├── RawDataCleanupResult.cs      # scanned / eligible / selected / cleared / 字节
     │   │   ├── StorageModels.cs
     │   │   └── UrlState.cs
     │   └── Storage
@@ -177,7 +180,8 @@
     │   ├── Services
     │   │   ├── ApiIndexRetentionHostedService.cs  # 索引定时清理（失败 10 分钟重试）
     │   │   ├── BlobGcHostedService.cs
-    │   │   └── CapabilityProbe.cs            # 启动能力自检
+    │   │   ├── CapabilityProbe.cs            # 启动能力自检
+    │   │   └── RawDataCleanupHostedService.cs # 历史 RawData 定时清理（运行中跳过）
     │   ├── Views
     │   │   ├── Config/Index.cshtml
     │   │   ├── Home/index.cshtml
@@ -246,6 +250,19 @@ AdvancedParser.AttachApiResponses
 ```
 BlobGcHostedService           # 未引用 blob 定期回收
 ApiIndexRetentionHostedService # 索引定期清理：先 InitializeAsync，失败 10 分钟重试
+RawDataCleanupHostedService   # 历史原始字节清理：运行中跳过、默认 dryRun、单轮有上限
+```
+
+### 历史 RawData 清理
+
+```
+IRawDataMaintenance.ClearRawDataAsync(options)
+├── FileSystemStorage → 扫候选（路径/时间/base64 长度）→ 最旧前 N 条重写（.tmp + Move）
+├── SQLiteStorage     → 先数后改；UPDATE ... WHERE Url IN (SELECT ... LIMIT n)
+├── MySQLStorage      → 同上，IN 子查询套派生表绕开"引用被更新表"限制
+└── MongoDBStorage    → 未实现（端点返回 supported=false）
+    ├── POST /api/Monitor/raw-data/cleanup?days=&max=&dryRun=   # 运行中 409
+    └── crawlerConfig:Storage:RawDataCleanup                    # enabled=false + dryRun=true
 ```
 
 ### 安全相关组件关系图
@@ -319,4 +336,10 @@ CrawlerMonitor
    - 文件: CrawlerEntity/Configuration/DownloadsConfig.cs + CrawlerServiceDependencyInjection/DependencyInjection/DownloadsOptionsBinder.cs
    - 配置: crawlerConfig:Downloads（maxContentBytes 8MB / maxInlineBytes 1MB / maxFileBytes 64MB / includeRawData true / partialRetentionHours 24）
    - 功能: 直连与无头兜底共用同一开关；includeRawData=false 时不写 RawData 也不落 blobs 副本
+
+10. **历史 RawData 原地清理**
+   - 文件: CrawlerInterFaces/Interfaces/IRawDataMaintenance.cs + CrawlerMonitor/Services/RawDataCleanupHostedService.cs
+   - 后端: FileSystemStorage / SQLiteStorage / MySQLStorage 实现；MongoDB 不实现，端点返回 supported=false
+   - 配置: crawlerConfig:Storage:RawDataCleanup（enabled false / retentionDays 30 / maxRecords 5000 / dryRun true）
+   - 功能: 只把 RawData 置空，Content 与 ContentFile 不动；最旧优先截断；爬虫运行时 409
 ```
