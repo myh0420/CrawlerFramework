@@ -197,6 +197,14 @@ public class DataCleaningSettings
     /// </remarks>
     public int MinDuplicateChars { get; set; } = 256;
     /// <summary>
+    /// 去重的比较范围：<c>global</c>（默认，跨站点共用一个指纹表）或 <c>host</c>（按站点分表）
+    /// </summary>
+    public string DedupScope { get; set; } = "global";
+    /// <summary>
+    /// 按站点的去重例外规则，按顺序匹配，第一条命中的生效
+    /// </summary>
+    public IReadOnlyList<DedupHostRule> DedupHostRules { get; set; } = Array.Empty<DedupHostRule>();
+    /// <summary>
     /// 是否移除脚本和样式
     /// </summary>
     public bool RemoveScriptsAndStyles { get; set; } = true;
@@ -209,6 +217,14 @@ public class DataCleaningSettings
     /// </summary>
     public int MinContentLength { get; set; } = 100;
 }
+/// <summary>
+/// 单个站点的去重规则（运行级形态，空值表示继承全局）
+/// </summary>
+/// <param name="Host">站点名，支持 <c>example.com</c> 与 <c>*.example.com</c>.</param>
+/// <param name="Enabled">是否参与去重；null 表示继承.</param>
+/// <param name="MinDuplicateChars">最小正文字符数；null 表示继承.</param>
+/// <param name="Scope">比较范围 global / host；null 表示继承.</param>
+public sealed record DedupHostRule(string Host, bool? Enabled, int? MinDuplicateChars, string? Scope);
 /// <summary>
 /// 代理轮换策略
 /// </summary>

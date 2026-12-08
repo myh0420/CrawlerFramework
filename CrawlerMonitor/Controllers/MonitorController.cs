@@ -105,6 +105,15 @@ public class MonitorController : ControllerBase
                 TotalProcessed = await this.storageProvider.GetTotalCountAsync(),
                 MemoryUsage = GC.GetTotalMemory(false) / 1024 / 1024,
                 ThreadCount = Process.GetCurrentProcess().Threads.Count,
+
+                // 去重是本轮运行内的计数，不是存储统计：不放进 /statistics，
+                // 免得又出现"派生快照被当成查询结果"那类口径混用
+                Dedup = new
+                {
+                    total = this.crawlerEngine.DuplicateCount,
+                    fingerprints = this.crawlerEngine.FingerprintCount,
+                    byGroup = this.crawlerEngine.DuplicateCountByGroup,
+                },
             };
 
             return this.Ok(status);

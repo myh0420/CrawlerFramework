@@ -8,6 +8,7 @@ using System.IO;
 using System.Diagnostics;
 using System.Threading.Tasks;
 using CrawlerCore.AntiBot;
+using CrawlerCore.Dedup;
 using CrawlerCore.ErrorHandling;
 using CrawlerCore.Metrics;
 using CrawlerCore.Plugins;
@@ -37,6 +38,18 @@ public partial class CrawlerEngine
     {
         ArgumentNullException.ThrowIfNull(config);
         this.currentConfig = config;
+
+        // 去重参数按站点解析一次，别在每页上重复匹配规则；配置里写错的值在这一步收成警告
+        this.dedupPolicyResolver = new DedupPolicyResolver(config.DataCleaningSettings);
+        foreach (var warning in this.dedupPolicyResolver.Warnings)
+        {
+            this.logger.LogWarning("Dedup config: {Warning}", warning);
+        }
+
+        if (this.dedupPolicyResolver.RuleCount > 0)
+        {
+            this.logger.LogInformation("Dedup: {Count} host rule(s) loaded", this.dedupPolicyResolver.RuleCount);
+        }
 
         // 使用配置中的并发任务数，或默认值
         int workerCount = config.MaxConcurrentTasks > 0 ? config.MaxConcurrentTasks : 5;
@@ -80,6 +93,7 @@ public partial class CrawlerEngine
                 // 去重是"单轮"语义：上一轮登记过的指纹不能带到这一轮，
                 // 否则同一个站点第二次跑会整站被判成重复、正文全空
                 this.duplicateTracker.Reset();
+                this.duplicatesByGroup.Clear();
 
                 // 初始化组件必须先于写状态：存储未初始化时连接尚未打开，
                 // 先写状态会得到 "Connection must be valid and open"（MySQL 实测）

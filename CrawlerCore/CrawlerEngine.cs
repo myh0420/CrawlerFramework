@@ -60,9 +60,23 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
     private const double AdaptationSensitivity = 0.3;
 
     /// <summary>
-    /// 单次运行内的内容去重登记表（指纹 → 首个 URL）.
+    /// 单次运行内的内容去重登记表（指纹或"站点+指纹" → 首个 URL）.
     /// </summary>
     private readonly ContentDuplicateTracker duplicateTracker = new();
+
+    /// <summary>
+    /// 按分组统计的重复页数：键是命中的站点（全局范围下为 <c>*</c>）.
+    /// </summary>
+    /// <remarks>
+    /// 去重参数一旦按站点可配，"哪个站点吃掉了多少条"就变成必须能看见的东西；
+    /// 否则调完阈值只能靠翻日志猜。
+    /// </remarks>
+    private readonly ConcurrentDictionary<string, int> duplicatesByGroup = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 去重策略解析器：把全局设置与站点例外规则解析成每个 URL 适用的参数.
+    /// </summary>
+    private DedupPolicyResolver dedupPolicyResolver = new(null);
 
     /// <summary>
     /// 任务调度器，负责管理爬取请求队列和优先级.
@@ -416,6 +430,25 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
     /// Gets 当前任务ID.
     /// </summary>
     public string? CurrentJobId => this.currentJobId;
+
+    /// <summary>
+    /// Gets 本轮被判成重复的页数.
+    /// </summary>
+    public int DuplicateCount => this.duplicateTracker.DuplicateCount;
+
+    /// <summary>
+    /// Gets 本轮已登记的指纹数.
+    /// </summary>
+    public int FingerprintCount => this.duplicateTracker.FingerprintCount;
+
+    /// <summary>
+    /// Gets 本轮按站点分组的重复页数：全局范围下键固定为 <c>*</c>，按站点分表时是主机名.
+    /// </summary>
+    /// <remarks>
+    /// 去重参数可以按站点配，就必须能看见"哪个站点吃掉了多少条"，
+    /// 否则调完阈值只能靠翻日志数行。
+    /// </remarks>
+    public IReadOnlyDictionary<string, int> DuplicateCountByGroup => this.duplicatesByGroup;
 
     /// <summary>
     /// 获取指标服务.

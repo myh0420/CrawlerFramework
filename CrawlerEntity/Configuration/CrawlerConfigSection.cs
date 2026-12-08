@@ -4,6 +4,8 @@
 
 namespace  CrawlerFramework.CrawlerEntity.Configuration
 {
+    using System.Collections.Generic;
+    using System.Linq;
     using System.Text.Json.Serialization;
     using CrawlerEntity.Configuration;
 
@@ -128,6 +130,11 @@ namespace  CrawlerFramework.CrawlerEntity.Configuration
                 {
                     RemoveDuplicateContent = this.DataProcessing.RemoveDuplicateContent,
                     MinDuplicateChars = this.DataProcessing.MinDuplicateChars,
+                    DedupScope = this.DataProcessing.DedupScope,
+                    DedupHostRules = (this.DataProcessing.DedupHostRules ?? new List<DedupHostRuleConfig>())
+                        .Where(rule => !string.IsNullOrWhiteSpace(rule.Host))
+                        .Select(rule => new DedupHostRule(rule.Host.Trim(), rule.Enabled, rule.MinDuplicateChars, rule.Scope))
+                        .ToList(),
                     RemoveScriptsAndStyles = this.DataProcessing.RemoveScriptsAndStyles,
                     NormalizeText = this.DataProcessing.NormalizeText,
                     MinContentLength = this.DataProcessing.MinContentLength,

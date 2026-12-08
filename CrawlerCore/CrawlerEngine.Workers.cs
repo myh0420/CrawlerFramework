@@ -269,7 +269,7 @@ public partial class CrawlerEngine
 // 而指纹只有下载完成后才存在；放在存储里做则要为每个后端各写一遍哈希查询。
             // 去重开关在 DataCleaningSettings 上，只有运行级配置（currentConfig）带这项，
             // 请求级配置是基类 CrawlConfiguration，拿不到清洗设置。
-            this.ApplyContentDeduplication(parseResult, downloadResult, this.currentConfig);
+            this.ApplyContentDeduplication(parseResult, downloadResult);
 
             // 存储阶段
             var storageStartTime = Stopwatch.GetTimestamp();
@@ -752,22 +752,24 @@ public partial class CrawlerEngine
     /// </summary>
     /// <param name="parseResult">解析结果，重复时清空正文并标记来源.</param>
     /// <param name="downloadResult">下载结果，重复时清空内容与 blobs 引用.</param>
-    /// <param name="config">本次运行的配置.</param>
     /// <remarks>
     /// <para>三条门槛缺一不可：</para>
     /// <list type="bullet">
-    /// <item>开关打开（<c>DataProcessing:removeDuplicateContent</c>，默认 true）；</item>
+    /// <item>开关打开（<c>DataProcessing:removeDuplicateContent</c>，默认 true，可按站点覆盖）；</item>
     /// <item>有内容指纹（文本页现在恒有，二进制页也有，但会因下一条被排除）；</item>
-    /// <item>正文长度达到 <c>MinDuplicateChars</c>，避免错误页、跳转页这种天然同构的短页面互相抵消。</item>
+    /// <item>正文长度达到该站点生效的 <c>minDuplicateChars</c>，避免错误页、跳转页这种天然同构的短页面互相抵消。</item>
     /// </list>
+    /// <para>比较范围由 <c>dedupScope</c> 决定：<c>global</c>（默认）整轮共用一个指纹表，
+    /// <c>host</c> 则每个站点一张表——同步转载、多语言镜像这类"跨站同文"只有在 host 范围下才不会被误判。</para>
     /// <para>只清文本：<c>Content</c> 为空的记录（图片/PDF）正文只在 blobs 里，清引用等于丢文件。</para>
     /// <para>清的是"库里那一份"，不是"下载到的那一份"——下载、解析、提取链接都照常完成，
     /// 所以去重不会让后续页面的发现链断掉，省的是存储而不是流量。这一点必须说清，否则容易
     /// 被当成"去重能省带宽"。</para>
     /// </remarks>
-    private void ApplyContentDeduplication(ParseResult parseResult, DownloadResult downloadResult, AdvancedCrawlConfiguration? config)
+    private void ApplyContentDeduplication(ParseResult parseResult, DownloadResult downloadResult)
     {
-        if (config == null || !config.DataCleaningSettings.RemoveDuplicateContent)
+        var policy = this.dedupPolicyResolver.Resolve(downloadResult.Url);
+        if (!policy.Enabled)
         {
             return;
         }
@@ -777,16 +779,22 @@ public partial class CrawlerEngine
             return;
         }
 
-        var minChars = Math.Max(0, config.DataCleaningSettings.MinDuplicateChars);
-        if (downloadResult.Content.Length < minChars)
+        if (downloadResult.Content.Length < policy.MinChars)
         {
             return;
         }
 
-        if (!this.duplicateTracker.TryRegister(downloadResult.ContentSha256, downloadResult.Url ?? string.Empty, out var originalUrl))
+        // 分组键：全局范围下就是指纹本身；按站点分表时把站点拼进键里。
+        // 拼进键而不是"每个站点一张字典"，是为了让登记表本身保持单一结构、Reset 一次清干净。
+        var group = policy.GroupByHost ? (ExtractHost(downloadResult.Url) ?? string.Empty) : "*";
+        var key = policy.GroupByHost ? group + "\n" + downloadResult.ContentSha256 : downloadResult.ContentSha256;
+
+        if (!this.duplicateTracker.TryRegister(key, downloadResult.Url ?? string.Empty, out var originalUrl))
         {
             return;
         }
+
+        this.duplicatesByGroup.AddOrUpdate(group, 1, static (_, current) => current + 1);
 
         // 只把"落在库里的那一份"去掉，URL/状态码/标题/长度/指纹全部保留，
         // 否则这条记录会变成一条看不出任何信息的空壳
@@ -797,13 +805,27 @@ public partial class CrawlerEngine
 
         parseResult.ExtractedData ??= [];
         parseResult.ExtractedData["duplicateOf"] = originalUrl ?? string.Empty;
+        if (policy.MatchedRule != null)
+        {
+            parseResult.ExtractedData["duplicateRule"] = policy.MatchedRule;
+        }
 
         this.logger.LogInformation(
-            "Duplicate content skipped: {Url} has the same fingerprint as {OriginalUrl} ({Bytes} bytes)",
+            "Duplicate content skipped: {Url} has the same fingerprint as {OriginalUrl} ({Bytes} bytes, scope={Scope}, minChars={MinChars})",
             downloadResult.Url,
             originalUrl,
-            downloadResult.ContentLength);
+            downloadResult.ContentLength,
+            policy.GroupByHost ? "host" : "global",
+            policy.MinChars);
     }
+
+    /// <summary>
+    /// 取 URL 的站点名，解析失败返回空串.
+    /// </summary>
+    /// <param name="url">页面 URL.</param>
+    /// <returns>主机名.</returns>
+    private static string? ExtractHost(string? url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.Host : null;
 
     /// <summary>
     /// 存储结果.
