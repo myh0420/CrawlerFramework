@@ -815,6 +815,19 @@ curl -X POST "http://127.0.0.1:5219/api/Monitor/maintenance/cleanup?target=all&d
 
 `target` 可取 `all` / `rawdata` / `blobs`，返回体按 `rawData`、`blobs` 分节，某一段失败不影响另一段。运行中这个端点和其他清理端点一样返回 `409`。
 
+`rawData` 段除了数量（`scanned` / `eligible` / `selected` / `cleared` / `estimatedBytesFreed`）还会回显 `affectedUrls`——**本次（或 dry-run 预计）动到的地址，最多 20 条**，按清理顺序排列。清空 RawData 不可逆，光有"清了 5000 条"没法核对，需要能看见具体对象：
+
+```json
+{ "dryRun": false, "scanned": 3, "eligible": 2, "cleared": 2,
+  "affectedUrls": ["https://example.com/old-a", "https://example.com/old-b"],
+  "affectedUrlsTruncated": false }
+```
+
+- `affectedUrlsTruncated=true` 表示明细被截断（`Cleared`/`Selected` 大于 20 条），总数仍看 `cleared`。
+- 明细为空是正常结果——要么没有符合条件的记录，要么刚刚清过；不需要额外参数就能自证。
+- 文件后端与 SQLite/MySQL 都实现；MongoDB 不支持 `IRawDataMaintenance`，该段返回 `supported:false`。
+- 清空后读回记录时 `DownloadResult.RawData` 是**空数组而非 `null`**（序列化跳过 null 字段，反序列化把缺失的 `byte[]` 补成空数组），判"已清空"请用 `is null or { Length: 0 }`。
+
 `blobs` 段自带"引用集不可信"保护：**为空**（换过后端、记录已清空）或**残缺**（有记录读不出来）都会返回错误和提示，默认不删任何文件。响应里带 `reason`（`Empty` / `PartialRead`）、`recordsScanned`、`recordsUnreadable`，残缺时还有 `unreadableErrors` 点名坏文件；`dryRun=true` 不拦，只把这些数字回显出来（`referenceSetComplete=false`）。
 
 要越过这层保护（换过后端、记录已清空后想彻底清盘，或明知有坏记录仍要删）时需要走**两步确认**，`allowEmptyReferenceSet=true` 单独带上是删不掉的：
@@ -1028,8 +1041,8 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `POST /api/Export/urls?format=csv&domain=&limit=1000` | 导出 json/csv/xlsx；`domain` 留空导出最近记录；临时目录用完即删 |
 | `POST /api/Monitor/control/start\|stop` | 启动/停止 |
 | `POST /api/Monitor/control/add-seeds` | 追加种子 URL |
-| `POST /api/Monitor/maintenance/cleanup?target=all&days=30&max=5000&dryRun=true` | 合并运维入口：`target=rawdata\|blobs\|all`（默认 `all`），一次调用完成历史 RawData 清理与孤儿 blob 回收，返回按 `rawData` / `blobs` 分节；`dryRun` 默认 `true`；爬虫运行中 `409`；引用集为空或残缺时默认拒绝，`blobs` 段回显 `reason` / `recordsScanned` / `recordsUnreadable`；"不可信也照删"需两步确认（先取 428 的 `confirmToken`，再带回来执行） |
-| `POST /api/Monitor/raw-data/cleanup?days=30&max=5000&dryRun=true` | 只清历史 RawData（旧入口，保留兼容） |
+| `POST /api/Monitor/maintenance/cleanup?target=all&days=30&max=5000&dryRun=true` | 合并运维入口：`target=rawdata\|blobs\|all`（默认 `all`），一次调用完成历史 RawData 清理与孤儿 blob 回收，返回按 `rawData` / `blobs` 分节；`rawData.affectedUrls` 回显本次动到的地址（最多 20 条，截断时 `affectedUrlsTruncated=true`）；`dryRun` 默认 `true`；爬虫运行中 `409`；引用集为空或残缺时默认拒绝，`blobs` 段回显 `reason` / `recordsScanned` / `recordsUnreadable`；"不可信也照删"需两步确认（先取 428 的 `confirmToken`，再带回来执行） |
+| `POST /api/Monitor/raw-data/cleanup?days=30&max=5000&dryRun=true` | 只清历史 RawData（旧入口，保留兼容）；同样回显 `affectedUrls` / `affectedUrlsTruncated` |
 | `DELETE /api/Monitor/urls/{url}` | 删除单条结果 |
 | `POST /api/Monitor/api-responses/prune?days=30&max=&dryRun=true` | 裁剪接口索引：`max` 留空时按 `ApiIndexRetention:maxEntries` 的后端默认值（文件 5 万 / SQL 10 万）；`max=0` 显式表示不限 |
 | `POST /api/Monitor/api-responses/reindex?applyRetention=&days=&max=` | 从结果记录重重建索引，可顺带套用保留策略 |

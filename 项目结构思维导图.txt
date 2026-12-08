@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 324 个测试
+    ├── CrawlerCore.Tests                     # 327 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -458,3 +458,11 @@ CrawlerMonitor
    - 另外排掉的假设: raw-data 清理后 urlIndex 并不残留旧字段（索引只存 UrlState，内容读盘），清理在爬虫运行时已被 409 挡住
    - 实测: 快照写 999 → 返回真实 1；快照写"本轮 1" → 返回真实 2；删除一条后随磁盘下降
    - 单测: 2 例（快照不覆盖真实条数 / 删除后统计下降），总数 324
+20. **RawData 清理回报受影响地址**
+   - 文件: CrawlerEntity/Models/RawDataCleanupResult.cs（AffectedUrls / MaxAffectedUrls=20）、CrawlerStorage/FileSystemStorage.cs、SQLiteStorage.cs、MySQLStorage.cs（LoadAffectedUrlsAsync）、CrawlerMonitor/Controllers/MonitorController.cs
+   - 字段: affectedUrls（dry-run 给"预计会动到哪些"，执行给"实际动到的"，最多 20 条）+ affectedUrlsTruncated（明细条数 < 本次 selected/cleared）
+   - 条件一致性: SQL 后端的明细查询与 UPDATE 用同一套 where（RawData IS NOT NULL + ProcessedAt < cutoff）与同一排序（ORDER BY ProcessedAt ASC），LIMIT = min(maxRecords>0?maxRecords:20, 20)
+   - 顺带: 文件后端重写循环改用 WriteAtomicAsync，不再自拼 tmp + WriteAllText + Move
+   - 实测: 3 条记录（10/9 天前 + 当天）dry-run 列 [old-a, old-b] 且 cleared=0；执行后 cleared=2、两条 RawData 长度 0、当天那条仍为 8、无 tmp 残留；再调 maintenance/cleanup 得 eligible 0 + affectedUrls []
+   - 坑: 清空后读回的 RawData 是空数组而不是 null（缺失字段被反序列化补成 byte[0]），断言用 is null or { Length: 0 }
+   - 单测: 3 例（明细准确且不动其它 / dry-run 只列不动 / 明细封顶但 Cleared 不封顶），总数 327
