@@ -6,6 +6,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers;
 
 using System.Diagnostics;
 using CrawlerFramework.CrawlerCore;
+using CrawlerFramework.CrawlerCore.Services;
 using CrawlerFramework.CrawlerEntity.Configuration;
 using CrawlerFramework.CrawlerEntity.Enums;
 using CrawlerFramework.CrawlerEntity.Models;
@@ -53,6 +54,11 @@ public class MonitorController : ControllerBase
     private readonly IConfiguration? configuration;
 
     /// <summary>
+    /// 内容块回收器（合并运维入口用；未注册时为 null）.
+    /// </summary>
+    private readonly BlobGarbageCollector? blobGarbageCollector;
+
+    /// <summary>
     /// 初始化 <see cref="MonitorController"/> 类的新实例.
     /// </summary>
     /// <param name="crawlerEngine">爬虫引擎.</param>
@@ -61,9 +67,10 @@ public class MonitorController : ControllerBase
     /// <param name="capabilityProbe">能力体检.</param>
     /// <param name="logger">日志记录器.</param>
     /// <param name="configuration">配置.</param>
+    /// <param name="blobGarbageCollector">内容块回收器.</param>
     public MonitorController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider,
         IMetadataStore metadataStore, CapabilityProbe capabilityProbe, ILogger<MonitorController> logger,
-        IConfiguration? configuration = null)
+        IConfiguration? configuration = null, BlobGarbageCollector? blobGarbageCollector = null)
     {
         this.crawlerEngine = crawlerEngine ?? throw new ArgumentNullException(nameof(crawlerEngine), "爬虫引擎参数不能为空");
         this.storageProvider = storageProvider ?? throw new ArgumentNullException(nameof(storageProvider), "存储提供程序参数不能为空");
@@ -71,6 +78,7 @@ public class MonitorController : ControllerBase
         this.capabilityProbe = capabilityProbe ?? throw new ArgumentNullException(nameof(capabilityProbe), "能力体检参数不能为空");
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger), "日志记录器参数不能为空");
         this.configuration = configuration;
+        this.blobGarbageCollector = blobGarbageCollector;
     }
 
     /// <summary>
@@ -465,6 +473,156 @@ public class MonitorController : ControllerBase
             this.logger.LogError(ex, "Failed to clean up historical raw data");
             return this.StatusCode(500, new { error = ex.Message });
         }
+    }
+
+    /// <summary>
+    /// 合并运维入口：一次调用完成"历史原始字节清理"与"孤儿内容块回收".
+    /// </summary>
+    /// <remarks>
+    /// <para>存在的理由：这两件事原来各有一个入口（<c>raw-data/cleanup</c> 与命令行 <c>blob-gc</c>），
+    /// 而它们的适用时机完全一样——都要爬虫停止、都在维护窗口里跑。分开放的结果是运维得记住两个
+    /// 地方、两次确认，还容易只做一半（清了 RawData 忘了回收 blob）。</para>
+    /// <para>本端点不替代旧入口：<c>raw-data/cleanup</c> 与 <c>blob-gc</c> 保持原样，
+    /// 这里只是多一个"两个一起做"的入口，返回体按 <c>rawData</c> / <c>blobs</c> 分节报告。</para>
+    /// </remarks>
+    /// <param name="target">执行对象：all（默认）/ rawdata / blobs.</param>
+    /// <param name="days">RawData 保留天数，按处理时间；小于 1 时按 30 天.</param>
+    /// <param name="max">RawData 单轮最多处理条数；小于等于 0 表示不限.</param>
+    /// <param name="dryRun">是否只统计不删除，默认 true.</param>
+    /// <param name="allowEmptyReferenceSet">blobs 段：允许在"一条引用都没读到"时也删（默认 false，防连错库自毁）.</param>
+    /// <returns>分节统计.</returns>
+    [HttpPost("maintenance/cleanup")]
+    public async Task<IActionResult> RunMaintenanceCleanup(
+        [FromQuery] string? target = "all",
+        [FromQuery] int days = 30,
+        [FromQuery] int max = 5000,
+        [FromQuery] bool dryRun = true,
+        [FromQuery] bool allowEmptyReferenceSet = false)
+    {
+        var normalized = (target ?? "all").Trim().ToLowerInvariant();
+        var runRawData = normalized is "all" or "rawdata" or "raw-data";
+        var runBlobs = normalized is "all" or "blobs" or "blob";
+        if (!runRawData && !runBlobs)
+        {
+            return this.BadRequest(new
+            {
+                error = "target 只支持 all / rawdata / blobs",
+                target,
+            });
+        }
+
+        if (this.crawlerEngine.CurrentStatus == CrawlerStatus.Running)
+        {
+            return this.Conflict(new
+            {
+                error = "爬虫正在运行，请先停止再清理：两件事都会动到正在写入的记录或内容块",
+            });
+        }
+
+        var retentionDays = days < 1 ? 30 : days;
+        object? rawDataSection = null;
+        object? blobsSection = null;
+
+        if (runRawData)
+        {
+            if (this.storageProvider is not IRawDataMaintenance maintenance)
+            {
+                rawDataSection = new
+                {
+                    supported = false,
+                    hint = "当前存储后端不支持原地清理 RawData（文件 / SQLite / MySQL 已支持，MongoDB 未实现）",
+                };
+            }
+            else
+            {
+                try
+                {
+                    var result = await maintenance.ClearRawDataAsync(
+                        new RawDataCleanupOptions
+                        {
+                            CutoffUtc = DateTime.UtcNow.AddDays(-retentionDays),
+                            MaxRecords = max,
+                            DryRun = dryRun,
+                        },
+                        this.HttpContext.RequestAborted);
+
+                    rawDataSection = new
+                    {
+                        supported = true,
+                        days = retentionDays,
+                        max,
+                        scanned = result.Scanned,
+                        eligible = result.Eligible,
+                        selected = result.Selected,
+                        cleared = result.Cleared,
+                        estimatedBytesFreed = result.EstimatedBytesFreed,
+                        failures = result.Failures,
+                        elapsedMs = result.ElapsedMilliseconds,
+                    };
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    this.logger.LogError(ex, "Failed to clean up historical raw data in maintenance endpoint");
+                    rawDataSection = new { supported = true, error = ex.Message };
+                }
+            }
+        }
+
+        if (runBlobs)
+        {
+            if (this.blobGarbageCollector == null)
+            {
+                blobsSection = new
+                {
+                    supported = false,
+                    hint = "未注册 ContentBlobStore / BlobGarbageCollector，当前进程没有内容块仓库可回收",
+                };
+            }
+            else
+            {
+                try
+                {
+                    var result = await this.blobGarbageCollector.CollectAsync(
+                        dryRun,
+                        allowEmptyReferenceSet,
+                        this.HttpContext.RequestAborted);
+
+                    blobsSection = new
+                    {
+                        supported = true,
+                        totalBlobs = result.TotalBlobs,
+                        referencedBlobs = result.ReferencedBlobs,
+                        orphanBlobs = result.OrphanBlobs,
+                        deletedBlobs = result.DeletedBlobs,
+                        deletedBytes = result.DeletedBytes,
+                        errors = result.Errors,
+                    };
+                }
+                catch (InvalidOperationException ex)
+                {
+                    // "一条引用都没读到"是保护性拒绝，不是 500：告诉人怎么显式放行
+                    blobsSection = new
+                    {
+                        supported = true,
+                        error = ex.Message,
+                        hint = "确认连的是对的库之后，再带 allowEmptyReferenceSet=true 重试",
+                    };
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    this.logger.LogError(ex, "Failed to collect orphan blobs in maintenance endpoint");
+                    blobsSection = new { supported = true, error = ex.Message };
+                }
+            }
+        }
+
+        return this.Ok(new
+        {
+            target = normalized,
+            dryRun,
+            rawData = rawDataSection,
+            blobs = blobsSection,
+        });
     }
 
     /// <summary>
