@@ -361,6 +361,7 @@ CrawlerMonitor
    - 配置: crawlerConfig:Storage:RawDataCleanup（enabled false / retentionDays 30 / maxRecords 5000 / dryRun true）
    - 功能: 只把 RawData 置空，Content 与 ContentFile 不动；最旧优先截断；爬虫运行时 409
    - 统计口径: Scanned = 扫过的记录总数（文件后端 JSON 数 / SQL 后端 CrawlResults 行数），Scanned - Eligible 即"本来就没有 RawData"
+   - 吞吐: 文件后端扫描 4 路并发（dry-run 2 万条 9.3s→3.0s）；重写仍串行，约 50 文件/秒（瓶颈是覆盖改名，并行无收益）
 
 11. **原始字节默认不落库（默认值翻转）**
    - 落点: AdvancedDownloader.IncludeRawData / HeadlessOptions.IncludeRawData / Program.cs 无头推导 / appsettings 示例
