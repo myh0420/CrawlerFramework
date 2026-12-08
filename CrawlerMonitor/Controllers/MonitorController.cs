@@ -645,6 +645,12 @@ public class MonitorController : ControllerBase
             {
                 try
                 {
+                    // 定时任务那边的放行窗口是什么状态，顺手回显出来：排查“为什么昨晚没删/为什么删了”时，
+                    // 只看这一次调用的参数是不够的
+                    var scheduledAllowance = BlobGcAllowanceGate.EvaluateConfig(
+                        this.configuration?.GetSection(BlobGcHostedService.ConfigSectionPath).Get<BlobGcConfig>(),
+                        DateTimeOffset.UtcNow);
+
                     var result = await this.blobGarbageCollector.CollectAsync(
                         dryRun,
                         allowEmptyReferenceSet,
@@ -659,6 +665,12 @@ public class MonitorController : ControllerBase
                         deletedBlobs = result.DeletedBlobs,
                         deletedBytes = result.DeletedBytes,
                         errors = result.Errors,
+                        scheduledAllowance = new
+                        {
+                            permitted = scheduledAllowance.Permitted,
+                            reason = scheduledAllowance.Reason,
+                            until = scheduledAllowance.Until,
+                        },
                     };
                 }
                 catch (InvalidOperationException ex)

@@ -156,6 +156,20 @@ namespace CrawlerFramework.CrawlerEntity.Configuration
         /// <summary>
         /// Gets or sets a value indicating whether 读到 0 条引用时也允许删除.
         /// </summary>
+        /// <remarks>
+        /// 这个开关单独写 <c>true</c> 已经不再放行，必须同时给 <see cref="AllowUntil"/>：
+        /// 永久开着的“空引用也照删”是自毁开关，误配一次之后每一轮都在删。
+        /// </remarks>
         public bool AllowEmptyReferenceSet { get; set; }
+
+        /// <summary>
+        /// Gets or sets 空引用集放行的截止时间（ISO 8601，推荐带 Z）.
+        /// </summary>
+        /// <remarks>
+        /// <para>只有当前时间早于该时间点、且 <see cref="AllowEmptyReferenceSet"/> 为 true 时才放行；
+        /// 到点自动失效，不顺延、不自动续期；同一进程内同一个时间戳只用一次。</para>
+        /// <para>形如 <c>2026-12-09T10:00:00Z</c>。解析失败按“不放行”处理。</para>
+        /// </remarks>
+        public string? AllowUntil { get; set; }
     }
 }

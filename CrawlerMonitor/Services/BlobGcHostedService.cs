@@ -35,6 +35,11 @@ public sealed class BlobGcHostedService : BackgroundService
     private readonly ContentBlobStore blobStore;
 
     /// <summary>
+    /// 放行窗口闸：同一进程内同一个 allowUntil 只用一次.
+    /// </summary>
+    private readonly BlobGcAllowanceGate allowanceGate = new();
+
+    /// <summary>
     /// Initializes a new instance of the <see cref="BlobGcHostedService"/> class.
     /// </summary>
     /// <param name="configuration">应用配置.</param>
@@ -128,10 +133,23 @@ public sealed class BlobGcHostedService : BackgroundService
 
         try
         {
+            var allowance = this.allowanceGate.Evaluate(options, DateTimeOffset.UtcNow);
+            this.LogAllowance(allowance, options);
+
             var result = await this.collector.CollectAsync(
                 dryRun: options.DryRun,
-                allowEmptyReferenceSet: options.AllowEmptyReferenceSet,
+                allowEmptyReferenceSet: allowance.Permitted,
                 cancellationToken: stoppingToken);
+
+            // 只有“这次放行真的被用上了”才消耗掉它：引用集非空说明没靠它放行，
+            // 别把一次白跑当成已用掉，否则真需要放行的下一轮会被 already-used 拦下
+            if (allowance.Permitted
+                && !options.DryRun
+                && result.TotalBlobs > 0
+                && result.ReferencedBlobs == 0)
+            {
+                this.allowanceGate.MarkConsumed(allowance);
+            }
 
             this.logger.LogInformation(
                 "内容块回收完成：总数 {Total}，被引用 {Referenced}，孤儿 {Orphan}，删除 {Deleted}，释放 {Bytes} 字节，失败 {Errors}（dryRun={DryRun}）",
@@ -151,6 +169,14 @@ public sealed class BlobGcHostedService : BackgroundService
                     ConfigSectionPath);
             }
         }
+        catch (InvalidOperationException ex)
+        {
+            // "一条引用都没读到"是保护性拒绝：这不是故障，是有人在闸门后面没给钥匙
+            this.logger.LogWarning(
+                "内容块回收被拦截：{Message} 如需临时放行，把 {Section}:AllowUntil 设成未来的 ISO 时间戳（并保留 AllowEmptyReferenceSet=true）",
+                ex.Message,
+                ConfigSectionPath);
+        }
         catch (OperationCanceledException)
         {
             throw;
@@ -159,6 +185,55 @@ public sealed class BlobGcHostedService : BackgroundService
         {
             // 后台任务抛异常会带走整个宿主，回收失败只记日志，等下一轮
             this.logger.LogError(ex, "内容块回收失败，将在下一轮重试");
+        }
+    }
+
+    /// <summary>
+    /// 把放行窗口的判定结果写进日志：没配就一句不说，配了但条件不成立必须留痕.
+    /// </summary>
+    /// <param name="allowance">判定结果.</param>
+    /// <param name="options">当前配置.</param>
+    private void LogAllowance(BlobGcAllowanceState allowance, BlobGcConfig options)
+    {
+        if (!allowance.HasIntent)
+        {
+            return;
+        }
+
+        switch (allowance.Reason)
+        {
+            case BlobGcAllowanceGate.ReasonWindowActive:
+                this.logger.LogWarning(
+                    "空引用集放行处于窗口内：截止 {Until:o}，dryRun={DryRun}；该窗口在本进程内只用一次",
+                    allowance.Until,
+                    options.DryRun);
+                break;
+            case BlobGcAllowanceGate.ReasonWindowExpired:
+                this.logger.LogWarning(
+                    "空引用集放行已过期：截止 {Until:o} 早于当前时间，本轮不放行（过期不顺延，请显式改写 {Section}:AllowUntil）",
+                    allowance.Until,
+                    ConfigSectionPath);
+                break;
+            case BlobGcAllowanceGate.ReasonAlreadyUsed:
+                this.logger.LogWarning(
+                    "空引用集放行已在本次进程内用过（截止 {Until:o}），本轮不放行",
+                    allowance.Until);
+                break;
+            case BlobGcAllowanceGate.ReasonUntilMissing:
+                this.logger.LogWarning(
+                    "{Section}:AllowEmptyReferenceSet=true 但缺少 AllowUntil，不放行：永久开着的“空引用也删”是自毁开关",
+                    ConfigSectionPath);
+                break;
+            case BlobGcAllowanceGate.ReasonUntilInvalid:
+                this.logger.LogWarning(
+                    "{Section}:AllowUntil 不是合法的 ISO 8601 时间戳，按不放行处理",
+                    ConfigSectionPath);
+                break;
+            case BlobGcAllowanceGate.ReasonSwitchOff:
+                this.logger.LogWarning(
+                    "{Section}:AllowUntil 已配置但 AllowEmptyReferenceSet 不为 true，不放行（时间戳被忽略）",
+                    ConfigSectionPath);
+                break;
         }
     }
 
