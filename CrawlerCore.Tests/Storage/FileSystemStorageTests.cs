@@ -100,6 +100,42 @@ public sealed class FileSystemStorageTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task GetStatisticsAsync_IgnoresRunSnapshotWrittenByEngine()
+    {
+        await this.storage.BatchSaveAsync([
+            BuildResult("https://example.com/snap1"),
+            BuildResult("https://example.com/snap2"),
+        ]);
+
+        // 引擎统计的是"本轮处理了几条"：库里 2 条、本轮 1 条时不能把总数报成 1
+        await this.storage.SaveStatisticsAsync(new CrawlStatistics { TotalUrlsProcessed = 1, TotalDownloadSize = 10 });
+
+        var stats = await this.storage.GetStatisticsAsync();
+
+        Assert.Equal(2L, stats.TotalUrlsProcessed);
+
+        // 快照里写的是 10 字节，但记录本身的 ContentLength 没填（0）：返回的是磁盘口径，不是快照口径
+        Assert.Equal(0L, stats.TotalDownloadSize);
+    }
+
+    [Fact]
+    public async Task GetStatisticsAsync_AfterDeleteReflectsDisk()
+    {
+        await this.storage.BatchSaveAsync([
+            BuildResult("https://example.com/del1"),
+            BuildResult("https://example.com/del2"),
+        ]);
+        await this.storage.SaveStatisticsAsync(new CrawlStatistics { TotalUrlsProcessed = 2 });
+
+        await this.storage.DeleteAsync("https://example.com/del2");
+
+        var stats = await this.storage.GetStatisticsAsync();
+
+        Assert.Equal(1L, stats.TotalUrlsProcessed);
+        Assert.Equal(1L, stats.SuccessCount);
+    }
+
+    [Fact]
     public async Task GetStatisticsAsync_CountsAnalyzedFilesAverage()
     {
         await this.storage.BatchSaveAsync([

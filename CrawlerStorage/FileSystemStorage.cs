@@ -1034,22 +1034,11 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
     /// <returns>统计信息.</returns>
     public async Task<CrawlStatistics> GetStatisticsAsync()
     {
-        // 尝试从文件读取统计信息
-        var statsFile = Path.Combine(this.metadataDirectory, "statistics.json");
-        if (File.Exists(statsFile))
-        {
-            try
-            {
-                var content = await File.ReadAllTextAsync(statsFile);
-                return JsonConvert.DeserializeObject<CrawlStatistics>(content) ?? new CrawlStatistics();
-            }
-            catch (Exception ex)
-            {
-                this.logger.LogWarning(ex, "Failed to read statistics from file, recalculating...");
-            }
-        }
-
-        // 如果文件不存在或读取失败，则重新计算统计信息
+        // 不再优先返回 metadata/statistics.json：那是引擎在运行期写下的"本轮快照"
+        // （TotalUrlsProcessed = 本轮 scheduler.ProcessedCount）。库里已有 10000 条、这一轮只抓了 1 条时，
+        // 任何调 IStorageProvider.GetStatisticsAsync 的使用方（库消费者、诊断脚本）都会拿到 1。
+        // 统计必须以磁盘上的记录为准，这里改为全部走内存索引重算。
+        // 文件仍然写（SaveStatisticsAsync），作为运行期快照供人查看，但不再参与本方法的返回值。
         var stats = new CrawlStatistics();
 
         try
