@@ -786,7 +786,14 @@ CrawlerConsole blob-gc
 
 `blob-gc` 会向当前存储后端要一份"被记录引用过的 `ContentFile` 集合"（MySQL/SQLite 走 `SELECT DISTINCT`，Mongo 只投影 `downloadResult.contentFile`，文件后端读每条结果 JSON），和磁盘上的 blob 做差集，只删差集里的文件，并顺手清掉空的分片目录。
 
-安全阀：如果**一条引用都没读到**（通常是连错了库或选错了后端），命令默认中止并返回退出码 2，不会把 blobs 目录清空；确认真要清空时才加 `--force`。`--storage <name>` 和 `--blob-dir <path>` 可临时覆盖后端与目录。GC 只应在本进程没有爬取任务时执行。
+安全阀，判据是"引用集可不可信"，两种不可信都会拦：
+
+1. **一条引用都没读到**（连错了库、选错了后端、`fileSystemPath` 写错）。这种情况很好识别，也最容易想到。
+2. **有记录读不出来**。文件后端逐条读结果 JSON，坏文件（权限、半写、编码坏了）会被跳过；如果拿这份残缺集合做差集，被跳过那条记录引用的 blob 就会被当成孤儿删掉——记录坏了不代表文件没用，恰恰相反，它可能是唯一还在引用那个文件的人。
+
+命中任一条，命令中止并返回退出码 2，不会动任何文件；输出里会写明"引用集扫描 N 条（读失败 M）"并点名坏文件。确认要在这种状态下继续，才加 `--force`。`--storage <name>` 和 `--blob-dir <path>` 可临时覆盖后端与目录。GC 只应在本进程没有爬取任务时执行。
+
+SQL 后端（SQLite/MySQL/Mongo）不存在"读到一半"：一条查询失败会整体抛错，因此也不报告扫描条数（结果里是"后端不报告"而不是 0）。
 
 Monitor 里也有同一个动作的 HTTP 入口，而且和 RawData 清理合成了一条命令，适合维护窗口里一把做完：
 
@@ -800,7 +807,9 @@ curl -X POST "http://127.0.0.1:5219/api/Monitor/maintenance/cleanup?target=all&d
 
 `target` 可取 `all` / `rawdata` / `blobs`，返回体按 `rawData`、`blobs` 分节，某一段失败不影响另一段。运行中这个端点和其他清理端点一样返回 `409`。
 
-`blobs` 段自带"引用集为空"保护：默认返回错误和提示。要强制清空（换过后端、记录已清空后想彻底清盘）时需要走**两步确认**，`allowEmptyReferenceSet=true` 单独带上是删不掉的：
+`blobs` 段自带"引用集不可信"保护：**为空**（换过后端、记录已清空）或**残缺**（有记录读不出来）都会返回错误和提示，默认不删任何文件。响应里带 `reason`（`Empty` / `PartialRead`）、`recordsScanned`、`recordsUnreadable`，残缺时还有 `unreadableErrors` 点名坏文件；`dryRun=true` 不拦，只把这些数字回显出来（`referenceSetComplete=false`）。
+
+要越过这层保护（换过后端、记录已清空后想彻底清盘，或明知有坏记录仍要删）时需要走**两步确认**，`allowEmptyReferenceSet=true` 单独带上是删不掉的：
 
 ```bash
 # 第一步：不带 confirmToken 调用，返回 428 + 一次性令牌（5 分钟有效），不会删任何东西
@@ -1011,7 +1020,7 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `POST /api/Export/urls?format=csv&domain=&limit=1000` | 导出 json/csv/xlsx；`domain` 留空导出最近记录；临时目录用完即删 |
 | `POST /api/Monitor/control/start\|stop` | 启动/停止 |
 | `POST /api/Monitor/control/add-seeds` | 追加种子 URL |
-| `POST /api/Monitor/maintenance/cleanup?target=all&days=30&max=5000&dryRun=true` | 合并运维入口：`target=rawdata\|blobs\|all`（默认 `all`），一次调用完成历史 RawData 清理与孤儿 blob 回收，返回按 `rawData` / `blobs` 分节；`dryRun` 默认 `true`；爬虫运行中 `409`；"引用集为空也照删"需两步确认（先取 428 的 `confirmToken`，再带回来执行） |
+| `POST /api/Monitor/maintenance/cleanup?target=all&days=30&max=5000&dryRun=true` | 合并运维入口：`target=rawdata\|blobs\|all`（默认 `all`），一次调用完成历史 RawData 清理与孤儿 blob 回收，返回按 `rawData` / `blobs` 分节；`dryRun` 默认 `true`；爬虫运行中 `409`；引用集为空或残缺时默认拒绝，`blobs` 段回显 `reason` / `recordsScanned` / `recordsUnreadable`；"不可信也照删"需两步确认（先取 428 的 `confirmToken`，再带回来执行） |
 | `POST /api/Monitor/raw-data/cleanup?days=30&max=5000&dryRun=true` | 只清历史 RawData（旧入口，保留兼容） |
 | `DELETE /api/Monitor/urls/{url}` | 删除单条结果 |
 | `POST /api/Monitor/api-responses/prune?days=30&max=&dryRun=true` | 裁剪接口索引：`max` 留空时按 `ApiIndexRetention:maxEntries` 的后端默认值（文件 5 万 / SQL 10 万）；`max=0` 显式表示不限 |

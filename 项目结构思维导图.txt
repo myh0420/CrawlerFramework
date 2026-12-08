@@ -26,7 +26,7 @@
     │   ├── ErrorHandling
     │   │   └── ErrorHandlingService.cs      # 统一错误分类与记录
     │   ├── Exceptions                     # AntiBot / Config / Crawler / Download /
-    │   │                                    # Parse / Plugin / RobotsTxt / Storage
+    │   │                                    # Parse / Plugin / RobotsTxt / Storage / UntrustedReferenceSet
     │   ├── Export
     │   │   ├── CsvExporter.cs
     │   │   ├── DataExporter.cs
@@ -65,7 +65,7 @@
     │   │   └── ISecurityService.cs
     │   ├── Services
     │   │   ├── BlobGarbageCollectionResult.cs
-    │   │   ├── BlobGarbageCollector.cs      # 离线 GC 未引用 blob
+    │   │   ├── BlobGarbageCollector.cs      # 离线 GC；引用集为空或残缺即中止（除 dry-run）
     │   │   ├── BlobGcAllowanceGate.cs      # 空引用集放行：开关+截止时间，到点失效、单次
     │   │   ├── MaintenanceConfirmationStore.cs # 破坏性动作二次确认令牌（5 分钟 / 一次性 / 绑范围）
     │   │   ├── DomainConfigCache.cs
@@ -130,6 +130,7 @@
     │   │   ├── IDomainDelayManager.cs
     │   │   ├── IPlugin.cs
     │   │   ├── IRawDataMaintenance.cs        # 历史 RawData 原地清理（可后端不实现）
+    │   │   ├── IReferenceSetDiagnostics.cs   # 引用集诊断（仅文件后端实现，SQL 整体失败不实现）
     │   │   ├── ISelectorFingerprintStore.cs  # 指纹存取（可换后端）
     │   │   ├── IStorageProvider.cs
     │   │   └── IUrlFilter.cs
@@ -140,6 +141,7 @@
     │   │                                    # BlockBackoffConfig / PerformanceConfig / DownloadsConfig /
     │   │                                    # SeedsConfig / ProxyConfig 等 23 个配置类
     │   ├── Enums
+    │   │   ├── UntrustedReferenceSetReason.cs # 引用集不可信：Empty / PartialRead
     │   │   ├── ContentQuality.cs
     │   │   └── CrawlEnums.cs
     │   ├── Events
@@ -160,6 +162,7 @@
     │   │   ├── ParseResult.cs
     │   │   ├── RawDataCleanupOptions.cs     # 清理参数：cutoff / maxRecords / dryRun
     │   │   ├── RawDataCleanupResult.cs      # scanned / eligible / selected / cleared / 字节
+    │   │   ├── ReferenceSetSnapshot.cs      # 引用集快照：paths / 扫描数 / 读失败数 / 明细
     │   │   ├── StorageModels.cs
     │   │   └── UrlState.cs
     │   └── Storage
@@ -200,7 +203,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 314 个测试
+    ├── CrawlerCore.Tests                     # 319 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -428,3 +431,13 @@ CrawlerMonitor
    - 实测: 过期拒绝且文件仍在 / 窗口内删除 1 个 64 字节 / 只有开关被拒 / 什么都没配被拒（旧配置只写开关不再放行）
    - 单测: BlobGcAllowanceGateTests 9 例；总数 314
    - 保留: CLI blob-gc --force 与 HTTP 两步确认令牌均不变
+17. **引用集完整性闸（残缺即中止）**
+   - 文件: CrawlerCore/Services/BlobGarbageCollector.cs + CrawlerStorage/FileSystemStorage.cs（CollectReferenceSetAsync）
+   - 契约: CrawlerInterFaces/Interfaces/IReferenceSetDiagnostics.cs + CrawlerEntity/Models/ReferenceSetSnapshot.cs
+   - 问题: 文件后端逐条读结果 JSON，单条失败只记日志跳过；残缺集合非空、看起来正常，按它做差集会删掉坏记录引用着的 blob
+   - 规则: 有读失败即中止（不设阈值）；dry-run 不拦只回显；SQL 后端不实现该接口（一条查询失败整体抛出，不存在部分成功）
+   - 判定顺序: 先看完整性（PartialRead）再看是否为空（Empty），两种原因给不同修法
+   - 放行: CLI --force / 端点 allowEmptyReferenceSet=true + confirmToken，不新增开关
+   - 结果字段: recordsScanned（-1 = 后端不报告）/ recordsUnreadable / referenceSetComplete
+   - 实测: 坏记录 → 中止退出码 2 且两个 blob 都在；--force 只删真孤儿；移走坏文件后扫描 1 条读失败 0；端点返回 reason=PartialRead 并点名坏文件
+   - 单测: 5 例（中断/放行/dryRun/坏记录计数/全可读），总数 319
