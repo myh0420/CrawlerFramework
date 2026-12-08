@@ -788,6 +788,18 @@ CrawlerConsole blob-gc
 
 安全阀：如果**一条引用都没读到**（通常是连错了库或选错了后端），命令默认中止并返回退出码 2，不会把 blobs 目录清空；确认真要清空时才加 `--force`。`--storage <name>` 和 `--blob-dir <path>` 可临时覆盖后端与目录。GC 只应在本进程没有爬取任务时执行。
 
+Monitor 里也有同一个动作的 HTTP 入口，而且和 RawData 清理合成了一条命令，适合维护窗口里一把做完：
+
+```bash
+# 先看两边各会动多少（默认 dryRun=true）
+curl -X POST "http://127.0.0.1:5219/api/Monitor/maintenance/cleanup?target=all&days=30&max=5000"
+
+# 确认后真删；rawData 段清 RawData，blobs 段删孤儿内容块
+curl -X POST "http://127.0.0.1:5219/api/Monitor/maintenance/cleanup?target=all&days=30&max=5000&dryRun=false"
+```
+
+`target` 可取 `all` / `rawdata` / `blobs`，返回体按 `rawData`、`blobs` 分节，某一段失败不影响另一段。运行中这个端点和其他清理端点一样返回 `409`。`blobs` 段自带"引用集为空"保护：默认返回错误和提示，确认连的是对的库之后才加 `allowEmptyReferenceSet=true`——这个参数等于在 HTTP 上开了一个"引用集为空也照删"的开关，**不要**把它写进脚本的默认调用里。旧的 `POST /api/Monitor/raw-data/cleanup` 与 `blob-gc` 命令都还在，没有迁移压力。
+
 正文读取带**空闲超时**（`Timeout`，默认 30 秒无新字节即失败并保留分片）。`ResponseHeadersRead` 模式下 `HttpClient.Timeout` 只约束到响应头，卡住的正文靠这个机制兜底，否则连接会一直占着并发名额。
 
 示例程序 `CrawlerConsole` 还读取以下环境变量：
@@ -986,6 +998,8 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `POST /api/Export/urls?format=csv&domain=&limit=1000` | 导出 json/csv/xlsx；`domain` 留空导出最近记录；临时目录用完即删 |
 | `POST /api/Monitor/control/start\|stop` | 启动/停止 |
 | `POST /api/Monitor/control/add-seeds` | 追加种子 URL |
+| `POST /api/Monitor/maintenance/cleanup?target=all&days=30&max=5000&dryRun=true` | 合并运维入口：`target=rawdata\|blobs\|all`（默认 `all`），一次调用完成历史 RawData 清理与孤儿 blob 回收，返回按 `rawData` / `blobs` 分节；`dryRun` 默认 `true`；爬虫运行中 `409`；`blobs` 段遇"引用集为空"需显式 `allowEmptyReferenceSet=true` |
+| `POST /api/Monitor/raw-data/cleanup?days=30&max=5000&dryRun=true` | 只清历史 RawData（旧入口，保留兼容） |
 | `DELETE /api/Monitor/urls/{url}` | 删除单条结果 |
 | `GET/POST /api/config`、`POST /api/config/reset\|reload\|validate` | 配置读写 |
 

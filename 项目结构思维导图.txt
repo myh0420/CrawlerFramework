@@ -197,7 +197,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 288 个测试
+    ├── CrawlerCore.Tests                     # 290 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -264,8 +264,25 @@ IRawDataMaintenance.ClearRawDataAsync(options)
 ├── SQLiteStorage     → 先数后改；UPDATE ... WHERE Url IN (SELECT ... LIMIT n)
 ├── MySQLStorage      → 同上，IN 子查询套派生表绕开"引用被更新表"限制
 └── MongoDBStorage    → 未实现（端点返回 supported=false）
-    ├── POST /api/Monitor/raw-data/cleanup?days=&max=&dryRun=   # 运行中 409
+    ├── POST /api/Monitor/maintenance/cleanup?target=all|rawdata|blobs&days=&max=&dryRun=   # 合并入口
+    ├── POST /api/Monitor/raw-data/cleanup?days=&max=&dryRun=   # 旧入口（保留兼容），运行中 409
     └── crawlerConfig:Storage:RawDataCleanup                    # enabled=false + dryRun=true
+```
+
+### 合并运维入口（maintenance/cleanup）
+
+```
+MonitorController.RunMaintenanceCleanup(target, days, max, dryRun, allowEmptyReferenceSet)
+├── target 解析: all（默认）/ rawdata / blobs；非法值 400
+├── 运行中 → 409（两件事都会碰正在写入的记录或内容块）
+├── rawData 段
+│   ├── IStorageProvider 不是 IRawDataMaintenance → supported=false + hint
+│   └── ClearRawDataAsync(CutoffUtc=now-days, MaxRecords, DryRun)
+├── blobs 段
+│   ├── BlobGarbageCollector 未注册 → supported=false + hint
+│   ├── CollectAsync(dryRun, allowEmptyReferenceSet) → total/referenced/orphan/deleted/errors
+│   └── 引用集为空 + 非 dryRun + 未 allow → 该节 error + hint（不是 500）
+└── 两节各自 try/catch：一节报错不阻断另一节，旧端点与 CLI blob-gc 均不变
 ```
 
 ### 内容去重（单轮）
@@ -372,12 +389,17 @@ CrawlerMonitor
    - 落点: AdvancedDownloader（文本路径先算 hash 再决定存不存）/ HeadlessDownloader（渲染结果按 UTF-8 字节算）/ MarkdownExporter（导出多一行）
    - 功能: ContentSha256 与存储策略解耦，直连与无头各算各的；截断页覆盖截断后字节
    - 未做: DataProcessing:removeDuplicateContent 仍是空配置，去重需单独一轮
-```
+
 13. **内容去重（单轮·只清副本）**
    - 文件: CrawlerCore/Dedup/ContentDuplicateTracker.cs + CrawlerEngine.Workers.cs（ApplyContentDeduplication）
    - 配置: crawlerConfig:DataProcessing（removeDuplicateContent 默认 true / minDuplicateChars 默认 256）
    - 功能: 同轮内同指纹的第二份正文清空并写 duplicateOf；记录、状态码、指纹、长度全保留
    - 实测: 5 页站 → dup.html Html=0 且回指 index.html；169 字符双胞胎页因低于阈值均保留正文
    - 不做: 跨运行去重、相似度判重、blob 回收、删记录
-```
 
+14. **合并运维入口（RawData 清理 + 孤儿 blob 回收）**
+   - 文件: CrawlerMonitor/Controllers/MonitorController.cs（RunMaintenanceCleanup）
+   - 端点: POST /api/Monitor/maintenance/cleanup?target=all|rawdata|blobs&days=&max=&dryRun=&allowEmptyReferenceSet=
+   - 功能: 一次调用两个动作，返回 rawData / blobs 两节；dryRun 默认 true；运行中 409；单节失败不阻断另一节
+   - 安全: 引用集为空默认拒绝（error + hint），需显式 allowEmptyReferenceSet=true；旧端点与 CLI blob-gc 不变
+   - 实测: 2 记录 + 1 孤儿 blob → dry-run orphan=1；保护拒绝后文件仍在；allow 后 cleared=1 / deleted=1 / Html 长度不变
