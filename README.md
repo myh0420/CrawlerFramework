@@ -763,6 +763,15 @@ MySQL / SQLite 新增了 `ContentFile`、`ContentSha256`、`ContentLength`、`Is
 
 `ContentSha256` 与"存不存原始字节"无关：文本页抓完就对读到的字节算一次 SHA-256（无头兜底对渲染后的 HTML 按 UTF-8 算），所以关掉 `includeRawData` 也照样有指纹。`IsTruncated=true` 时它只覆盖前 `maxContentBytes`，是记录级指纹而非远端资源指纹；同一页面走直连和走渲染兜底得到的值不同，不要跨路径比对。导出 Markdown 时每条记录会带一行 `内容 SHA256`。
 
+去重（`crawlerConfig:DataProcessing:RemoveDuplicateContent`，默认 true）在解析完成、落库之前完成：同一轮抓取里第二次出现的 `ContentSha256` 不再重复保存正文，`Content`/`RawData`/`ContentFile`/`TextContent` 清空，`ExtractedData["duplicateOf"]` 写首份 URL，记录本身（URL、状态码、标题、长度、指纹）全部保留。两条门槛防止误杀：没有 `ContentSha256` 的不参与，`Content` 少于 `MinDuplicateChars`（默认 256）字符的不参与——错误页和跳转页天然同构，不加下限会互相抵消把正文全清掉。只有 `Content` 被复制进 JSON 的记录才去重，正文只存在于 blobs 的二进制不动。指纹表在每次 `/start` 时清空，**不跨运行去重**。
+
+```json
+"DataProcessing": {
+  "removeDuplicateContent": true,
+  "minDuplicateChars": 256
+}
+```
+
 **注意**：删记录不会删 blob 文件（内容寻址下同一个文件可能被多条记录引用）。需要清理时用 `blob-gc` 按"库里已无引用的路径"离线删除，不要按单条记录删。
 
 两种回收：`blobs/.partial/` 里超过 24 小时没动的分片会在 `InitializeAsync` 时自动删除（`PartialRetention` 可调）；正式 blob 由下面的 `blob-gc` 按引用回收。

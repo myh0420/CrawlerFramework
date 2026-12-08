@@ -21,6 +21,8 @@
     │   │   ├── ConfigValidator.cs           # 配置校验
     │   │   ├── ConsulConfigService.cs       # Consul 配置中心
     │   │   └── JsonConfigService.cs         # JSON 配置 + 敏感字段加解密
+    │   ├── Dedup
+    │   │   └── ContentDuplicateTracker.cs   # 单轮内容去重：指纹认领 + 首份 URL
     │   ├── ErrorHandling
     │   │   └── ErrorHandlingService.cs      # 统一错误分类与记录
     │   ├── Exceptions                     # AntiBot / Config / Crawler / Download /
@@ -78,7 +80,7 @@
     │   ├── CrawlerEngine.cs                 # 引擎主体
     │   ├── CrawlerEngine.Lifecycle.cs       # partial：启停、状态机
     │   ├── CrawlerEngine.Statistics.cs      # partial：统计计数
-    │   └── CrawlerEngine.Workers.cs         # partial：并发 worker
+    │   └── CrawlerEngine.Workers.cs         # partial：并发 worker（含落库前去重）
     ├── CrawlerDownloader
     │   ├── Services
     │   │   ├── ProxyManager.cs
@@ -195,7 +197,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 246 个测试
+    ├── CrawlerCore.Tests                     # 288 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -223,6 +225,7 @@ MonitorController /start
     ├── AdvancedParser
     │   ├── 规则抽取 → 内容不足且 AI 开启时 LlmAIHelper 兜底
     │   └── AttachApiResponses → apiResponses[]
+    ├── ContentDuplicateTracker（指纹认领：重复页只留元数据 + duplicateOf）
     └── StorageProvider.BatchSaveAsync
         ├── ExtractedData（原始抽取结果，含 apiResponses）
         ├── ContentBlobStore（HTML 等大内容）
@@ -265,6 +268,21 @@ IRawDataMaintenance.ClearRawDataAsync(options)
     └── crawlerConfig:Storage:RawDataCleanup                    # enabled=false + dryRun=true
 ```
 
+### 内容去重（单轮）
+
+```
+AdvancedParser 解析成功
+└── CrawlerEngine.ApplyContentDeduplication(parseResult, downloadResult, currentConfig)
+    ├── 门槛 1: DataCleaningSettings.RemoveDuplicateContent（默认 true）
+    ├── 门槛 2: ContentSha256 非空
+    ├── 门槛 3: Content.Length >= MinDuplicateChars（默认 256）
+    └── ContentDuplicateTracker.TryRegister(fingerprint, url, out originalUrl)
+        ├── 首份  → 原样落库
+        └── 重复  → 清 Content / RawData / ContentFile / TextContent
+                   └── ExtractedData["duplicateOf"] = 首份 URL（记录仍在）
+    └── 指纹表在 StartAsync 时 Reset（不跨轮、不落盘、无清理策略）
+    └── 指标 contentLength 取 DownloadResult.ContentLength（字节），不随清空归零
+```
 ### 安全相关组件关系图
 
 ```
@@ -353,3 +371,11 @@ CrawlerMonitor
    - 功能: ContentSha256 与存储策略解耦，直连与无头各算各的；截断页覆盖截断后字节
    - 未做: DataProcessing:removeDuplicateContent 仍是空配置，去重需单独一轮
 ```
+13. **内容去重（单轮·只清副本）**
+   - 文件: CrawlerCore/Dedup/ContentDuplicateTracker.cs + CrawlerEngine.Workers.cs（ApplyContentDeduplication）
+   - 配置: crawlerConfig:DataProcessing（removeDuplicateContent 默认 true / minDuplicateChars 默认 256）
+   - 功能: 同轮内同指纹的第二份正文清空并写 duplicateOf；记录、状态码、指纹、长度全保留
+   - 实测: 5 页站 → dup.html Html=0 且回指 index.html；169 字符双胞胎页因低于阈值均保留正文
+   - 不做: 跨运行去重、相似度判重、blob 回收、删记录
+```
+
