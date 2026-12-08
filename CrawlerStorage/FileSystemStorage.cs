@@ -21,7 +21,7 @@ using OpenTelemetry.Trace;
 /// <summary>
 /// 文件系统存储提供程序.
 /// </summary>
-public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseIndex, IRawDataMaintenance
+public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseIndex, IRawDataMaintenance, IReferenceSetDiagnostics
 {
     /// <summary>
     /// 空壳页在错误分布里的桶名（HTTP 成功但没拿到有效内容）.
@@ -327,19 +327,76 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
     /// <returns>去重后的相对路径集合.</returns>
     public async Task<IReadOnlyCollection<string>> GetReferencedContentFilesAsync()
     {
-        var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        return (await this.CollectReferenceSetAsync()).Paths;
+    }
 
-        // 文件后端的“引用”就在每条结果 JSON 里，逐个读 metadata 汇总即可
-        foreach (var result in await this.ReadAllResultsAsync())
+    /// <summary>
+    /// 枚举引用集并报告“扫了几条、几条读不出来”.
+    /// </summary>
+    /// <remarks>
+    /// 文件后端一条结果一个 JSON，单条读失败（权限、半写、编码坏了）只会被记一条日志跳过。
+    /// 如果把这个残缺集合直接交给 GC 做差集，失败那几条记录引用着的 blob 会被当成孤儿删掉，
+    /// 所以必须把失败条数一起报上去，让 GC 自己决定要不要中止。
+    /// </remarks>
+    /// <param name="cancellationToken">取消令牌.</param>
+    /// <returns>引用集快照.</returns>
+    public async Task<ReferenceSetSnapshot> CollectReferenceSetAsync(CancellationToken cancellationToken = default)
+    {
+        var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var errors = new List<string>();
+        var scanned = 0;
+        var unreadable = 0;
+
+        // 最多留 5 条明细：够定位是哪几个文件，又不会把日志刷成一片
+        const int MaxErrors = 5;
+
+        var files = Directory.GetFiles(this.contentDirectory, "*.json", SearchOption.AllDirectories);
+        foreach (var file in files)
         {
-            var contentFile = result.DownloadResult?.ContentFile;
-            if (!string.IsNullOrEmpty(contentFile))
+            cancellationToken.ThrowIfCancellationRequested();
+            scanned++;
+
+            try
             {
-                referenced.Add(contentFile);
+                var json = await File.ReadAllTextAsync(file, cancellationToken).ConfigureAwait(false);
+                var result = this.DeserializeCrawlResult(json);
+                if (result == null)
+                {
+                    // 解析成 null 也算“没读出来”：这条记录可能带着 ContentFile，不能假设它没有
+                    unreadable++;
+                    if (errors.Count < MaxErrors)
+                    {
+                        errors.Add($"{file}: 反序列化结果为空");
+                    }
+
+                    continue;
+                }
+
+                var contentFile = result.DownloadResult?.ContentFile;
+                if (!string.IsNullOrEmpty(contentFile))
+                {
+                    referenced.Add(contentFile);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                unreadable++;
+                if (errors.Count < MaxErrors)
+                {
+                    errors.Add($"{file}: {ex.Message}");
+                }
+
+                this.logger.LogWarning(ex, "Failed to read content file {File} while collecting blob references", file);
             }
         }
 
-        return referenced;
+        return new ReferenceSetSnapshot
+        {
+            Paths = referenced,
+            RecordsScanned = scanned,
+            RecordsUnreadable = unreadable,
+            Errors = errors,
+        };
     }
 
     /// <summary>

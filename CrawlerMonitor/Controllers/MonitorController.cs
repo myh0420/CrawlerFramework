@@ -6,6 +6,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers;
 
 using System.Diagnostics;
 using CrawlerFramework.CrawlerCore;
+using CrawlerFramework.CrawlerCore.Exceptions;
 using CrawlerFramework.CrawlerCore.Services;
 using CrawlerFramework.CrawlerEntity.Configuration;
 using CrawlerFramework.CrawlerEntity.Enums;
@@ -665,6 +666,9 @@ public class MonitorController : ControllerBase
                         deletedBlobs = result.DeletedBlobs,
                         deletedBytes = result.DeletedBytes,
                         errors = result.Errors,
+                        recordsScanned = result.RecordsScanned,
+                        recordsUnreadable = result.RecordsUnreadable,
+                        referenceSetComplete = result.ReferenceSetComplete,
                         scheduledAllowance = new
                         {
                             permitted = scheduledAllowance.Permitted,
@@ -673,14 +677,20 @@ public class MonitorController : ControllerBase
                         },
                     };
                 }
-                catch (InvalidOperationException ex)
+                catch (UntrustedReferenceSetException ex)
                 {
-                    // "一条引用都没读到"是保护性拒绝，不是 500：告诉人怎么显式放行
+                    // 引用集不可信是保护性拒绝，不是 500：把“缺了几条、怎么修”一起带回去
                     blobsSection = new
                     {
                         supported = true,
                         error = ex.Message,
-                        hint = "确认连的是对的库之后，再带 allowEmptyReferenceSet=true 重试",
+                        reason = ex.Reason.ToString(),
+                        recordsScanned = ex.RecordsScanned,
+                        recordsUnreadable = ex.RecordsUnreadable,
+                        unreadableErrors = ex.Errors,
+                        hint = ex.Reason == UntrustedReferenceSetReason.PartialRead
+                            ? "先修好坏文件或把它们移出 content 目录再重试；确认要带着残缺引用集继续，才走 allowEmptyReferenceSet=true + confirmToken"
+                            : "确认连的是对的库之后，再带 allowEmptyReferenceSet=true 重试",
                     };
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)

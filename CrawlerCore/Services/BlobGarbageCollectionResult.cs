@@ -29,5 +29,14 @@ namespace CrawlerFramework.CrawlerCore.Services
 
         /// <summary>Gets a value indicating whether 本次是试运行.</summary>
         public bool DryRun { get; init; }
+
+        /// <summary>Gets 扫过的记录条数；-1 表示后端不报告.</summary>
+        public int RecordsScanned { get; init; }
+
+        /// <summary>Gets 读取失败、引用未能计入的记录条数.</summary>
+        public int RecordsUnreadable { get; init; }
+
+        /// <summary>Gets a value indicating whether 本次使用的引用集是否完整.</summary>
+        public bool ReferenceSetComplete { get; init; } = true;
     }
 }

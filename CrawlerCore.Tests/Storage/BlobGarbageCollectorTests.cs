@@ -1,5 +1,7 @@
 using System.Text;
+using CrawlerFramework.CrawlerCore.Exceptions;
 using CrawlerFramework.CrawlerCore.Services;
+using CrawlerFramework.CrawlerEntity.Enums;
 using CrawlerFramework.CrawlerEntity.Models;
 using CrawlerFramework.CrawlerEntity.Storage;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
@@ -71,7 +73,8 @@ public sealed class BlobGarbageCollectorTests : IDisposable
 
         var collector = new BlobGarbageCollector(new StubStorage([]), store);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => collector.CollectAsync(dryRun: false));
+        var ex = await Assert.ThrowsAsync<UntrustedReferenceSetException>(() => collector.CollectAsync(dryRun: false));
+        Assert.Equal(UntrustedReferenceSetReason.Empty, ex.Reason);
         Assert.True(store.Exists(blob.RelativePath));
     }
 
@@ -131,12 +134,76 @@ public sealed class BlobGarbageCollectorTests : IDisposable
         Assert.Equal(payload.Length, result.DeletedBytes);
     }
 
+    [Fact]
+    public async Task CollectAsync_PartialReferenceSet_RefusesToDelete()
+    {
+        var store = new ContentBlobStore(this.root);
+        var kept = await store.WriteAsync(Encoding.UTF8.GetBytes("referenced by the good record"), "text/html");
+        var looksOrphan = await store.WriteAsync(Encoding.UTF8.GetBytes("referenced by the broken record"), "text/html");
+
+        // 2 条记录只读到 1 条：差集里那个“孤儿”其实可能是坏记录引用着的文件
+        var collector = new BlobGarbageCollector(new StubStorage([kept.RelativePath], scanned: 2, unreadable: 1), store);
+
+        var ex = await Assert.ThrowsAsync<UntrustedReferenceSetException>(() => collector.CollectAsync(dryRun: false));
+
+        Assert.Equal(UntrustedReferenceSetReason.PartialRead, ex.Reason);
+        Assert.Equal(2, ex.RecordsScanned);
+        Assert.Equal(1, ex.RecordsUnreadable);
+        Assert.True(store.Exists(kept.RelativePath));
+        Assert.True(store.Exists(looksOrphan.RelativePath));
+    }
+
+    [Fact]
+    public async Task CollectAsync_PartialReferenceSetWithForce_DeletesOrphansOnly()
+    {
+        var store = new ContentBlobStore(this.root);
+        var kept = await store.WriteAsync(Encoding.UTF8.GetBytes("still referenced"), "text/html");
+        var orphan = await store.WriteAsync(Encoding.UTF8.GetBytes("nobody points here"), "text/html");
+
+        var collector = new BlobGarbageCollector(new StubStorage([kept.RelativePath], scanned: 2, unreadable: 1), store);
+        var result = await collector.CollectAsync(dryRun: false, allowEmptyReferenceSet: true);
+
+        Assert.Equal(1, result.DeletedBlobs);
+        Assert.False(result.ReferenceSetComplete);
+        Assert.Equal(1, result.RecordsUnreadable);
+        Assert.True(store.Exists(kept.RelativePath));
+        Assert.False(store.Exists(orphan.RelativePath));
+    }
+
+    [Fact]
+    public async Task CollectAsync_PartialReferenceSetDryRun_ReportsWithoutThrowing()
+    {
+        var store = new ContentBlobStore(this.root);
+        var blob = await store.WriteAsync(Encoding.UTF8.GetBytes("orphan"), "text/html");
+
+        var collector = new BlobGarbageCollector(new StubStorage([], scanned: 3, unreadable: 2), store);
+        var result = await collector.CollectAsync(dryRun: true);
+
+        Assert.False(result.ReferenceSetComplete);
+        Assert.Equal(3, result.RecordsScanned);
+        Assert.Equal(2, result.RecordsUnreadable);
+        Assert.Equal(0, result.DeletedBlobs);
+        Assert.True(store.Exists(blob.RelativePath));
+    }
+
     /// <summary>
-    /// 只需要“被引用路径”这一个行为的存储替身。
+    /// 只需要“被引用路径”这一个行为的存储替身；可选报告“扫了几条、几条读不出来”。
     /// </summary>
-    private sealed class StubStorage(IReadOnlyCollection<string> referenced) : IStorageProvider
+    private sealed class StubStorage(
+        IReadOnlyCollection<string> referenced,
+        int scanned = -1,
+        int unreadable = 0) : IStorageProvider, IReferenceSetDiagnostics
     {
         public string Name => "stub";
+
+        public Task<ReferenceSetSnapshot> CollectReferenceSetAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult(new ReferenceSetSnapshot
+            {
+                Paths = referenced,
+                RecordsScanned = scanned,
+                RecordsUnreadable = unreadable,
+                Errors = unreadable > 0 ? ["broken-record.json: malformed json"] : Array.Empty<string>(),
+            });
 
         public bool IsInitialized => true;
 

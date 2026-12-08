@@ -5,6 +5,7 @@
 namespace CrawlerFramework.CrawlerMonitor.Services;
 
 using CrawlerFramework.CrawlerCore;
+using CrawlerFramework.CrawlerCore.Exceptions;
 using CrawlerFramework.CrawlerCore.Services;
 using CrawlerFramework.CrawlerEntity.Configuration;
 using CrawlerFramework.CrawlerEntity.Enums;
@@ -152,14 +153,16 @@ public sealed class BlobGcHostedService : BackgroundService
             }
 
             this.logger.LogInformation(
-                "内容块回收完成：总数 {Total}，被引用 {Referenced}，孤儿 {Orphan}，删除 {Deleted}，释放 {Bytes} 字节，失败 {Errors}（dryRun={DryRun}）",
+                "内容块回收完成：总数 {Total}，被引用 {Referenced}，孤儿 {Orphan}，删除 {Deleted}，释放 {Bytes} 字节，失败 {Errors}（dryRun={DryRun}，引用集 {Scanned} 条/读失败 {Unreadable}）",
                 result.TotalBlobs,
                 result.ReferencedBlobs,
                 result.OrphanBlobs,
                 result.DeletedBlobs,
                 result.DeletedBytes,
                 result.Errors.Count,
-                options.DryRun);
+                options.DryRun,
+                result.RecordsScanned,
+                result.RecordsUnreadable);
 
             if (options.DryRun && result.OrphanBlobs > 0)
             {
@@ -169,13 +172,28 @@ public sealed class BlobGcHostedService : BackgroundService
                     ConfigSectionPath);
             }
         }
+        catch (UntrustedReferenceSetException ex)
+        {
+            // 引用集不可信属于“保护性拒绝”，不是故障；两种原因的修法不同，分开说
+            if (ex.Reason == UntrustedReferenceSetReason.PartialRead)
+            {
+                this.logger.LogWarning(
+                    "内容块回收被拦截：{Message} 明细：{Errors} 如需带着残缺引用集继续，把 {Section}:AllowUntil 设成未来的 ISO 时间戳（并保留 AllowEmptyReferenceSet=true）",
+                    ex.Message,
+                    string.Join(" | ", ex.Errors),
+                    ConfigSectionPath);
+            }
+            else
+            {
+                this.logger.LogWarning(
+                    "内容块回收被拦截：{Message} 如需临时放行，把 {Section}:AllowUntil 设成未来的 ISO 时间戳（并保留 AllowEmptyReferenceSet=true）",
+                    ex.Message,
+                    ConfigSectionPath);
+            }
+        }
         catch (InvalidOperationException ex)
         {
-            // "一条引用都没读到"是保护性拒绝：这不是故障，是有人在闸门后面没给钥匙
-            this.logger.LogWarning(
-                "内容块回收被拦截：{Message} 如需临时放行，把 {Section}:AllowUntil 设成未来的 ISO 时间戳（并保留 AllowEmptyReferenceSet=true）",
-                ex.Message,
-                ConfigSectionPath);
+            this.logger.LogWarning("内容块回收被拦截：{Message}", ex.Message);
         }
         catch (OperationCanceledException)
         {

@@ -131,6 +131,43 @@ public sealed class FileSystemStorageTests : IAsyncLifetime
         Assert.Equal(["ab/abcdef.html"], referenced);
     }
 
+    [Fact]
+    public async Task CollectReferenceSetAsync_CountsUnreadableRecords()
+    {
+        var withBlob = BuildResult("https://example.com/ok");
+        withBlob.DownloadResult.ContentFile = "ab/abcdef.html";
+        await this.storage.BatchSaveAsync([withBlob]);
+
+        // 人为放一个坏 JSON：解析会抛异常，这一条记录的引用就读不出来
+        var contentDir = Path.Combine(this.root, "content");
+        var broken = Path.Combine(contentDir, "broken-record.json");
+        await File.WriteAllTextAsync(broken, "{ this is not json");
+
+        var snapshot = await this.storage.CollectReferenceSetAsync();
+
+        Assert.Equal(2, snapshot.RecordsScanned);
+        Assert.Equal(1, snapshot.RecordsUnreadable);
+        Assert.False(snapshot.IsComplete);
+        Assert.Contains("ab/abcdef.html", snapshot.Paths);
+        Assert.Single(snapshot.Errors);
+        Assert.Contains("broken-record.json", snapshot.Errors[0]);
+    }
+
+    [Fact]
+    public async Task CollectReferenceSetAsync_AllReadable_IsComplete()
+    {
+        var withBlob = BuildResult("https://example.com/ok");
+        withBlob.DownloadResult.ContentFile = "ab/abcdef.html";
+        await this.storage.BatchSaveAsync([withBlob, BuildResult("https://example.com/inline")]);
+
+        var snapshot = await this.storage.CollectReferenceSetAsync();
+
+        Assert.Equal(2, snapshot.RecordsScanned);
+        Assert.Equal(0, snapshot.RecordsUnreadable);
+        Assert.True(snapshot.IsComplete);
+        Assert.Empty(snapshot.Errors);
+    }
+
     private int CountContentFiles()
     {
         var dir = Path.Combine(this.root, "content");

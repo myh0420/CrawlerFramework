@@ -87,6 +87,7 @@ namespace CrawlerFramework.CrawlerConsole
 
                 Console.WriteLine();
                 Console.WriteLine($"内容块总数        : {result.TotalBlobs}");
+                Console.WriteLine($"引用集扫描        : {(result.RecordsScanned < 0 ? "后端不报告" : result.RecordsScanned.ToString())} 条（读失败 {result.RecordsUnreadable}）");
                 Console.WriteLine($"仍被记录引用      : {result.ReferencedBlobs}");
                 Console.WriteLine($"判定为孤儿        : {result.OrphanBlobs}");
                 Console.WriteLine($"已删除            : {result.DeletedBlobs}");
@@ -176,7 +177,7 @@ namespace CrawlerFramework.CrawlerConsole
             Console.WriteLine();
             Console.WriteLine("选项：");
             Console.WriteLine("  --dry-run            只统计不删除");
-            Console.WriteLine("  --force              允许在“一条引用都没读到”时也删除（防误删的保险）");
+            Console.WriteLine("  --force              引用集不可信时也执行删除（为空或有记录读不出来）；这是最后一道保险");
             Console.WriteLine("  --storage <name>     覆盖 CRAWLER_STORAGE：FileSystem/SQLite/MySQL/MongoDB");
             Console.WriteLine("  --blob-dir <path>    覆盖 blobs 根目录（默认 <数据目录>/blobs）");
             Console.WriteLine("  -h, --help           显示本帮助");
