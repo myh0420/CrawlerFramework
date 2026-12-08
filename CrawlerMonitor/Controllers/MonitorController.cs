@@ -59,6 +59,11 @@ public class MonitorController : ControllerBase
     private readonly BlobGarbageCollector? blobGarbageCollector;
 
     /// <summary>
+    /// 破坏性动作的二次确认令牌（未注册时为 null，此时"引用集为空也照删"不可用）.
+    /// </summary>
+    private readonly MaintenanceConfirmationStore? confirmationStore;
+
+    /// <summary>
     /// 初始化 <see cref="MonitorController"/> 类的新实例.
     /// </summary>
     /// <param name="crawlerEngine">爬虫引擎.</param>
@@ -68,9 +73,11 @@ public class MonitorController : ControllerBase
     /// <param name="logger">日志记录器.</param>
     /// <param name="configuration">配置.</param>
     /// <param name="blobGarbageCollector">内容块回收器.</param>
+    /// <param name="confirmationStore">二次确认令牌.</param>
     public MonitorController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider,
         IMetadataStore metadataStore, CapabilityProbe capabilityProbe, ILogger<MonitorController> logger,
-        IConfiguration? configuration = null, BlobGarbageCollector? blobGarbageCollector = null)
+        IConfiguration? configuration = null, BlobGarbageCollector? blobGarbageCollector = null,
+        MaintenanceConfirmationStore? confirmationStore = null)
     {
         this.crawlerEngine = crawlerEngine ?? throw new ArgumentNullException(nameof(crawlerEngine), "爬虫引擎参数不能为空");
         this.storageProvider = storageProvider ?? throw new ArgumentNullException(nameof(storageProvider), "存储提供程序参数不能为空");
@@ -79,6 +86,7 @@ public class MonitorController : ControllerBase
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger), "日志记录器参数不能为空");
         this.configuration = configuration;
         this.blobGarbageCollector = blobGarbageCollector;
+        this.confirmationStore = confirmationStore;
     }
 
     /// <summary>
@@ -484,12 +492,16 @@ public class MonitorController : ControllerBase
     /// 地方、两次确认，还容易只做一半（清了 RawData 忘了回收 blob）。</para>
     /// <para>本端点不替代旧入口：<c>raw-data/cleanup</c> 与 <c>blob-gc</c> 保持原样，
     /// 这里只是多一个"两个一起做"的入口，返回体按 <c>rawData</c> / <c>blobs</c> 分节报告。</para>
+    /// <para>危险开关 <c>allowEmptyReferenceSet=true</c> 需要二次确认：先不带 <c>confirmToken</c> 调用一次，
+    /// 返回 <c>428</c> 与一个 5 分钟内一次性有效的令牌；再带同一个 <c>target</c> 与 <c>confirmToken</c> 调用才真正执行。
+    /// 令牌绑定 <c>target</c>，换目标需重新获取。</para>
     /// </remarks>
     /// <param name="target">执行对象：all（默认）/ rawdata / blobs.</param>
     /// <param name="days">RawData 保留天数，按处理时间；小于 1 时按 30 天.</param>
     /// <param name="max">RawData 单轮最多处理条数；小于等于 0 表示不限.</param>
     /// <param name="dryRun">是否只统计不删除，默认 true.</param>
     /// <param name="allowEmptyReferenceSet">blobs 段：允许在"一条引用都没读到"时也删（默认 false，防连错库自毁）.</param>
+    /// <param name="confirmToken">allowEmptyReferenceSet 生效所需的二次确认令牌（先不带它调用一次换取）.</param>
     /// <returns>分节统计.</returns>
     [HttpPost("maintenance/cleanup")]
     public async Task<IActionResult> RunMaintenanceCleanup(
@@ -497,7 +509,8 @@ public class MonitorController : ControllerBase
         [FromQuery] int days = 30,
         [FromQuery] int max = 5000,
         [FromQuery] bool dryRun = true,
-        [FromQuery] bool allowEmptyReferenceSet = false)
+        [FromQuery] bool allowEmptyReferenceSet = false,
+        [FromQuery] string? confirmToken = null)
     {
         var normalized = (target ?? "all").Trim().ToLowerInvariant();
         var runRawData = normalized is "all" or "rawdata" or "raw-data";
@@ -517,6 +530,47 @@ public class MonitorController : ControllerBase
             {
                 error = "爬虫正在运行，请先停止再清理：两件事都会动到正在写入的记录或内容块",
             });
+        }
+
+        // 越权删除的闸：allowEmptyReferenceSet 只在"真删"时才有意义，且必须两步走
+        if (allowEmptyReferenceSet && !dryRun)
+        {
+            var scope = $"maintenance:cleanup:{normalized}";
+
+            if (this.confirmationStore == null)
+            {
+                return this.StatusCode(500, new
+                {
+                    error = "确认令牌服务未注册，allowEmptyReferenceSet 不可用（改用命令行 blob-gc --force）",
+                });
+            }
+
+            if (string.IsNullOrWhiteSpace(confirmToken))
+            {
+                var issued = this.confirmationStore.Issue(scope);
+                this.logger.LogWarning(
+                    "Maintenance cleanup requested allowEmptyReferenceSet without confirm token (target={Target}); issued one",
+                    normalized);
+
+                return this.StatusCode(428, new
+                {
+                    confirmationRequired = true,
+                    error = "allowEmptyReferenceSet=true 会删掉所有未被引用的内容块，需要二次确认",
+                    confirmToken = issued,
+                    expiresInSeconds = (int)this.confirmationStore.Lifetime.TotalSeconds,
+                    hint = "用同一个 target 再调用一次，带上 confirmToken；令牌一次性有效，换 target 需重新获取",
+                    target = normalized,
+                });
+            }
+
+            if (!this.confirmationStore.TryConsume(confirmToken, scope, out var tokenError))
+            {
+                return this.BadRequest(new
+                {
+                    error = tokenError,
+                    target = normalized,
+                });
+            }
         }
 
         var retentionDays = days < 1 ? 30 : days;

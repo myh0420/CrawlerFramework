@@ -240,6 +240,9 @@ internal class Program
                 sp.GetRequiredService<ILogger<BlobGarbageCollector>>()));
             services.AddHostedService<BlobGcHostedService>();
 
+            // 破坏性清理的二次确认令牌（进程内、5 分钟、一次性）
+            services.AddSingleton(new MaintenanceConfirmationStore());
+
             // 接口索引保留策略（默认关闭，见 crawlerConfig:Storage:ApiIndexRetention）
             services.AddHostedService<ApiIndexRetentionHostedService>();
 
