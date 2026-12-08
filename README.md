@@ -621,6 +621,10 @@ await fileStorage.BackupAsync("backup.zip");
 await fileStorage.ClearAllAsync();
 ```
 
+**写入语义：恢复不会读到半截记录。** 内容记录、URL 状态、爬取状态、统计四处都走"同目录临时文件 + 改名覆盖"：正式文件名下的内容永远是某一版的完整结果，进程被杀最多留下一个 `.tmp`，`InitializeAsync` 启动时扫一遍 `content/`、`metadata/` 并删掉（跳过目录联接）。实测同一段写入循环被强杀：直写留下 8388610 字节却解析失败的 JSON，原子写留下的正式文件 27.9MB 完整可解析、残留一个同尺寸 `.tmp`。
+
+代价是单条写入变慢（本机 20KB 记录 200 次：直写 14.96ms/条，原子写 23.67ms/条；批量保存 4 路并发，折算每页约 2ms）。**没有做 fsync**：加上它单条要 87.45ms，而它只多挡住"整机断电"，断电留下的 0 字节文件会被引用集闸判成读失败并拒绝回收 blob。没有"关闭原子写"的配置项。
+
 ### 6.2 SQLite存储
 
 ```csharp
@@ -739,6 +743,8 @@ setx CRAWLER_DATA_DIR "D:\crawler-data"
 ```
 
 `CrawlerDefaults.DataDirectory` / `SqliteDatabasePath` / `FileSystemDirectory` 可直接在代码里引用；显式传入路径的调用（如 `AddFileSystemStorage("my_dir")`）不受影响。
+
+目录里可能出现形如 `ok.json.12345.c993a21c….tmp` 的文件：这是原子写的中转件（进程号 + GUID + `.tmp`），写完就改名为正式文件。进程被强杀时它会留下，下次 `InitializeAsync` 自动清掉，不用手工处理。
 
 ### 正文内容的落盘规则（blobs）
 

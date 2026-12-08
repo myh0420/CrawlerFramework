@@ -66,6 +66,7 @@
     │   ├── Services
     │   │   ├── BlobGarbageCollectionResult.cs
     │   │   ├── BlobGarbageCollector.cs      # 离线 GC；引用集为空或残缺即中止（除 dry-run）
+    │   │   ├── WriteAtomicAsync（FileSystemStorage 内） # tmp + 改名；崩溃只留 tmp，不留半截记录
     │   │   ├── BlobGcAllowanceGate.cs      # 空引用集放行：开关+截止时间，到点失效、单次
     │   │   ├── MaintenanceConfirmationStore.cs # 破坏性动作二次确认令牌（5 分钟 / 一次性 / 绑范围）
     │   │   ├── DomainConfigCache.cs
@@ -203,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 319 个测试
+    ├── CrawlerCore.Tests                     # 322 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -441,3 +442,11 @@ CrawlerMonitor
    - 结果字段: recordsScanned（-1 = 后端不报告）/ recordsUnreadable / referenceSetComplete
    - 实测: 坏记录 → 中止退出码 2 且两个 blob 都在；--force 只删真孤儿；移走坏文件后扫描 1 条读失败 0；端点返回 reason=PartialRead 并点名坏文件
    - 单测: 5 例（中断/放行/dryRun/坏记录计数/全可读），总数 319
+18. **记录写入原子化（tmp + 改名）**
+   - 文件: CrawlerStorage/FileSystemStorage.cs（WriteAtomicAsync / CleanupStaleTempFiles）
+   - 问题: File.WriteAllText 直接覆盖正式文件，进程被杀留下半截 JSON；长度看起来是满的，按大小巡检发现不了
+   - 规则: 同目录 <file>.<pid>.<guid>.tmp → File.Move(overwrite)；失败删 tmp 再抛；启动清 content/、metadata/ 下的 *.tmp（跳过 reparse point）
+   - 范围: 内容记录 / URL 状态 / 爬取状态 / 统计 四处；SQL、Mongo 后端不涉及
+   - 不做 fsync: 直写 14.96ms、tmp+move 23.67ms、tmp+fsync+move 87.45ms（20KB×200），fsync 只多挡断电，且断电坏文件会被引用集闸拦下
+   - 实测: 强杀直写 → 8388610 字节解析失败；强杀原子写 → 27.9MB 正式文件完整 + 1 个同尺寸 tmp；启动后 tmp=0；CLI 夹具 2 个 tmp → 0 且扫描仍 1 条
+   - 单测: 3 例（无残留 / 替换失败旧内容完好且 tmp 不留 / 启动清理），总数 322
