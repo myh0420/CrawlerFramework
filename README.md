@@ -614,7 +614,7 @@ var results = await fileStorage.GetByDomainAsync("example.com");
 var specificResult = await fileStorage.GetByUrlAsync("https://example.com/page1");
 
 // 统计和备份
-var stats = await fileStorage.GetStatisticsAsync();
+var stats = await fileStorage.GetStatisticsAsync();   // 以磁盘记录为准重算，条数/成功失败/域名分布都是真实值
 await fileStorage.BackupAsync("backup.zip");
 
 // 清理数据
@@ -624,6 +624,8 @@ await fileStorage.ClearAllAsync();
 **写入语义：恢复不会读到半截记录。** 内容记录、URL 状态、爬取状态、统计四处都走"同目录临时文件 + 改名覆盖"：正式文件名下的内容永远是某一版的完整结果，进程被杀最多留下一个 `.tmp`，`InitializeAsync` 启动时扫一遍 `content/`、`metadata/` 并删掉（跳过目录联接）。实测同一段写入循环被强杀：直写留下 8388610 字节却解析失败的 JSON，原子写留下的正式文件 27.9MB 完整可解析、残留一个同尺寸 `.tmp`。
 
 代价是单条写入变慢（本机 20KB 记录 200 次：直写 14.96ms/条，原子写 23.67ms/条；批量保存 4 路并发，折算每页约 2ms）。**没有做 fsync**：加上它单条要 87.45ms，而它只多挡住"整机断电"，断电留下的 0 字节文件会被引用集闸判成读失败并拒绝回收 blob。没有"关闭原子写"的配置项。
+
+`metadata/statistics.json` 与 `GetStatisticsAsync()` 不是一回事：前者是引擎运行期写的**本轮快照**（`TotalUrlsProcessed` = 本轮处理条数），后者按磁盘记录重算。历史版本让 `GetStatisticsAsync()` 优先返回快照，库里 2 条记录而本轮只跑 1 条时会返回 1；现在只认磁盘。需要"这一轮跑了多少"就读快照文件或爬取状态，需要"库里一共多少"就调 `GetStatisticsAsync()` / `GetTotalCountAsync()`。
 
 ### 6.2 SQLite存储
 

@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 322 个测试
+    ├── CrawlerCore.Tests                     # 324 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -450,3 +450,11 @@ CrawlerMonitor
    - 不做 fsync: 直写 14.96ms、tmp+move 23.67ms、tmp+fsync+move 87.45ms（20KB×200），fsync 只多挡断电，且断电坏文件会被引用集闸拦下
    - 实测: 强杀直写 → 8388610 字节解析失败；强杀原子写 → 27.9MB 正式文件完整 + 1 个同尺寸 tmp；启动后 tmp=0；CLI 夹具 2 个 tmp → 0 且扫描仍 1 条
    - 单测: 3 例（无残留 / 替换失败旧内容完好且 tmp 不留 / 启动清理），总数 322
+19. **统计口径：磁盘为准，快照只给人看**
+   - 文件: CrawlerStorage/FileSystemStorage.cs（GetStatisticsAsync 去掉"文件优先"分支）
+   - 问题: metadata/statistics.json 是引擎运行期的"本轮快照"（本轮处理条数），被当成查询结果返回；库里 2 条、本轮 1 条时返回 1
+   - 规则: GetStatisticsAsync 一律走内存索引重算；SaveStatisticsAsync 继续写快照，但不参与返回
+   - 影响面: Monitor 的 /api/Monitor/statistics 用 GetTotalCountAsync，页面不受影响；踩到的是库消费者与诊断脚本
+   - 另外排掉的假设: raw-data 清理后 urlIndex 并不残留旧字段（索引只存 UrlState，内容读盘），清理在爬虫运行时已被 409 挡住
+   - 实测: 快照写 999 → 返回真实 1；快照写"本轮 1" → 返回真实 2；删除一条后随磁盘下降
+   - 单测: 2 例（快照不覆盖真实条数 / 删除后统计下降），总数 324
