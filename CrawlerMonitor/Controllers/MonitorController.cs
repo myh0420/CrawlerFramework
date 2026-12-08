@@ -354,7 +354,9 @@ public class MonitorController : ControllerBase
     /// <returns>配置；未配置时返回 null.</returns>
     private ApiIndexRetentionConfig? ReadApiIndexRetention()
     {
-        return this.configuration?.GetSection("crawlerConfig:Storage:ApiIndexRetention")?.Get<ApiIndexRetentionConfig>();
+        // 文件后端的默认上限比 SQL 低一半：整份索引常驻内存，见 ApiIndexRetentionDefaults
+
+        return ApiIndexRetentionConfigReader.Read(this.configuration, this.storageProvider);
     }
 
     /// <summary>
@@ -366,13 +368,13 @@ public class MonitorController : ControllerBase
     /// 默认 dryRun=true，只返回预计删除条数，确认后再显式关闭.
     /// </remarks>
     /// <param name="days">保留天数，按抓取时间；小于 1 时按 30 天.</param>
-    /// <param name="max">最多保留条数；小于等于 0 表示不限.</param>
+    /// <param name="max">最多保留条数；为空时取配置值，小于等于 0 表示不限.</param>
     /// <param name="dryRun">是否只统计不删除.</param>
     /// <returns>删除（dryRun 时为预计删除）的条目数；后端不支持时 supported=false.</returns>
     [HttpPost("api-responses/prune")]
     public async Task<IActionResult> PruneApiResponseIndex(
         [FromQuery] int days = 30,
-        [FromQuery] int max = 0,
+        [FromQuery] int? max = null,
         [FromQuery] bool dryRun = true)
     {
         try
@@ -388,11 +390,17 @@ public class MonitorController : ControllerBase
             }
 
             var retentionDays = days < 1 ? 30 : days;
+
+            // 不传 max 时按配置走：否则"只按天数"会把这轮之外的条数全删掉，
+            // 与后台定时清理的口径不一致（端点曾经把 max 默认成 0 = 不限）
+            var retention = this.ReadApiIndexRetention();
+            var effectiveMax = max ?? retention?.MaxEntries ?? 0;
+
             var removed = await index.PruneApiIndexAsync(
                 new ApiIndexPruneOptions
                 {
                     CutoffUtc = DateTime.UtcNow.AddDays(-retentionDays),
-                    MaxEntries = max,
+                    MaxEntries = effectiveMax,
                     DryRun = dryRun,
                 },
                 this.HttpContext.RequestAborted);
@@ -402,7 +410,8 @@ public class MonitorController : ControllerBase
                 supported = true,
                 dryRun,
                 days = retentionDays,
-                max,
+                max = effectiveMax,
+                maxFromConfig = max == null && retention != null,
                 removed,
             });
         }

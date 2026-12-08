@@ -1014,9 +1014,39 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `POST /api/Monitor/maintenance/cleanup?target=all&days=30&max=5000&dryRun=true` | 合并运维入口：`target=rawdata\|blobs\|all`（默认 `all`），一次调用完成历史 RawData 清理与孤儿 blob 回收，返回按 `rawData` / `blobs` 分节；`dryRun` 默认 `true`；爬虫运行中 `409`；"引用集为空也照删"需两步确认（先取 428 的 `confirmToken`，再带回来执行） |
 | `POST /api/Monitor/raw-data/cleanup?days=30&max=5000&dryRun=true` | 只清历史 RawData（旧入口，保留兼容） |
 | `DELETE /api/Monitor/urls/{url}` | 删除单条结果 |
+| `POST /api/Monitor/api-responses/prune?days=30&max=&dryRun=true` | 裁剪接口索引：`max` 留空时按 `ApiIndexRetention:maxEntries` 的后端默认值（文件 5 万 / SQL 10 万）；`max=0` 显式表示不限 |
+| `POST /api/Monitor/api-responses/reindex?applyRetention=&days=&max=` | 从结果记录重重建索引，可顺带套用保留策略 |
+| `GET /api/Monitor/api-responses?q=&host=&limit=` | 检索已捕获接口（`q` 匹配接口地址、页面地址与响应体摘要） |
 | `GET/POST /api/config`、`POST /api/config/reset\|reload\|validate` | 配置读写 |
 
 错误分类口径统一在 `ErrorClassifier`：状态码 `0` → `Network`，`403/429` → `AntiBot`，`408/504` → `Timeout`，其余 `>=400` → `Http`，有错误消息 → `Parse`，都不是 → `Unknown`。MySQL/SQLite 用 `COUNT(*)` + `GROUP BY StatusCode` 下推聚合，Mongo 用聚合管道，文件后端遍历结果 JSON 现算。
+
+#### 接口索引的体积：为什么文件后端默认只留 5 万条
+
+接口索引（captured API）在两种后端里不是一个东西：SQL 后端把条目存在表里，多留只是多占磁盘；文件后端把**整份 `metadata/api_index.jsonl` 读进内存常驻**，一条大约 3.3KB 私有内存。实测（10 万条合成数据，240 字符摘要）：
+
+| 条数 | 首查（加载索引） | 常驻内存（`/status`） | 进程私有内存 | 已加载后检索 |
+| --- | --- | --- | --- | --- |
+| 10 万 | 4254ms | 235MB | 334MB | 159ms |
+| 5 万 | 1688ms | 133MB | 178MB | 65ms |
+
+所以默认上限按后端分开：`crawlerConfig:Storage:ApiIndexRetention:maxEntries` **不写**时，文件后端按 5 万、SQL 后端按 10 万；**写了的数字永远照用**（写 20 万就是 20 万，不会被悄悄压回去），`0` 表示不限。
+
+```json
+"apiIndexRetention": {
+  "enabled": false,
+  "retentionDays": 30,
+  "intervalHours": 24,
+  "initialDelayMinutes": 5,
+  "dryRun": true
+}
+```
+
+不写 `maxEntries` 就是用后端默认值；要显式控制就自己补上。手动裁剪与定时清理共用同一套默认值（`/api-responses/prune` 不传 `max` 时也按配置走，不会再默认成"不限"）。
+
+另外：整个索引的裁剪是一次性的内存峰值操作——10 万条裁剪时进程内存会从 235MB 冲到 382MB（`ToList` + 序列化缓冲），不要在内存本来就紧的机器上把上限调到几十万。
+
+存储连接在 Monitor **启动时**就会初始化一次（SQLite 的连接是懒打开的，之前只有 `/health` 会触发初始化，导致重启后第一个打统计/索引端点的请求拿到 `The connection is not open`）。`/health` 仍然每次幂等初始化一次，失败只记日志、不拦启动。
 
 ### 8.5 SignalR 事件
 

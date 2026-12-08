@@ -18,7 +18,7 @@ using Microsoft.Extensions.Logging;
 
 internal class Program
 {
-    private static void Main(string[] args)
+    private static async Task Main(string[] args)
     {
         // Windows 控制台默认走本地代码页（GBK），中文日志重定向到文件后全是乱码，
         // 启动体检这类关键提示就白打了，这里统一成 UTF-8。
@@ -91,6 +91,21 @@ internal class Program
         }
 
         capabilityLogger.LogInformation("能力自检完成，整体状态: {Status}", capabilityReport.Status);
+
+        // 存储初始化不能只挂在 /health 上：SQLite 的连接是懒打开的（要 InitializeAsync 才 OpenAsync），
+        // 第一个打到 /statistics、/api-responses 这类端点的请求会拿到 "The connection is not open"。
+        // 这里启动时先初始化一次；失败不拦启动（/health 会继续报不健康），但必须把原因写进日志。
+        try
+        {
+            await app.Services.GetRequiredService<IStorageProvider>().InitializeAsync();
+            capabilityLogger.LogInformation(
+                "存储已初始化：{Storage}",
+                app.Services.GetRequiredService<IStorageProvider>().GetType().Name);
+        }
+        catch (Exception ex)
+        {
+            capabilityLogger.LogError(ex, "存储初始化失败，统计与索引端点会不可用；/health 会继续暴露该状态");
+        }
 
         // Configure the HTTP request pipeline.
         if (!app.Environment.IsDevelopment())
@@ -192,7 +207,7 @@ internal class Program
         app.MapHub<CrawlerHub>("/crawlerHub");
         app.MapControllers();
 
-        app.Run();
+        await app.RunAsync();
 
         static void ConfigureCrawlerServices(IServiceCollection services, IConfiguration configuration)
         {
