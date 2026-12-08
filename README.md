@@ -1132,14 +1132,24 @@ docker run -d -p 8080:8080 \
         "intervalHours": 24,
         "initialDelayMinutes": 5,
         "dryRun": false,
-        "allowEmptyReferenceSet": false
+        "allowEmptyReferenceSet": true,
+        "allowUntil": "2026-12-09T02:00:00Z"
       }
     }
   }
 }
 ```
 
-`Storage:BlobGc` 里的 `allowEmptyReferenceSet` 是**定时任务**的配置项，只有改配置文件的人能开，所以仍是布尔值；HTTP 入口的同一个能力走的是"两步确认令牌"，两者不共用参数。别把定时任务的这个开关当默认打开——一旦打开，引用集读空时它会安静地清空 blobs 目录，而定时任务出问题不会有人当场看见。
+`Storage:BlobGc` 里的"空引用集也照删"是**定时任务**的配置项，判据不是单个布尔，而是"开关 + 截止时间"两把钥匙：`allowEmptyReferenceSet=true` 只是表明知道后果，必须同时给 `allowUntil`（ISO 8601，建议带 `Z`）才真正放行，且只在**当前时间早于这个时间点**时有效。
+
+- 到点即失效，不顺延、不自动续期；时间戳写错（非 ISO 8601）按不放行处理，不会退回"永久允许"。
+- 同一进程内同一个 `allowUntil` 只用一次：真用过之后再评估返回 `already-used`。进程重启会重置这一条（配置读的是磁盘上的同一个值），所以**时间窗才是真正的兜底**，别把 `allowUntil` 设成一年后。
+- 只有 `allowEmptyReferenceSet` 没有 `allowUntil` 的旧写法**现在会被拒绝**（日志明确写 `缺少 AllowUntil`），这是有意的行为变更。
+- 判定结果会写进日志，也会在 `maintenance/cleanup` 的 `blobs.scheduledAllowance` 里回显（`permitted` / `reason` / `until`），排查"为什么昨晚没删"不必翻日志猜。
+
+用完就把 `allowUntil` 改成过去的时间点，或者直接删掉这一行——不要留一个"未来某个时间"的窗口挂着。
+
+HTTP 入口的同一个能力走的是"两步确认令牌"，两者不共用参数，也不能互相替代。
 
 键名就是 `crawlerConfig`（大小写不敏感），存储字段是 `Storage.type` + `Storage.databaseConnection` / `Storage.fileSystemPath`，见 8.2。
 

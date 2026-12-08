@@ -66,6 +66,7 @@
     │   ├── Services
     │   │   ├── BlobGarbageCollectionResult.cs
     │   │   ├── BlobGarbageCollector.cs      # 离线 GC 未引用 blob
+    │   │   ├── BlobGcAllowanceGate.cs      # 空引用集放行：开关+截止时间，到点失效、单次
     │   │   ├── MaintenanceConfirmationStore.cs # 破坏性动作二次确认令牌（5 分钟 / 一次性 / 绑范围）
     │   │   ├── DomainConfigCache.cs
     │   │   ├── EncodingDetector.cs
@@ -199,7 +200,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 305 个测试
+    ├── CrawlerCore.Tests                     # 314 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -253,7 +254,7 @@ AdvancedParser.AttachApiResponses
 ### 后台托管服务
 
 ```
-BlobGcHostedService           # 未引用 blob 定期回收
+BlobGcHostedService           # 内容块定期回收：爬虫运行中跳过；空引用集放行需开关 + allowUntil 窗口
 ApiIndexRetentionHostedService # 索引定期清理：先 InitializeAsync，失败 10 分钟重试
 RawDataCleanupHostedService   # 历史原始字节清理：运行中跳过、默认 dryRun、单轮有上限
 ```
@@ -418,3 +419,12 @@ CrawlerMonitor
    - 顺带修: /api-responses/prune 的 max 由 int=0 改 int?，不传时按配置走（之前等于不限，配置从未生效）
    - 顺带修: Monitor 启动时初始化一次存储（SQLite 连接懒打开，之前只有 /health 会初始化，重启后首个统计/索引请求 500）
    - 单测: ApiIndexRetentionDefaultsTests 4 例（文件默认 / SQL 默认 / 显式照用 / 0 不限）
+16. **定时回收的放行窗口（替代永久布尔）**
+   - 文件: CrawlerCore/Services/BlobGcAllowanceGate.cs + CrawlerMonitor/Services/BlobGcHostedService.cs
+   - 配置: crawlerConfig:Storage:BlobGc（allowEmptyReferenceSet=true + allowUntil=ISO 8601 两把钥匙）
+   - 规则: 当前时间严格早于截止才放行；到点失效不顺延；时间戳非法按拒绝（fail closed）；同一进程内同一窗口只用一次
+   - 消耗条件: 允许 + 非 dryRun + 磁盘有块 + 引用集为空，四条同时成立才 MarkConsumed（常规一轮不白吃窗口）
+   - 可观测: 日志按 reason 区分（none/switch-off/until-missing/until-invalid/window-active/window-expired/already-used）；端点 blobs.scheduledAllowance 回显
+   - 实测: 过期拒绝且文件仍在 / 窗口内删除 1 个 64 字节 / 只有开关被拒 / 什么都没配被拒（旧配置只写开关不再放行）
+   - 单测: BlobGcAllowanceGateTests 9 例；总数 314
+   - 保留: CLI blob-gc --force 与 HTTP 两步确认令牌均不变
