@@ -135,7 +135,7 @@
     │   └── Models
     │       └── AntiBotDetectionResult.cs
     ├── CrawlerEntity                         # 纯数据契约（无实现）
-    │   ├── Configuration                  # AppCrawlerConfig / StorageConfig / AntiBotConfig /
+    │   ├── Configuration                  # AppCrawlerConfig / StorageConfig（含 ApiIndexRetentionDefaults）/ AntiBotConfig /
     │   │                                    # BlockBackoffConfig / PerformanceConfig / DownloadsConfig /
     │   │                                    # SeedsConfig / ProxyConfig 等 23 个配置类
     │   ├── Enums
@@ -181,6 +181,7 @@
     │   ├── Models
     │   │   └── ErrorViewModel.cs
     │   ├── Services
+    │   │   ├── ApiIndexRetentionConfigReader.cs   # 保留配置读取 + 后端分档默认上限
     │   │   ├── ApiIndexRetentionHostedService.cs  # 索引定时清理（失败 10 分钟重试）
     │   │   ├── BlobGcHostedService.cs
     │   │   ├── CapabilityProbe.cs            # 启动能力自检
@@ -198,7 +199,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 300 个测试
+    ├── CrawlerCore.Tests                     # 305 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -409,3 +410,11 @@ CrawlerMonitor
    - 安全: 引用集为空默认拒绝；allowEmptyReferenceSet 需两步确认（先 428 取令牌，5 分钟 / 一次性 / 绑 target，重放与换 target 均 400）；旧端点与 CLI blob-gc 不变
    - 实测: 2 记录 + 1 孤儿 blob → dry-run orphan=1；保护拒绝后文件仍在；带令牌后 deleted=1 / 28 字节，重放 400，换 target 400
    - 单测: MaintenanceConfirmationStoreTests 7 例（成功/重放/范围不符/过期/空与未知/超上限淘汰/签发清过期）
+
+15. **接口索引条数上限按后端分档**
+   - 文件: CrawlerEntity/Configuration/ApiIndexRetentionDefaults.cs + CrawlerMonitor/Services/ApiIndexRetentionConfigReader.cs
+   - 规则: 未显式配置时文件后端 5 万、SQL 后端 10 万；显式写下的数字永远照用；0 表示不限
+   - 依据: 文件后端把整份 api_index.jsonl 读进内存常驻，约 3.3KB/条（10 万条 = 常驻 235MB / 私有 334MB / 首查 4.2s；5 万条 = 133MB / 178MB / 1.7s）
+   - 顺带修: /api-responses/prune 的 max 由 int=0 改 int?，不传时按配置走（之前等于不限，配置从未生效）
+   - 顺带修: Monitor 启动时初始化一次存储（SQLite 连接懒打开，之前只有 /health 会初始化，重启后首个统计/索引请求 500）
+   - 单测: ApiIndexRetentionDefaultsTests 4 例（文件默认 / SQL 默认 / 显式照用 / 0 不限）
