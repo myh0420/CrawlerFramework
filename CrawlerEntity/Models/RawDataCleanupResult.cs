@@ -15,8 +15,14 @@ namespace CrawlerFramework.CrawlerEntity.Models;
 public sealed class RawDataCleanupResult
 {
     /// <summary>
-    /// Gets or sets 扫描的记录（文件后端的 JSON 文件数 / SQL 后端含 RawData 的行数）.
+    /// Gets or sets 扫过的记录总数（文件后端的 JSON 文件数 / SQL 后端的 CrawlResults 行数），
+    /// 与时间条件和条数上限都无关.
     /// </summary>
+    /// <remarks>
+    /// 三个后端必须是同一个口径：<c>Scanned - Eligible</c> 的差值代表"本来就没有 RawData 的记录"
+    /// （二进制页、`includeRawData=false` 期间写入的文本页）。如果这里改成只数带 RawData 的，
+    /// 与 <see cref="Eligible"/> 的差值就恒为 0，运维看不出"数据没开原始字节"和"已经清完了"的区别.
+    /// </remarks>
     public long Scanned { get; set; }
 
     /// <summary>

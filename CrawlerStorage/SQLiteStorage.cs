@@ -710,7 +710,8 @@ using Microsoft.Extensions.Logging.Abstractions;
                     }
                 }
 
-                result.Scanned = await this.CountAsync("SELECT COUNT(*) FROM CrawlResults WHERE RawData IS NOT NULL").ConfigureAwait(false);
+                // 口径与文件后端一致：全部记录数，不加 RawData 条件（否则与 Eligible 的差值恒为 0）
+                result.Scanned = await this.CountAsync("SELECT COUNT(*) FROM CrawlResults").ConfigureAwait(false);
 
                 if (options.DryRun || result.Selected == 0)
                 {

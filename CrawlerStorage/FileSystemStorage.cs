@@ -356,6 +356,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
         var result = new RawDataCleanupResult { DryRun = options.DryRun };
         var cutoffUtc = options.CutoffUtc?.ToUniversalTime();
         var files = Directory.GetFiles(this.contentDirectory, "*.json", SearchOption.AllDirectories);
+        // Scanned 与时间/条数无关，就是"扫过多少条记录"：与 Eligible 的差值表示本来就没有 RawData
         result.Scanned = files.LongLength;
 
         var candidates = new List<(string File, DateTime DownloadedAt, long Bytes)>();

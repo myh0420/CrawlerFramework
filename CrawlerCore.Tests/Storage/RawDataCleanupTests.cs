@@ -199,6 +199,56 @@ public sealed class RawDataCleanupTests
         }
     }
 
+    [Fact]
+    public async Task FileBackend_ScannedCountsRecordsWithoutRawData()
+    {
+        // Scanned 的口径是"扫过多少条记录"，不是"有多少条带 RawData"。
+        // 差值必须能把"没有原始字节"和"已经清干净"区分开，否则看板读不出真实状态。
+        var root = NewTempDirectory();
+        try
+        {
+            var storage = new FileSystemStorage(root, null);
+            var withoutRawData = BuildResult("https://example.com/no-raw", Old);
+            withoutRawData.DownloadResult.RawData = null;
+            await storage.SaveAsync(BuildResult("https://example.com/with-raw", Old));
+            await storage.SaveAsync(withoutRawData);
+
+            var result = await storage.ClearRawDataAsync(new RawDataCleanupOptions { DryRun = true });
+
+            Assert.Equal(2, result.Scanned);
+            Assert.Equal(1, result.Eligible);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task SqliteBackend_ScannedCountsRowsWithoutRawData()
+    {
+        var databasePath = Path.Combine(Path.GetTempPath(), $"crawler-rawdata-{Guid.NewGuid():N}.db");
+        var storage = new SQLiteStorage(databasePath, null);
+        await storage.InitializeAsync();
+        try
+        {
+            var withoutRawData = BuildResult("https://example.com/no-raw", Old);
+            withoutRawData.DownloadResult.RawData = null;
+            await storage.SaveAsync(BuildResult("https://example.com/with-raw", Old));
+            await storage.SaveAsync(withoutRawData);
+
+            var result = await storage.ClearRawDataAsync(new RawDataCleanupOptions { DryRun = true });
+
+            Assert.Equal(2, result.Scanned);
+            Assert.Equal(1, result.Eligible);
+        }
+        finally
+        {
+            storage.Dispose();
+            TryDelete(databasePath);
+        }
+    }
+
     private static byte[]? ReadRawDataSync(string databasePath, string url)
     {
         using var connection = new SQLiteConnection($"Data Source={databasePath};Version=3;");

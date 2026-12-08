@@ -833,9 +833,10 @@ using Microsoft.Extensions.Logging.Abstractions;
                 }
 
                 using (var scannedCommand = new MySqlCommand(
-                    "SELECT COUNT(*) FROM CrawlResults WHERE RawData IS NOT NULL",
+                    "SELECT COUNT(*) FROM CrawlResults",
                     this.connection))
                 {
+                    // 口径与文件后端一致：全部记录数，不加 RawData 条件
                     result.Scanned = Convert.ToInt64(await scannedCommand.ExecuteScalarAsync(cancellationToken) ?? 0, CultureInfo.InvariantCulture);
                 }
 
