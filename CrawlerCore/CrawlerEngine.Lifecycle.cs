@@ -77,6 +77,10 @@ public partial class CrawlerEngine
                 this.startTime = DateTime.UtcNow;
                 this.CurrentStatus = CrawlerStatus.Running;
 
+                // 去重是"单轮"语义：上一轮登记过的指纹不能带到这一轮，
+                // 否则同一个站点第二次跑会整站被判成重复、正文全空
+                this.duplicateTracker.Reset();
+
                 // 初始化组件必须先于写状态：存储未初始化时连接尚未打开，
                 // 先写状态会得到 "Connection must be valid and open"（MySQL 实测）
                 await this.InitializeComponentsAsync();

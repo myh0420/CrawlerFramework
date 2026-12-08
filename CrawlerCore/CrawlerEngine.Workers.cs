@@ -265,6 +265,12 @@ public partial class CrawlerEngine
                 return;
             }
 
+            // 内容去重：在解析之后、存储之前做。放在这里是因为它要的是"这一页的内容指纹"，
+// 而指纹只有下载完成后才存在；放在存储里做则要为每个后端各写一遍哈希查询。
+            // 去重开关在 DataCleaningSettings 上，只有运行级配置（currentConfig）带这项，
+            // 请求级配置是基类 CrawlConfiguration，拿不到清洗设置。
+            this.ApplyContentDeduplication(parseResult, downloadResult, this.currentConfig);
+
             // 存储阶段
             var storageStartTime = Stopwatch.GetTimestamp();
             await this.StoreResultAsync(parseResult, request, downloadResult);
@@ -285,7 +291,9 @@ public partial class CrawlerEngine
                 try
                 {
                     var domain = new Uri(request.Url).Host;
-                    var contentLength = downloadResult.Content?.Length ?? 0;
+                    // 用 ContentLength（字节）而不是 Content.Length（字符）：去重会把 Content 清空，
+// 按字符串长度统计会让"抓到了但判成重复"的页在指标里凭空变成 0 字节
+                    var contentLength = downloadResult.ContentLength;
                     var statusCode = downloadResult.StatusCode;
 
                     this.metrics.RecordUrlProcessed(
@@ -737,6 +745,64 @@ public partial class CrawlerEngine
         {
             this.logger.LogDebug(ex, "Failed to report domain success for {Url}", url);
         }
+    }
+
+    /// <summary>
+    /// 按内容指纹做单轮去重：重复页保留元数据，正文与原始字节清空.
+    /// </summary>
+    /// <param name="parseResult">解析结果，重复时清空正文并标记来源.</param>
+    /// <param name="downloadResult">下载结果，重复时清空内容与 blobs 引用.</param>
+    /// <param name="config">本次运行的配置.</param>
+    /// <remarks>
+    /// <para>三条门槛缺一不可：</para>
+    /// <list type="bullet">
+    /// <item>开关打开（<c>DataProcessing:removeDuplicateContent</c>，默认 true）；</item>
+    /// <item>有内容指纹（文本页现在恒有，二进制页也有，但会因下一条被排除）；</item>
+    /// <item>正文长度达到 <c>MinDuplicateChars</c>，避免错误页、跳转页这种天然同构的短页面互相抵消。</item>
+    /// </list>
+    /// <para>只清文本：<c>Content</c> 为空的记录（图片/PDF）正文只在 blobs 里，清引用等于丢文件。</para>
+    /// <para>清的是"库里那一份"，不是"下载到的那一份"——下载、解析、提取链接都照常完成，
+    /// 所以去重不会让后续页面的发现链断掉，省的是存储而不是流量。这一点必须说清，否则容易
+    /// 被当成"去重能省带宽"。</para>
+    /// </remarks>
+    private void ApplyContentDeduplication(ParseResult parseResult, DownloadResult downloadResult, AdvancedCrawlConfiguration? config)
+    {
+        if (config == null || !config.DataCleaningSettings.RemoveDuplicateContent)
+        {
+            return;
+        }
+
+        if (string.IsNullOrEmpty(downloadResult.Content))
+        {
+            return;
+        }
+
+        var minChars = Math.Max(0, config.DataCleaningSettings.MinDuplicateChars);
+        if (downloadResult.Content.Length < minChars)
+        {
+            return;
+        }
+
+        if (!this.duplicateTracker.TryRegister(downloadResult.ContentSha256, downloadResult.Url ?? string.Empty, out var originalUrl))
+        {
+            return;
+        }
+
+        // 只把"落在库里的那一份"去掉，URL/状态码/标题/长度/指纹全部保留，
+        // 否则这条记录会变成一条看不出任何信息的空壳
+        downloadResult.Content = string.Empty;
+        downloadResult.RawData = [];
+        downloadResult.ContentFile = string.Empty;
+        parseResult.TextContent = string.Empty;
+
+        parseResult.ExtractedData ??= [];
+        parseResult.ExtractedData["duplicateOf"] = originalUrl ?? string.Empty;
+
+        this.logger.LogInformation(
+            "Duplicate content skipped: {Url} has the same fingerprint as {OriginalUrl} ({Bytes} bytes)",
+            downloadResult.Url,
+            originalUrl,
+            downloadResult.ContentLength);
     }
 
     /// <summary>

@@ -68,6 +68,23 @@ public sealed class MarkdownExporterTests : IDisposable
     }
 
     /// <summary>
+    /// 去重后的记录正文是空的：必须写明"与谁相同"，否则读者会以为抓取失败.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task Export_MarksDuplicateRecordWithOriginalUrl()
+    {
+        var file = Path.Combine(this.tempDir, "dup.md");
+        var result = Result("https://a.test/dup", "重复页", string.Empty);
+        result.ParseResult!.ExtractedData!["duplicateOf"] = "https://a.test/original";
+
+        await this.exporter.ExportAsync(new[] { result }, file);
+
+        var text = await File.ReadAllTextAsync(file);
+        Assert.Contains("重复内容：与 `https://a.test/original` 相同", text, StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// 长正文只保留预览，不能把整页塞进文档.
     /// </summary>
     /// <returns>异步任务.</returns>

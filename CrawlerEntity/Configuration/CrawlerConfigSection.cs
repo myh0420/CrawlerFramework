@@ -127,6 +127,7 @@ namespace  CrawlerFramework.CrawlerEntity.Configuration
                 DataCleaningSettings = new DataCleaningSettings
                 {
                     RemoveDuplicateContent = this.DataProcessing.RemoveDuplicateContent,
+                    MinDuplicateChars = this.DataProcessing.MinDuplicateChars,
                     RemoveScriptsAndStyles = this.DataProcessing.RemoveScriptsAndStyles,
                     NormalizeText = this.DataProcessing.NormalizeText,
                     MinContentLength = this.DataProcessing.MinContentLength,

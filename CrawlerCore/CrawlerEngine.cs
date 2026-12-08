@@ -8,6 +8,7 @@ using System.IO;
 using System.Diagnostics;
 using System.Threading.Tasks;
 using CrawlerCore.AntiBot;
+using CrawlerCore.Dedup;
 using CrawlerCore.ErrorHandling;
 using CrawlerCore.Metrics;
 using CrawlerCore.Plugins;
@@ -57,6 +58,11 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
     /// 自适应阈值调整的灵敏度因子（0.1-1.0）.
     /// </summary>
     private const double AdaptationSensitivity = 0.3;
+
+    /// <summary>
+    /// 单次运行内的内容去重登记表（指纹 → 首个 URL）.
+    /// </summary>
+    private readonly ContentDuplicateTracker duplicateTracker = new();
 
     /// <summary>
     /// 任务调度器，负责管理爬取请求队列和优先级.

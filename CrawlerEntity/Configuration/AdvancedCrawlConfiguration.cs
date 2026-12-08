@@ -181,7 +181,21 @@ public class DataCleaningSettings
     /// <summary>
     /// 是否移除重复内容
     /// </summary>
+    /// <remarks>
+    /// 语义是"同一轮抓取里内容指纹相同的页只保留一份正文"：后面的页仍然入库（URL、状态码、标题、
+    /// 指纹都在），只把正文与原始字节清空，并在 <c>ExtractedData.duplicateOf</c> 里记下首个 URL。
+    /// 不删除记录，是为了让"这个地址确实抓到过、内容与谁相同"可回溯。
+    /// </remarks>
     public bool RemoveDuplicateContent { get; set; } = true;
+
+    /// <summary>
+    /// 参与去重的最小正文字符数（默认 256）
+    /// </summary>
+    /// <remarks>
+    /// 太短的页面（错误页、跳转页、只有几个词的模板页）天然容易撞指纹，
+    /// 把它们判成重复会掩盖真实的抓取问题，所以低于这个长度一律不参与去重。
+    /// </remarks>
+    public int MinDuplicateChars { get; set; } = 256;
     /// <summary>
     /// 是否移除脚本和样式
     /// </summary>

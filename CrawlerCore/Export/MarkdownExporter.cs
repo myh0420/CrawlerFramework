@@ -149,6 +149,13 @@ namespace CrawlerFramework.CrawlerCore.Export
                 builder.Append(CultureInfo.InvariantCulture, $"- 处理时间：{result.ProcessedAt:yyyy-MM-dd HH:mm:ss} UTC\n");
             }
 
+            // 去重后的记录正文是空的：不写这一行，读者会以为抓取失败
+            var duplicateOf = ReadDuplicateOf(result);
+            if (!string.IsNullOrWhiteSpace(duplicateOf))
+            {
+                builder.Append(CultureInfo.InvariantCulture, $"- 重复内容：与 `{EscapeInline(duplicateOf!)}` 相同，正文未重复存储\n");
+            }
+
             if (result.ParseResult?.Links is { Count: > 0 } links)
             {
                 builder.Append(CultureInfo.InvariantCulture, $"- 出链数：{links.Count}\n");
@@ -203,6 +210,27 @@ namespace CrawlerFramework.CrawlerCore.Export
 
                 builder.Append('\n');
             }
+        }
+
+        /// <summary>
+        /// 从解析结果里读出"重复内容来源"的 URL，没有则返回 null.
+        /// </summary>
+        /// <param name="result">爬取结果.</param>
+        /// <returns>首个持有相同内容的 URL；不是重复页时为空.</returns>
+        private static string? ReadDuplicateOf(CrawlResult result)
+        {
+            var extracted = result.ParseResult?.ExtractedData;
+            if (extracted == null || !extracted.TryGetValue("duplicateOf", out var raw) || raw == null)
+            {
+                return null;
+            }
+
+            return raw switch
+            {
+                string text => text,
+                JValue value => value.Value<string>(),
+                _ => null,
+            };
         }
 
         /// <summary>
