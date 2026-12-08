@@ -168,6 +168,72 @@ public sealed class FileSystemStorageTests : IAsyncLifetime
         Assert.Empty(snapshot.Errors);
     }
 
+    [Fact]
+    public async Task SaveAsync_LeavesNoTempFileBehind()
+    {
+        await this.storage.SaveAsync(BuildResult("https://example.com/atomic"));
+        await this.storage.SaveUrlStateAsync(new UrlState
+        {
+            Url = "https://example.com/atomic",
+            DiscoveredAt = DateTime.UtcNow,
+        });
+        await this.storage.SaveStatisticsAsync(new CrawlStatistics());
+
+        Assert.Empty(FindTempFiles());
+        Assert.Equal(1, CountContentFiles());
+    }
+
+    [Fact]
+    public async Task SaveAsync_WhenTargetCannotBeReplaced_KeepsOldContentAndCleansTemp()
+    {
+        var url = "https://example.com/locked";
+        await this.storage.SaveAsync(BuildResult(url));
+
+        var contentFile = Directory.GetFiles(Path.Combine(this.root, "content"), "*.json").Single();
+        var original = await File.ReadAllTextAsync(contentFile);
+
+        // 把目标文件按住不放（只允许读），改名覆盖必然失败：模拟"替换这一步失败"
+        using var hold = new FileStream(contentFile, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+        // Windows 在目标被独占打开时抛 UnauthorizedAccessException，其它情况抛 IOException，两种都算替换失败
+        var failure = await Assert.ThrowsAnyAsync<Exception>(() => this.storage.SaveAsync(BuildResult(url)));
+        Assert.True(failure is IOException or UnauthorizedAccessException, $"unexpected: {failure.GetType().Name}");
+
+        Assert.Equal(original, await File.ReadAllTextAsync(contentFile));
+        Assert.Empty(FindTempFiles());
+    }
+
+    [Fact]
+    public async Task InitializeAsync_RemovesStaleTempFilesButKeepsRecords()
+    {
+        var url = "https://example.com/kept";
+        await this.storage.SaveAsync(BuildResult(url));
+
+        // 模拟上次进程被杀：内容写在临时文件里，还没改名
+        var contentDir = Path.Combine(this.root, "content");
+        var metadataDir = Path.Combine(this.root, "metadata");
+        await File.WriteAllTextAsync(Path.Combine(contentDir, "half-written.json.999.deadbeef.tmp"), "{ half");
+        await File.WriteAllTextAsync(Path.Combine(metadataDir, "statistics.json.999.deadbeef.tmp"), "{ half");
+
+        await this.storage.InitializeAsync();
+
+        Assert.Empty(FindTempFiles());
+        Assert.Equal(1, CountContentFiles());
+
+        var restored = await this.storage.GetByUrlAsync(url);
+        Assert.NotNull(restored);
+    }
+
+    private List<string> FindTempFiles()
+    {
+        if (!Directory.Exists(this.root))
+        {
+            return [];
+        }
+
+        return Directory.GetFiles(this.root, "*.tmp", SearchOption.AllDirectories).ToList();
+    }
+
     private int CountContentFiles()
     {
         var dir = Path.Combine(this.root, "content");
