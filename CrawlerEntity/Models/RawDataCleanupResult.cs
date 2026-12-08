@@ -15,6 +15,20 @@ namespace CrawlerFramework.CrawlerEntity.Models;
 public sealed class RawDataCleanupResult
 {
     /// <summary>
+    /// 明细最多回报多少条记录地址：够定位"动了哪些"，又不会把几十万条塞进一个 HTTP 响应.
+    /// </summary>
+    public const int MaxAffectedUrls = 20;
+
+    /// <summary>
+    /// Gets or sets 本次动到的记录地址明细（最多 <see cref="MaxAffectedUrls"/> 条，按处理时间从旧到新）.
+    /// </summary>
+    /// <remarks>
+    /// <para>dry-run 时这里给的是"预计会动到哪些"，用于先看范围再决定执行；真正执行时是"实际动到的"。</para>
+    /// <para>只放明细，不放全量：总条数以 <see cref="Cleared"/>（dry-run 时用 <see cref="Selected"/>）为准，
+    /// 两者对不上就说明被截断了。没有明细的清理动作无法审计——出了坏记录只能靠人猜是哪几条被改过。</para>
+    /// </remarks>
+    public IReadOnlyList<string> AffectedUrls { get; set; } = Array.Empty<string>();
+    /// <summary>
     /// Gets or sets 扫过的记录总数（文件后端的 JSON 文件数 / SQL 后端的 CrawlResults 行数），
     /// 与时间条件和条数上限都无关.
     /// </summary>

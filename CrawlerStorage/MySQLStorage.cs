@@ -840,6 +840,9 @@ using Microsoft.Extensions.Logging.Abstractions;
                     result.Scanned = Convert.ToInt64(await scannedCommand.ExecuteScalarAsync(cancellationToken) ?? 0, CultureInfo.InvariantCulture);
                 }
 
+                // 明细：与 update 相同的筛选与排序，只多一个 LIMIT；dry-run 也照查
+                result.AffectedUrls = await this.LoadAffectedUrlsAsync(cutoff, options.MaxRecords, cancellationToken).ConfigureAwait(false);
+
                 if (options.DryRun || result.Selected == 0)
                 {
                     return result;
@@ -890,6 +893,38 @@ using Microsoft.Extensions.Logging.Abstractions;
                     result.EstimatedBytesFreed,
                     result.DryRun);
             }
+        }
+
+        /// <summary>
+        /// 取本次会被清理的记录地址明细（最多 <see cref="RawDataCleanupResult.MaxAffectedUrls"/> 条）.
+        /// </summary>
+        /// <param name="cutoff">时间上限.</param>
+        /// <param name="maxRecords">条数上限；小于等于 0 表示不限.</param>
+        /// <param name="cancellationToken">取消令牌.</param>
+        /// <returns>地址明细.</returns>
+        private async Task<IReadOnlyList<string>> LoadAffectedUrlsAsync(
+            DateTime? cutoff,
+            int maxRecords,
+            CancellationToken cancellationToken)
+        {
+            var detailLimit = Math.Min(maxRecords > 0 ? maxRecords : RawDataCleanupResult.MaxAffectedUrls, RawDataCleanupResult.MaxAffectedUrls);
+            using var command = new MySqlCommand(
+                @"SELECT Url FROM CrawlResults
+                  WHERE RawData IS NOT NULL AND (@Cutoff IS NULL OR ProcessedAt < @Cutoff)
+                  ORDER BY ProcessedAt ASC
+                  LIMIT @DetailLimit",
+                this.connection);
+            command.Parameters.AddWithValue("@Cutoff", (object?)cutoff ?? DBNull.Value);
+            command.Parameters.AddWithValue("@DetailLimit", detailLimit);
+
+            var urls = new List<string>();
+            using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                urls.Add(reader.GetString(0));
+            }
+
+            return urls;
         }
 
         /// <summary>

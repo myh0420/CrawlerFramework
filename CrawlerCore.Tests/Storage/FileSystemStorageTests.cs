@@ -260,6 +260,67 @@ public sealed class FileSystemStorageTests : IAsyncLifetime
         Assert.NotNull(restored);
     }
 
+    [Fact]
+    public async Task ClearRawDataAsync_ReturnsAffectedUrlsAndLeavesOthersAlone()
+    {
+        var old1 = BuildResult("https://example.com/old1");
+        var old2 = BuildResult("https://example.com/old2");
+        var fresh = BuildResult("https://example.com/fresh");
+        old1.ProcessedAt = DateTime.UtcNow.AddDays(-10);
+        old2.ProcessedAt = DateTime.UtcNow.AddDays(-9);
+        fresh.ProcessedAt = DateTime.UtcNow;
+        await this.storage.BatchSaveAsync([old1, old2, fresh]);
+
+        var result = await this.storage.ClearRawDataAsync(new RawDataCleanupOptions
+        {
+            CutoffUtc = DateTime.UtcNow.AddDays(-5),
+            DryRun = false,
+        });
+
+        Assert.Equal(3, result.Scanned);
+        Assert.Equal(2, result.Eligible);
+        Assert.Equal(2, result.Cleared);
+        Assert.Equal(["https://example.com/old1", "https://example.com/old2"], result.AffectedUrls);
+
+        // 明细要和磁盘一致：被点名的两条 RawData 已空，没被点名的那条原样保留
+        // 注意读回来是空数组而不是 null：JSON 里字段被 NullValueHandling 忽略，反序列化补成空数组
+        Assert.True((await this.storage.GetByUrlAsync("https://example.com/old1"))!.DownloadResult.RawData is null or { Length: 0 });
+        Assert.True((await this.storage.GetByUrlAsync("https://example.com/old2"))!.DownloadResult.RawData is null or { Length: 0 });
+        Assert.NotEmpty((await this.storage.GetByUrlAsync("https://example.com/fresh"))!.DownloadResult.RawData);
+    }
+
+    [Fact]
+    public async Task ClearRawDataAsync_DryRun_ListsWouldBeAffectedWithoutTouching()
+    {
+        await this.storage.SaveAsync(BuildResult("https://example.com/dry"));
+
+        var result = await this.storage.ClearRawDataAsync(new RawDataCleanupOptions { DryRun = true });
+
+        Assert.Equal(0, result.Cleared);
+        Assert.Equal(["https://example.com/dry"], result.AffectedUrls);
+        Assert.NotNull((await this.storage.GetByUrlAsync("https://example.com/dry"))!.DownloadResult.RawData);
+    }
+
+    [Fact]
+    public async Task ClearRawDataAsync_AffectedUrlsAreCappedButClearedCountIsNot()
+    {
+        var total = RawDataCleanupResult.MaxAffectedUrls + 5;
+        var results = Enumerable.Range(0, total)
+            .Select(i =>
+            {
+                var r = BuildResult($"https://example.com/cap{i}");
+                r.ProcessedAt = DateTime.UtcNow.AddMinutes(-i);
+                return r;
+            })
+            .ToList();
+        await this.storage.BatchSaveAsync(results);
+
+        var result = await this.storage.ClearRawDataAsync(new RawDataCleanupOptions { DryRun = false });
+
+        Assert.Equal(total, result.Cleared);
+        Assert.Equal(RawDataCleanupResult.MaxAffectedUrls, result.AffectedUrls.Count);
+    }
+
     private List<string> FindTempFiles()
     {
         if (!Directory.Exists(this.root))

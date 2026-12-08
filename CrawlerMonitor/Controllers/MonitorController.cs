@@ -484,6 +484,10 @@ public class MonitorController : ControllerBase
                 estimatedBytesFreed = result.EstimatedBytesFreed,
                 failures = result.Failures,
                 elapsedMs = result.ElapsedMilliseconds,
+
+                // 明细最多 20 条：够定位"动了哪些"，总数仍看 cleared
+                affectedUrls = result.AffectedUrls,
+                affectedUrlsTruncated = result.AffectedUrls.Count < (result.DryRun ? result.Selected : result.Cleared),
             });
         }
         catch (Exception ex)
@@ -622,6 +626,8 @@ public class MonitorController : ControllerBase
                         estimatedBytesFreed = result.EstimatedBytesFreed,
                         failures = result.Failures,
                         elapsedMs = result.ElapsedMilliseconds,
+                        affectedUrls = result.AffectedUrls,
+                        affectedUrlsTruncated = result.AffectedUrls.Count < (result.DryRun ? result.Selected : result.Cleared),
                     };
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)

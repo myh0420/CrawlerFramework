@@ -432,7 +432,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
         // Scanned 与时间/条数无关，就是"扫过多少条记录"：与 Eligible 的差值表示本来就没有 RawData
         result.Scanned = files.LongLength;
 
-        var candidates = new List<(string File, DateTime DownloadedAt, long Bytes)>();
+        var candidates = new List<(string File, string Url, DateTime DownloadedAt, long Bytes)>();
 
         // 扫描阶段是纯读，可以并发：2 万条串行要 10 秒，4 路并发降到 3 秒左右（实测见 15.25）。
         // 重写阶段则不能靠并发救——瓶颈是"覆盖已存在的文件"那一步的元数据开销，4 路实测没有收益.
@@ -458,7 +458,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
                         return;
                     }
 
-                    var entry = (file, content.DownloadedAt, Base64ByteLength(rawData));
+                    var entry = (file, content.Url, content.DownloadedAt, Base64ByteLength(rawData));
                     lock (candidateLock)
                     {
                         candidates.Add(entry);
@@ -488,11 +488,18 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
             : candidates.OrderBy(c => c.DownloadedAt).ToList();
         result.Selected = selected.Count;
 
+        // 明细只留前 N 条（按处理时间从旧到新，和选中的顺序一致）：总条数看 Cleared / Selected
+        var affected = new List<string>(Math.Min(selected.Count, RawDataCleanupResult.MaxAffectedUrls));
+
         if (options.DryRun)
         {
             foreach (var candidate in selected)
             {
                 result.EstimatedBytesFreed += candidate.Bytes;
+                if (affected.Count < RawDataCleanupResult.MaxAffectedUrls)
+                {
+                    affected.Add(candidate.Url);
+                }
             }
         }
         else
@@ -518,12 +525,15 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
 
                     content.Content.RawData = null;
                     var rewritten = JsonConvert.SerializeObject(content, this.jsonSettings);
-                    var tempPath = candidate.File + ".tmp";
-                    await File.WriteAllTextAsync(tempPath, rewritten, cancellationToken).ConfigureAwait(false);
-                    File.Move(tempPath, candidate.File, overwrite: true);
+                    // 与记录写入同一套原子写：临时名带进程号与 GUID，不会和并发的保存踩同一个 .tmp
+                    await WriteAtomicAsync(candidate.File, rewritten, cancellationToken).ConfigureAwait(false);
 
                     result.Cleared++;
                     result.EstimatedBytesFreed += candidate.Bytes;
+                    if (affected.Count < RawDataCleanupResult.MaxAffectedUrls)
+                    {
+                        affected.Add(candidate.Url);
+                    }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -535,6 +545,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
 
         stopwatch.Stop();
         result.ElapsedMilliseconds = stopwatch.ElapsedMilliseconds;
+        result.AffectedUrls = affected;
 
         this.logger.LogInformation(
             "Raw data cleanup on file storage: scanned {Scanned}, eligible {Eligible}, selected {Selected}, cleared {Cleared}, ~{Bytes} bytes, dryRun={DryRun}, failures {Failures}",
