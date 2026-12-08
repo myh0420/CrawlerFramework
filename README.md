@@ -798,7 +798,20 @@ curl -X POST "http://127.0.0.1:5219/api/Monitor/maintenance/cleanup?target=all&d
 curl -X POST "http://127.0.0.1:5219/api/Monitor/maintenance/cleanup?target=all&days=30&max=5000&dryRun=false"
 ```
 
-`target` 可取 `all` / `rawdata` / `blobs`，返回体按 `rawData`、`blobs` 分节，某一段失败不影响另一段。运行中这个端点和其他清理端点一样返回 `409`。`blobs` 段自带"引用集为空"保护：默认返回错误和提示，确认连的是对的库之后才加 `allowEmptyReferenceSet=true`——这个参数等于在 HTTP 上开了一个"引用集为空也照删"的开关，**不要**把它写进脚本的默认调用里。旧的 `POST /api/Monitor/raw-data/cleanup` 与 `blob-gc` 命令都还在，没有迁移压力。
+`target` 可取 `all` / `rawdata` / `blobs`，返回体按 `rawData`、`blobs` 分节，某一段失败不影响另一段。运行中这个端点和其他清理端点一样返回 `409`。
+
+`blobs` 段自带"引用集为空"保护：默认返回错误和提示。要强制清空（换过后端、记录已清空后想彻底清盘）时需要走**两步确认**，`allowEmptyReferenceSet=true` 单独带上是删不掉的：
+
+```bash
+# 第一步：不带 confirmToken 调用，返回 428 + 一次性令牌（5 分钟有效），不会删任何东西
+curl -X POST "http://127.0.0.1:5219/api/Monitor/maintenance/cleanup?target=blobs&dryRun=false&allowEmptyReferenceSet=true"
+# {"confirmationRequired":true,"confirmToken":"55c0e670…","expiresInSeconds":300,"target":"blobs",...}
+
+# 第二步：同一个 target，带上令牌，才真正执行
+curl -X POST "http://127.0.0.1:5219/api/Monitor/maintenance/cleanup?target=blobs&dryRun=false&allowEmptyReferenceSet=true&confirmToken=55c0e670…"
+```
+
+令牌三个约束：**一次性**（用过即废，重放返回 400）、**绑 target**（换目标返回 400，且该令牌同时作废）、**5 分钟过期**；只存在进程内存里，重启即全部失效。之所以不用布尔参数，是因为它会被写进脚本、被复制粘贴、被按钮直接带上——那样等于没有闸。旧的 `POST /api/Monitor/raw-data/cleanup` 与 `blob-gc` 命令都还在，没有迁移压力。
 
 正文读取带**空闲超时**（`Timeout`，默认 30 秒无新字节即失败并保留分片）。`ResponseHeadersRead` 模式下 `HttpClient.Timeout` 只约束到响应头，卡住的正文靠这个机制兜底，否则连接会一直占着并发名额。
 
@@ -998,7 +1011,7 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `POST /api/Export/urls?format=csv&domain=&limit=1000` | 导出 json/csv/xlsx；`domain` 留空导出最近记录；临时目录用完即删 |
 | `POST /api/Monitor/control/start\|stop` | 启动/停止 |
 | `POST /api/Monitor/control/add-seeds` | 追加种子 URL |
-| `POST /api/Monitor/maintenance/cleanup?target=all&days=30&max=5000&dryRun=true` | 合并运维入口：`target=rawdata\|blobs\|all`（默认 `all`），一次调用完成历史 RawData 清理与孤儿 blob 回收，返回按 `rawData` / `blobs` 分节；`dryRun` 默认 `true`；爬虫运行中 `409`；`blobs` 段遇"引用集为空"需显式 `allowEmptyReferenceSet=true` |
+| `POST /api/Monitor/maintenance/cleanup?target=all&days=30&max=5000&dryRun=true` | 合并运维入口：`target=rawdata\|blobs\|all`（默认 `all`），一次调用完成历史 RawData 清理与孤儿 blob 回收，返回按 `rawData` / `blobs` 分节；`dryRun` 默认 `true`；爬虫运行中 `409`；"引用集为空也照删"需两步确认（先取 428 的 `confirmToken`，再带回来执行） |
 | `POST /api/Monitor/raw-data/cleanup?days=30&max=5000&dryRun=true` | 只清历史 RawData（旧入口，保留兼容） |
 | `DELETE /api/Monitor/urls/{url}` | 删除单条结果 |
 | `GET/POST /api/config`、`POST /api/config/reset\|reload\|validate` | 配置读写 |
@@ -1095,6 +1108,8 @@ docker run -d -p 8080:8080 \
   }
 }
 ```
+
+`Storage:BlobGc` 里的 `allowEmptyReferenceSet` 是**定时任务**的配置项，只有改配置文件的人能开，所以仍是布尔值；HTTP 入口的同一个能力走的是"两步确认令牌"，两者不共用参数。别把定时任务的这个开关当默认打开——一旦打开，引用集读空时它会安静地清空 blobs 目录，而定时任务出问题不会有人当场看见。
 
 键名就是 `crawlerConfig`（大小写不敏感），存储字段是 `Storage.type` + `Storage.databaseConnection` / `Storage.fileSystemPath`，见 8.2。
 

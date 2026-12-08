@@ -66,6 +66,7 @@
     │   ├── Services
     │   │   ├── BlobGarbageCollectionResult.cs
     │   │   ├── BlobGarbageCollector.cs      # 离线 GC 未引用 blob
+    │   │   ├── MaintenanceConfirmationStore.cs # 破坏性动作二次确认令牌（5 分钟 / 一次性 / 绑范围）
     │   │   ├── DomainConfigCache.cs
     │   │   ├── EncodingDetector.cs
     │   │   ├── SimpleDomainDelayManager.cs  # 每域名限速 + 封禁退避计时
@@ -197,7 +198,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 290 个测试
+    ├── CrawlerCore.Tests                     # 300 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -272,9 +273,13 @@ IRawDataMaintenance.ClearRawDataAsync(options)
 ### 合并运维入口（maintenance/cleanup）
 
 ```
-MonitorController.RunMaintenanceCleanup(target, days, max, dryRun, allowEmptyReferenceSet)
+MonitorController.RunMaintenanceCleanup(target, days, max, dryRun, allowEmptyReferenceSet, confirmToken)
 ├── target 解析: all（默认）/ rawdata / blobs；非法值 400
 ├── 运行中 → 409（两件事都会碰正在写入的记录或内容块）
+├── 二次确认（allowEmptyReferenceSet && !dryRun 才要）
+│   ├── 无 confirmToken → 428 + 令牌（MaintenanceConfirmationStore.Issue(scope)，5 分钟）
+│   ├── 令牌无效/已用/过期/换 target → 400（范围不符也烧掉令牌）
+│   └── 通过 → 继续；dryRun=true 不需要令牌
 ├── rawData 段
 │   ├── IStorageProvider 不是 IRawDataMaintenance → supported=false + hint
 │   └── ClearRawDataAsync(CutoffUtc=now-days, MaxRecords, DryRun)
@@ -398,8 +403,9 @@ CrawlerMonitor
    - 不做: 跨运行去重、相似度判重、blob 回收、删记录
 
 14. **合并运维入口（RawData 清理 + 孤儿 blob 回收）**
-   - 文件: CrawlerMonitor/Controllers/MonitorController.cs（RunMaintenanceCleanup）
-   - 端点: POST /api/Monitor/maintenance/cleanup?target=all|rawdata|blobs&days=&max=&dryRun=&allowEmptyReferenceSet=
+   - 文件: CrawlerMonitor/Controllers/MonitorController.cs（RunMaintenanceCleanup）+ CrawlerCore/Services/MaintenanceConfirmationStore.cs
+   - 端点: POST /api/Monitor/maintenance/cleanup?target=all|rawdata|blobs&days=&max=&dryRun=&allowEmptyReferenceSet=&confirmToken=
    - 功能: 一次调用两个动作，返回 rawData / blobs 两节；dryRun 默认 true；运行中 409；单节失败不阻断另一节
-   - 安全: 引用集为空默认拒绝（error + hint），需显式 allowEmptyReferenceSet=true；旧端点与 CLI blob-gc 不变
-   - 实测: 2 记录 + 1 孤儿 blob → dry-run orphan=1；保护拒绝后文件仍在；allow 后 cleared=1 / deleted=1 / Html 长度不变
+   - 安全: 引用集为空默认拒绝；allowEmptyReferenceSet 需两步确认（先 428 取令牌，5 分钟 / 一次性 / 绑 target，重放与换 target 均 400）；旧端点与 CLI blob-gc 不变
+   - 实测: 2 记录 + 1 孤儿 blob → dry-run orphan=1；保护拒绝后文件仍在；带令牌后 deleted=1 / 28 字节，重放 400，换 target 400
+   - 单测: MaintenanceConfirmationStoreTests 7 例（成功/重放/范围不符/过期/空与未知/超上限淘汰/签发清过期）
