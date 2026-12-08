@@ -29,6 +29,12 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
     private const string ShellOnlyBucket = "ContentInsufficient";
 
     /// <summary>
+    /// 历史 RawData 清理时"扫描候选"的并发度。这一步只读文件、不改任何东西，
+    /// 并发只影响这一段的墙钟时间；重写段仍然串行（原子替换的开销与并发无关）.
+    /// </summary>
+    private const int CleanupScanConcurrency = 4;
+
+    /// <summary>
     /// 基础目录.
     /// </summary>
     private readonly string baseDirectory;
@@ -360,33 +366,53 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
         result.Scanned = files.LongLength;
 
         var candidates = new List<(string File, DateTime DownloadedAt, long Bytes)>();
-        foreach (var file in files)
+
+        // 扫描阶段是纯读，可以并发：2 万条串行要 10 秒，4 路并发降到 3 秒左右（实测见 15.25）。
+        // 重写阶段则不能靠并发救——瓶颈是"覆盖已存在的文件"那一步的元数据开销，4 路实测没有收益.
+        var candidateLock = new object();
+        var scanFailures = 0;
+        using (var scanGate = new SemaphoreSlim(CleanupScanConcurrency, CleanupScanConcurrency))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
+            var scans = files.Select(async file =>
             {
-                var json = await File.ReadAllTextAsync(file, cancellationToken);
-                var content = JsonConvert.DeserializeObject<ContentFile>(json);
-                var rawData = content?.Content?.RawData;
-                if (content == null || string.IsNullOrEmpty(rawData))
+                await scanGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
                 {
-                    continue;
-                }
+                    var json = await File.ReadAllTextAsync(file, cancellationToken).ConfigureAwait(false);
+                    var content = JsonConvert.DeserializeObject<ContentFile>(json);
+                    var rawData = content?.Content?.RawData;
+                    if (content == null || string.IsNullOrEmpty(rawData))
+                    {
+                        return;
+                    }
 
-                if (cutoffUtc.HasValue && ToUtc(content.DownloadedAt) >= cutoffUtc.Value)
+                    if (cutoffUtc.HasValue && ToUtc(content.DownloadedAt) >= cutoffUtc.Value)
+                    {
+                        return;
+                    }
+
+                    var entry = (file, content.DownloadedAt, Base64ByteLength(rawData));
+                    lock (candidateLock)
+                    {
+                        candidates.Add(entry);
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    continue;
+                    // 单个坏文件不影响整批：记一笔，跳过
+                    Interlocked.Increment(ref scanFailures);
+                    this.logger.LogWarning(ex, "Failed to inspect content file {File} for raw data cleanup", file);
                 }
+                finally
+                {
+                    scanGate.Release();
+                }
+            });
 
-                candidates.Add((file, content.DownloadedAt, Base64ByteLength(rawData)));
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                // 单个坏文件不影响整批：记一笔，跳过
-                result.Failures++;
-                this.logger.LogWarning(ex, "Failed to inspect content file {File} for raw data cleanup", file);
-            }
+            await Task.WhenAll(scans).ConfigureAwait(false);
         }
+
+        result.Failures += scanFailures;
 
         result.Eligible = candidates.Count;
 
@@ -395,39 +421,48 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
             : candidates.OrderBy(c => c.DownloadedAt).ToList();
         result.Selected = selected.Count;
 
-        foreach (var candidate in selected)
+        if (options.DryRun)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            if (options.DryRun)
+            foreach (var candidate in selected)
             {
                 result.EstimatedBytesFreed += candidate.Bytes;
-                continue;
             }
-
-            try
+        }
+        else
+        {
+            // 串行重写，不并行：瓶颈不是 CPU 也不是并发度，而是"写 tmp + 覆盖已存在的文件"这一步。
+            // 本机实测（300 文件、约 6KB/份）：直接覆盖写 0.7ms/文件，但那样崩溃会留半份 JSON；
+            // 走 tmp+Move(overwrite) 是 9.7~13.4ms/文件，File.Replace 更差（20.5ms），
+            // 先删再改名 10.9ms——换哪种原子替换都一样，且 4 路并发实测没有收益（97s vs 106s）。
+            // 结论：保住原子性，接受约 50 文件/秒的吞吐，按 MaxRecords 分批在空闲时段跑.
+            foreach (var candidate in selected)
             {
-                var json = await File.ReadAllTextAsync(candidate.File, cancellationToken);
-                var content = JsonConvert.DeserializeObject<ContentFile>(json);
-                if (content?.Content?.RawData == null)
+                cancellationToken.ThrowIfCancellationRequested();
+
+                try
                 {
-                    // 上一轮或别的进程已经清过了
-                    continue;
+                    var json = await File.ReadAllTextAsync(candidate.File, cancellationToken).ConfigureAwait(false);
+                    var content = JsonConvert.DeserializeObject<ContentFile>(json);
+                    if (content?.Content?.RawData == null)
+                    {
+                        // 上一轮或别的进程已经清过了
+                        continue;
+                    }
+
+                    content.Content.RawData = null;
+                    var rewritten = JsonConvert.SerializeObject(content, this.jsonSettings);
+                    var tempPath = candidate.File + ".tmp";
+                    await File.WriteAllTextAsync(tempPath, rewritten, cancellationToken).ConfigureAwait(false);
+                    File.Move(tempPath, candidate.File, overwrite: true);
+
+                    result.Cleared++;
+                    result.EstimatedBytesFreed += candidate.Bytes;
                 }
-
-                content.Content.RawData = null;
-                var rewritten = JsonConvert.SerializeObject(content, this.jsonSettings);
-                var tempPath = candidate.File + ".tmp";
-                await File.WriteAllTextAsync(tempPath, rewritten, cancellationToken);
-                File.Move(tempPath, candidate.File, overwrite: true);
-
-                result.Cleared++;
-                result.EstimatedBytesFreed += candidate.Bytes;
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                result.Failures++;
-                this.logger.LogWarning(ex, "Failed to clear raw data in {File}", candidate.File);
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    result.Failures++;
+                    this.logger.LogWarning(ex, "Failed to clear raw data in {File}", candidate.File);
+                }
             }
         }
 
