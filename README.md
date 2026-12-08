@@ -227,7 +227,7 @@ var advancedConfig = new AdvancedCrawlConfiguration
     // 数据清洗
     DataCleaningSettings = new DataCleaningSettings
     {
-        RemoveDuplicateContent = true,
+        RemoveDuplicateContent = true,   // 单轮内同指纹的第二份只留元数据（minDuplicateChars 默认 256）
         RemoveScriptsAndStyles = true,
         NormalizeText = true,
         MinContentLength = 100
