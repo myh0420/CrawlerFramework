@@ -771,14 +771,30 @@ MySQL / SQLite 新增了 `ContentFile`、`ContentSha256`、`ContentLength`、`Is
 
 `ContentSha256` 与"存不存原始字节"无关：文本页抓完就对读到的字节算一次 SHA-256（无头兜底对渲染后的 HTML 按 UTF-8 算），所以关掉 `includeRawData` 也照样有指纹。`IsTruncated=true` 时它只覆盖前 `maxContentBytes`，是记录级指纹而非远端资源指纹；同一页面走直连和走渲染兜底得到的值不同，不要跨路径比对。导出 Markdown 时每条记录会带一行 `内容 SHA256`。
 
-去重（`crawlerConfig:DataProcessing:RemoveDuplicateContent`，默认 true）在解析完成、落库之前完成：同一轮抓取里第二次出现的 `ContentSha256` 不再重复保存正文，`Content`/`RawData`/`ContentFile`/`TextContent` 清空，`ExtractedData["duplicateOf"]` 写首份 URL，记录本身（URL、状态码、标题、长度、指纹）全部保留。两条门槛防止误杀：没有 `ContentSha256` 的不参与，`Content` 少于 `MinDuplicateChars`（默认 256）字符的不参与——错误页和跳转页天然同构，不加下限会互相抵消把正文全清掉。只有 `Content` 被复制进 JSON 的记录才去重，正文只存在于 blobs 的二进制不动。指纹表在每次 `/start` 时清空，**不跨运行去重**。
+去重（`crawlerConfig:DataProcessing:RemoveDuplicateContent`，默认 true）在解析完成、落库之前完成：同一轮抓取里第二次出现的 `ContentSha256` 不再重复保存正文，`Content`/`RawData`/`ContentFile`/`TextContent` 清空，`ExtractedData["duplicateOf"]` 写首份 URL，记录本身（URL、状态码、标题、长度、指纹）全部保留。两条门槛防止误杀：没有 `ContentSha256` 的不参与，`Content` 少于该站点生效的 `minDuplicateChars`（默认 256）字符的不参与——错误页和跳转页天然同构，不加下限会互相抵消把正文全清掉。只有 `Content` 被复制进 JSON 的记录才去重，正文只存在于 blobs 的二进制不动。指纹表在每次 `/start` 时清空，**不跨运行去重**。
+
+默认所有站点共用一张指纹表（`dedupScope: "global"`）。同步转载、多语言镜像、共用模板的站点之间会互相"吃掉"正文，这种情况改成按站点分表，或用 `dedupHostRules` 单独给某站换参数：
 
 ```json
 "DataProcessing": {
   "removeDuplicateContent": true,
-  "minDuplicateChars": 256
+  "minDuplicateChars": 256,
+  "dedupScope": "host",
+  "dedupHostRules": [
+    { "host": "news.example.com", "minDuplicateChars": 2000 },
+    { "host": "*.example.com", "scope": "global" },
+    { "host": "skip.test", "enabled": false }
+  ]
 }
 ```
+
+规则按列表顺序匹配，第一条命中生效；未填的字段继承全局值。`host` 写 `example.com` 或 `*.example.com` 都同时匹配根域与子域，没法只要根域。`scope` / 枚举值写错不会拦启动，而是在启动时打一条警告并按 `global` 处理——别指望拼错还能生效，也别担心它把整轮抓取搞挂。
+
+有个反直觉的地方：`enabled: false` 的站点**既不参与判定、也不进指纹表**，所以它不会让后面的站点被判重复。想"某站内容不参与、但也不要影响别人"，这就是当前行为，无需额外配置。
+
+运行态可以直接看哪个站点吃掉了多少条：`GET /api/Monitor/status` 返回 `dedup: { total, fingerprints, byGroup }`。`byGroup` 的键在 `global` 范围下固定是 `*`，`host` 范围下是主机名；这些计数随 `/start` 归零，不属于存储统计，不要在 `/statistics` 里找。
+
+判重命中且有站点规则参与时，记录里额外写 `ExtractedData["duplicateRule"]`（命中的 `host`），用于回溯"是哪条规则把它清掉的"。
 
 **注意**：删记录不会删 blob 文件（内容寻址下同一个文件可能被多条记录引用）。需要清理时用 `blob-gc` 按"库里已无引用的路径"离线删除，不要按单条记录删。
 

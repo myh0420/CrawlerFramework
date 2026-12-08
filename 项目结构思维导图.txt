@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 327 个测试
+    ├── CrawlerCore.Tests                     # 341 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -466,3 +466,12 @@ CrawlerMonitor
    - 实测: 3 条记录（10/9 天前 + 当天）dry-run 列 [old-a, old-b] 且 cleared=0；执行后 cleared=2、两条 RawData 长度 0、当天那条仍为 8、无 tmp 残留；再调 maintenance/cleanup 得 eligible 0 + affectedUrls []
    - 坑: 清空后读回的 RawData 是空数组而不是 null（缺失字段被反序列化补成 byte[0]），断言用 is null or { Length: 0 }
    - 单测: 3 例（明细准确且不动其它 / dry-run 只列不动 / 明细封顶但 Cleared 不封顶），总数 327
+21. **去重按站点可配 + 按站点计数**
+   - 配置: DataProcessing.dedupScope（global 默认 / host）、dedupHostRules [{ host, enabled?, minDuplicateChars?, scope? }]
+   - 解析: CrawlerCore/Dedup/DedupPolicyResolver.cs —— 列表顺序第一条命中，未填字段继承全局；host 写 example.com 或 *.example.com 都含子域；scope 写错只警告并按 global
+   - 登记键: host 范围下为 "host\n指纹"（仍是一张表，Reset 一次清空），命中规则的重复页多写 ExtractedData["duplicateRule"]
+   - 反直觉: enabled=false 的站点不进指纹表，因此也不会让后续站点被判重复
+   - 诊断: GET /api/Monitor/status 增 dedup { total, fingerprints, byGroup }；放 status 不放 statistics（本轮计数 ≠ 存储统计）
+   - 实测: global 2 页 → total 1 / byGroup {"*":1}，第二页 contentLen 0；host 2 页 → total 0 / fingerprints 2；全局 999999 + 规则 localhost:1 → 仅 localhost 判重且写 duplicateRule=localhost；规则 localhost:enabled=false → 两页都保留、fingerprints 1
+   - 坑: URL 状态会跳过已抓地址（查询串归一），E2E 每轮必须换新路径，否则"没抓"会被误读成"去重没生效"
+   - 单测: 12 例（解析器 8 / 引擎级 4）+ 配置映射 2 例，总数 341
