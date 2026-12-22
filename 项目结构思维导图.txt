@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 343 个测试
+    ├── CrawlerCore.Tests                     # 351 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -487,3 +487,16 @@ CrawlerMonitor
    - 坑: 夹具里旧记录 DownloadedAt 完全相同，"从最旧开始"在并列时表现为任意顺序（夹具缺陷，非排序 bug）；单测用 AddMinutes(i) 拉开时间
    - 边界: 不改 MaxRecords 默认 5000；不做自动追赶；SQLite/MySQL 的 Remaining 只有单测覆盖、无真实库 E2E
    - 单测: 2 例（截断后 remaining=7 再清完归零 / dry-run 下 remaining=Eligible），总数 343
+23. **维护任务状态进 /status（maintenance 段）**
+   - 问题: 三个定时维护任务跑完只写一行日志，"昨晚跑了吗 / 跑成没跑成 / 还欠多少 / 下次什么时候"只能 grep 日志
+   - 文件: CrawlerCore/Maintenance/MaintenanceRunStatus.cs（不可变 record）、MaintenanceStatusRegistry.cs（单例 + 一把锁 + 写替换读复制）、MaintenanceOutcomes.cs（字符串常量）、三个 HostedService、MonitorController、Program.cs
+   - 字段: task / enabled / unsupported / lastRunAt / outcome / skipReason / error / counters / nextRunAt；时间用 DateTimeOffset.UtcNow（序列化 +00:00）
+   - outcome: ok / skipped / failed / blocked / disabled / unsupported —— blocked（保护性拒绝，重试无用）与 failed（真故障）必须分开；disabled（人的选择）与 unsupported（后端不支持）同理
+   - 同源: RunOnceAsync 从 bool 改成 (Outcome, Detail, RetrySoon, Counters)，nextRunAt 与 Task.Delay 用同一个 delay，避免"/status 说 10 分钟、实际等 24 小时"
+   - 不落盘: 重启后 lastRunAt=null（重启前的"上次"不是本进程干的，与 statistics.json 快照口径错误同类）
+   - 实测: rawDataCleanup ok + counters{scanned 6, eligible 6, selected 3, cleared 3, remaining 3, bytes 1536, elapsedMs 296} 且 nextRunAt=lastRunAt+24h；blobGc / apiIndexRetention = disabled 且运行字段全 null；MaxRecords=0 二轮 remaining 3→0 证计数逐轮刷新；blobGc 开启 → ok{total 1, referenced 1, orphans 0}；换空库 → blocked（原文报"存储里没有任何 ContentFile 引用…"）且文件未被删
+   - 坑: Invoke-RestMethod 会把 ISO 串自动转 DateTime，ConvertTo-Json 再吐回来变成 +08:00，看着像服务端按本地时区输出；核对要用 Invoke-WebRequest 取原始 Content
+   - 未覆盖: skipped（需爬虫运行中且到窗口）、failed/unsupported（需制造异常 / MongoDB 夹具），写入路径与已验路径共用同一组分支
+   - 顺带核掉: CrawlerFramework.dgml 的 10 处 D:\Work 绝对路径不在仓库里（.gitignore:7 忽略 *.dgml，6879f50 已移出跟踪），无需清洗
+   - 顺带发现（未修）: 配置写 "maxEntries": null 会让整个 Monitor 启动失败（int 绑定空字符串），不是回退默认值
+   - 单测: 8 例（未登记空状态 / 不支持清旧运行信息 / 运行中关掉保留上次清 nextRunAt / skipped 不改 enabled / counters 与 nextRunAt / failed 与 blocked 不混 / 快照隔离 / 多任务互不影响），总数 351

@@ -1059,7 +1059,7 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | 方法与路径 | 说明 |
 |---|---|
 | `GET /health` | 健康检查：`200` + `{status, storage, crawler, uptimeSeconds}`，存储初始化失败返回 `503`；不查 COUNT，可安全高频探活 |
-| `GET /api/Monitor/status` | 运行状态、已处理总数、进程内存、线程数 |
+| `GET /api/Monitor/status` | 运行状态、已处理总数、进程内存、线程数；另带 `dedup`（本轮去重计数）与 `maintenance`（三个定时维护任务的上次/下次/结果，见 8.4） |
 | `GET /api/Monitor/statistics?domain=` | 总数、最近 10 条（不传 domain 时取全库最近）、内存占用 |
 | `GET /api/Monitor/urls?page=1&pageSize=50` | 真分页：`offset/limit` 下推到存储，返回 `total` 与 `totalPages`；`pageSize` 限制 1–500 |
 | `GET /api/Monitor/errors/statistics` | 错误总数与分类计数、错误率 |
@@ -1077,6 +1077,47 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `GET/POST /api/config`、`POST /api/config/reset\|reload\|validate` | 配置读写 |
 
 错误分类口径统一在 `ErrorClassifier`：状态码 `0` → `Network`，`403/429` → `AntiBot`，`408/504` → `Timeout`，其余 `>=400` → `Http`，有错误消息 → `Parse`，都不是 → `Unknown`。MySQL/SQLite 用 `COUNT(*)` + `GROUP BY StatusCode` 下推聚合，Mongo 用聚合管道，文件后端遍历结果 JSON 现算。
+
+#### 维护任务状态：`/status` 的 `maintenance` 段
+
+三个定时维护任务（`rawDataCleanup` / `blobGc` / `apiIndexRetention`）跑完只往日志写一行。要回答"昨晚到底跑了吗、跑成没跑成、还欠多少、下次什么时候"，以前只能 grep 日志。现在一次 `GET /api/Monitor/status` 就够：
+
+```json
+"maintenance": {
+  "rawDataCleanup": {
+    "task": "rawDataCleanup", "enabled": true, "unsupported": null,
+    "lastRunAt": "2026-12-22T11:05:25.4709043+00:00",
+    "outcome": "ok", "skipReason": null, "error": null,
+    "counters": { "scanned": 6, "eligible": 6, "selected": 3, "cleared": 3,
+                  "failures": 0, "remaining": 3, "estimatedBytesFreed": 1536, "elapsedMs": 296 },
+    "nextRunAt": "2026-12-23T11:05:25.4703872+00:00"
+  },
+  "blobGc": { "task": "blobGc", "enabled": false, "outcome": "disabled",
+              "lastRunAt": null, "nextRunAt": null, "counters": null, "unsupported": null,
+              "skipReason": null, "error": null },
+  "apiIndexRetention": { "task": "apiIndexRetention", "enabled": false, "outcome": "disabled",
+                         "lastRunAt": null, "nextRunAt": null, "counters": null, "unsupported": null,
+                         "skipReason": null, "error": null }
+}
+```
+
+`outcome` 的六个取值各有各的下一步动作：
+
+| 取值 | 含义 | 该做什么 |
+|---|---|---|
+| `ok` | 正常完成，看 `counters` | 若 `counters.remaining > 0`，是单轮上限截断，`remaining` 就是还欠多少 |
+| `skipped` | 本轮让路（`skipReason=crawlerBusy`） | 不用管，下个周期会跑；`enabled` 仍为 `true` |
+| `failed` | 真故障（异常） | 看 `error` 与日志堆栈，下一轮会按 10 分钟重试 |
+| `blocked` | 保护性拒绝（如引用集为空/残缺） | 重试没用；要么修引用集，要么按 `blobGc` 的两步确认放行 |
+| `disabled` | 配置里没开 | 要跑就改配置，`Enabled=false` 是默认值 |
+| `unsupported` | 当前存储后端不支持该任务 | 换后端；`unsupported` 字段写着后端类型名 |
+
+几条口径：
+
+- **进程内状态，不落盘**：重启后 `lastRunAt` 回到 `null`。重启前的"上次运行"不是本进程干的，报出来等于把上一版结论当成本版事实（与 `statistics.json` 那类"快照当查询结果"是同一类错误）。要留痕看日志。
+- **`nextRunAt` 与实际排程同源**：它就是循环里用来 `Task.Delay` 的那个 `delay` 加上当前时间，所以失败重试（10 分钟）与正常间隔（`IntervalHours`）不会各算一套、慢慢漂开。
+- **计数与日志同源**：`counters` 就是这一轮返回值的字段，字段名与日志里的一致，对照着看不会出现两个数。
+- `dryRun` 下 `cleared`/`deleted` 恒为 0，要看"预计会动多少"读 `selected`/`orphans`。
 
 #### 接口索引的体积：为什么文件后端默认只留 5 万条
 
@@ -1100,6 +1141,8 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 ```
 
 不写 `maxEntries` 就是用后端默认值；要显式控制就自己补上。手动裁剪与定时清理共用同一套默认值（`/api-responses/prune` 不传 `max` 时也按配置走，不会再默认成"不限"）。
+
+**注意：用"不写这个键"来表达默认值，不要写成 `"maxEntries": null`。** 它是 `int`，JSON 的 `null` 经配置提供程序会变成空字符串，绑定抛 `InvalidOperationException`，**整个 Monitor 直接启动失败**（`Hosting failed to start`），不是"回退到默认值"。这是已知的坑，还没修。
 
 另外：整个索引的裁剪是一次性的内存峰值操作——10 万条裁剪时进程内存会从 235MB 冲到 382MB（`ToList` + 序列化缓冲），不要在内存本来就紧的机器上把上限调到几十万。
 
