@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 341 个测试
+    ├── CrawlerCore.Tests                     # 343 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -475,3 +475,15 @@ CrawlerMonitor
    - 实测: global 2 页 → total 1 / byGroup {"*":1}，第二页 contentLen 0；host 2 页 → total 0 / fingerprints 2；全局 999999 + 规则 localhost:1 → 仅 localhost 判重且写 duplicateRule=localhost；规则 localhost:enabled=false → 两页都保留、fingerprints 1
    - 坑: URL 状态会跳过已抓地址（查询串归一），E2E 每轮必须换新路径，否则"没抓"会被误读成"去重没生效"
    - 单测: 12 例（解析器 8 / 引擎级 4）+ 配置映射 2 例，总数 341
+22. **RawData 清理的积压可见性（remaining）**
+   - 问题: 单轮受 MaxRecords 截断后只报"清理 5000 条（符合条件 100000，选中 5000）"，要人相减才知道欠 95000 条、按 24h 一轮 19 天——"保留 30 天"实际从未生效，且无警告
+   - 字段: RawDataCleanupResult.Remaining = max(0, Eligible - Cleared)；不再多查一次库（同条件同批，差值精确；清理期间有 409 闸门挡并发写；多一次 COUNT 就是多一次全表扫）
+   - 语义: dry-run 下 Cleared=0，故 Remaining=Eligible（"全都还在"），不是特例
+   - 赋值: 文件后端在 Stopwatch 停止后紧跟；SQLite/MySQL 放在 finally，dry-run 与正常路径共用一处计算；三后端日志模板均加 remaining
+   - 端点: /api/Monitor/raw-data/cleanup 与 maintenance/cleanup 的 rawData 段回显 remaining
+   - 警告: RawDataCleanupHostedService 在 Remaining>0 时 LogWarning —— 有上限走"落后 N 条 / 约需再跑 R 轮（约 D 天）/ 调大 MaxRecords 或缩短 IntervalHours"；无上限走"剩余多为失败条目（坏文件、锁冲突）"
+   - 不做追赶循环（实测）: 2000 条夹具，max=0 一次跑完 35.8s；max=5 跑 40 轮（清 200 条）55.0s，外推 400 轮约 550s、扫描量 400×2000 对 2000
+   - 实测: 13 条记录（12 旧 + 1 当天，retention 5 天，max 5）→ 日志"清理 5 条（符合条件 12，选中 5，失败 0，剩余 7）"+ 警告"落后 7 条…约需再跑 2 轮"；dry-run 接口 remaining=7；max=0 再跑 cleared 7 / remaining 0，磁盘只剩当天那条
+   - 坑: 夹具里旧记录 DownloadedAt 完全相同，"从最旧开始"在并列时表现为任意顺序（夹具缺陷，非排序 bug）；单测用 AddMinutes(i) 拉开时间
+   - 边界: 不改 MaxRecords 默认 5000；不做自动追赶；SQLite/MySQL 的 Remaining 只有单测覆盖、无真实库 E2E
+   - 单测: 2 例（截断后 remaining=7 再清完归零 / dry-run 下 remaining=Eligible），总数 343
