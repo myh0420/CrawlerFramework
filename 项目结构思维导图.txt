@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 409 个测试
+    ├── CrawlerCore.Tests                     # 415 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -560,3 +560,18 @@ CrawlerMonitor
    - 实测（/api/monitor/status）: 默认态 rawDataCleanup/blobGc 均 enabled=False outcome=disabled，note 分别点名 RetentionDays=30/MaxRecords=5000 不生效与孤儿块只增不减，启动各一条 [Warning]；开启+dryRun（initialDelay=0，等 26s）rawDataCleanup outcome=ok scanned=0 selected=0 cleared=0，blobGc outcome=ok total=4 orphans=4 deleted=0 recordsScanned=0，note 同时报 dryRun 不删与"allowEmptyReferenceSet=true 但没给 allowUntil 等于没放行"
    - 边界: 默认部署一次启动共 3 条这类 Warning（有意为之）；"已用过一次窗口"不进 note，只看当轮 already-used 日志；不阻断、/health 仍 200
    - 单测: 7 例（RawData 关闭/dryRun、BlobGc 关闭/dryRun、放行缺时间戳、窗口过期、健康态返回 null），总数 409
+31. **三个破坏性入口统一二次确认（dryRun=false 都要令牌）**
+   - 问题: 只有 maintenance/cleanup 的 allowEmptyReferenceSet 要 428 + 令牌，raw-data/cleanup 与 api-responses/prune 的 dryRun=false 一步就真删；同一份脚本里两种风格，人会以为后两个也受保护
+   - 文件: CrawlerCore/Services/MaintenanceConfirmScopes.cs（新增，三个 scope 构造器 + NormalizeDays/NormalizeMax）、CrawlerMonitor/Controllers/MonitorController.cs（EnforceDestructiveConfirmation，三处调用）、CrawlerCore/Services/MaintenanceConfirmationStore.cs（不匹配文案改为"绑对象与规模"）、CrawlerCore.Tests/Services/MaintenanceConfirmScopesTests.cs
+   - 口径: scope 编码"删什么 + 删多少"（raw-data:cleanup:days=30:max=5000 / api-index:prune:... / maintenance:cleanup:<target>:days:..:max=..:allowEmpty=x）；days<1→30、max<=0→all；dryRun=true 免令牌；store 未注册返回 500 不放行；不匹配的令牌同时作废
+   - 实测（SQLite 5360）: raw-data 428 scope=raw-data:cleanup:days=30:max=3 → 改 max=10 得 400 → 同令牌再试 400 → 参数一致 200 cleared=3 remaining=7 affectedUrls=[old01,old02,old03] bytes=600；prune 428→改 max 400→一致 200 removed=10 库内剩 2；maintenance target=rawdata 428 / 换 blobs 400 / 一致 200 rawData.cleared=2 remaining=5；blobs+allowEmpty 428→200 deletedBlobs=4；all&dryRun=true 200 免令牌
+   - 实测（MySQL 5362）: 同一套脚本读数与 SQLite 完全一致（cleared=3/remaining=7/bytes=600），证明闸在控制器层、与后端无关
+   - 边界: 属行为变更（旧脚本第一步会收到 428，已写进 README 与端点表）；令牌仍是进程内存、重启失效、多实例不共享；不防有权限的攻击者，只防误触与复用
+   - 单测: 6 例（同 target 改 days/max 即不同 scope、max 0 与 -1 同 scope、days<1 归一、target=rawdata 不收 allowEmpty），总数 415
+32. **SQLite / MySQL 的 affectedUrls / remaining 用真库验过**
+   - 问题: 这两个字段此前只有内存库单测，真后端从未跑过；SQL 方言（LIMIT 写法、SUM(LENGTH()) 的 NULL）恰好是单测盖不住的
+   - 夹具: CrawlResults 13 条（10 条 30 天前带 RawData，长度 100..1000；1 条老但 RawData IS NULL；2 条新）、ApiResponseIndex 12 条；MySQL 用 mysqld --initialize-insecure 另起 3399 独立实例（root 空密码），不碰本机 MYSQL8 服务
+   - 实测（两端一致）: days=30&max=3&dryRun=false → scanned=13 eligible=10 selected=3 cleared=3 remaining=7 bytes=600 affectedUrls=最旧三条；紧接 dryRun=true → eligible=7 selected=3 bytes=1500 affectedUrls=old04..06
+   - 实测（截断与收尾）: 各再灌 25 条后 max=30&dryRun=true → selected=30 remaining=32(MySQL)/30(SQLite) affectedUrls 20 条 truncated=true；max=0&dryRun=false → remaining=0，两库都只剩 2 条新记录的 RawData（38 条记录 / 2 条非空）；prune max=2 → removed=10 库内剩 2
+   - 结论: 未发现 bug，代码零改动；顺带记录 MySQL 冷启动建表约 1~2 分钟、期间端口不监听（日志已打 healthy），列为待办，不在本轮修
+   - 边界: 未覆盖 MongoDB（不支持 IRawDataMaintenance，端点直接 supported:false）；夹具脚本随临时目录删除，重跑需按表结构重建

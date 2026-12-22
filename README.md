@@ -855,6 +855,24 @@ curl -X POST "http://127.0.0.1:5219/api/Monitor/maintenance/cleanup?target=all&d
 - `remaining > 0` 时 `RawDataCleanupHostedService` 打警告并分两支：设了上限 → "落后 N 条，本轮被上限 M 截断，按当前间隔约需再跑 R 轮（约 D 天）"，并提示把 `crawlerConfig:Storage:RawDataCleanup:MaxRecords` 调大（`<= 0` 表示不限）或缩短 `IntervalHours`；没设上限 → 剩余多半是**失败条目**（坏文件、锁冲突），不会把人往"调大上限"上引。
 - **不做"多轮追赶循环"**：每轮都要全量重扫，成本随轮数线性翻倍。2000 条记录实测：`max=0` 一次跑完 35.8s；`max=5` 跑 40 轮（只清 200 条）55.0s，外推 400 轮约 550s、扫描量 400 倍。想快就调大上限，别指望循环。
 
+**两个 SQL 后端用真库验过（不是只有单测）。** 同一份夹具（13 条：10 条 30 天前的带 `RawData`、1 条老但无 `RawData`、2 条新的；索引 12 条）在 SQLite 与 MySQL 8.0 上跑出完全一致的读数：
+
+| 调用 | `scanned` | `eligible` | `selected` | `cleared` | `remaining` | `estimatedBytesFreed` | `affectedUrls` |
+|---|---|---|---|---|---|---|---|
+| `days=30&max=3&dryRun=false` | 13 | 10 | 3 | 3 | 7 | 600 | 3 条，正好是最旧的 old01/02/03 |
+| 紧接着 `days=30&max=3&dryRun=true` | 13 | 7 | 3 | 0 | 7 | 1500 | 3 条（old04/05/06） |
+
+再灌 25 条（MySQL 合计 38 条 / `eligible=32`；SQLite 因前一轮已清 5 条，`eligible=30`）验证截断与兜底：
+
+| 调用 | `selected` | `cleared` | `remaining` | `affectedUrls` | `affectedUrlsTruncated` |
+|---|---|---|---|---|---|
+| MySQL `max=30&dryRun=true` | 30 | 0 | 32 | 20 条（bulk01…bulk20） | `true` |
+| MySQL `max=0&dryRun=false` | 32 | 32 | 0 | 20 条 | `true` |
+| SQLite `max=30&dryRun=true` | 30 | 0 | 30 | 20 条（bulk01…bulk20） | `true` |
+| SQLite `max=0&dryRun=false` | 30 | 30 | 0 | 20 条 | `true` |
+
+`max=0` 收尾后两个库里都只剩那 2 条新记录的 `RawData`（38 条记录 / 2 条非空），`remaining=0` 与"真的清完了"对得上；明细恒定不超过 20 条，`Truncated` 如实为 `true`。
+
 `blobs` 段自带"引用集不可信"保护：**为空**（换过后端、记录已清空）或**残缺**（有记录读不出来）都会返回错误和提示，默认不删任何文件。响应里带 `reason`（`Empty` / `PartialRead`）、`recordsScanned`、`recordsUnreadable`，残缺时还有 `unreadableErrors` 点名坏文件；`dryRun=true` 不拦，只把这些数字回显出来（`referenceSetComplete=false`）。
 
 要越过这层保护（换过后端、记录已清空后想彻底清盘，或明知有坏记录仍要删）时需要走**两步确认**，`allowEmptyReferenceSet=true` 单独带上是删不掉的：
@@ -862,13 +880,22 @@ curl -X POST "http://127.0.0.1:5219/api/Monitor/maintenance/cleanup?target=all&d
 ```bash
 # 第一步：不带 confirmToken 调用，返回 428 + 一次性令牌（5 分钟有效），不会删任何东西
 curl -X POST "http://127.0.0.1:5219/api/Monitor/maintenance/cleanup?target=blobs&dryRun=false&allowEmptyReferenceSet=true"
-# {"confirmationRequired":true,"confirmToken":"55c0e670…","expiresInSeconds":300,"target":"blobs",...}
+# {"confirmationRequired":true,"confirmToken":"55c0e670…","expiresInSeconds":300,
+#  "scope":"maintenance:cleanup:blobs:days=30:max=5000:allowEmpty=true",...}
 
-# 第二步：同一个 target，带上令牌，才真正执行
+# 第二步：同样的参数，带上令牌，才真正执行
 curl -X POST "http://127.0.0.1:5219/api/Monitor/maintenance/cleanup?target=blobs&dryRun=false&allowEmptyReferenceSet=true&confirmToken=55c0e670…"
 ```
 
-令牌三个约束：**一次性**（用过即废，重放返回 400）、**绑 target**（换目标返回 400，且该令牌同时作废）、**5 分钟过期**；只存在进程内存里，重启即全部失效。之所以不用布尔参数，是因为它会被写进脚本、被复制粘贴、被按钮直接带上——那样等于没有闸。旧的 `POST /api/Monitor/raw-data/cleanup` 与 `blob-gc` 命令都还在，没有迁移压力。
+**这条规则覆盖三个破坏性入口，不只 `allowEmptyReferenceSet`**：只要 `dryRun=false`，`raw-data/cleanup`、`api-responses/prune`、`maintenance/cleanup` 都要先换令牌。以前只有最危险的那个开关要令牌，同一个脚本里相邻两个调用一个两步、一个一步，反而让人以为后者也受保护。
+
+| 入口 | 令牌 scope 形如 |
+|---|---|
+| `POST /api/Monitor/raw-data/cleanup?days=30&max=5000&dryRun=false` | `raw-data:cleanup:days=30:max=5000` |
+| `POST /api/Monitor/api-responses/prune?days=30&max=5000&dryRun=false` | `api-index:prune:days=30:max=5000` |
+| `POST /api/Monitor/maintenance/cleanup?target=all&days=30&max=5000&dryRun=false` | `maintenance:cleanup:all:days=30:max=5000:allowEmpty=false` |
+
+令牌四个约束：**一次性**（用过即废，重放返回 400）、**绑对象与规模**（换 target、改 `days`、改 `max` 都返回 400，且该令牌同时作废——不然一张 30 天/5000 条的令牌就能授权 10 年/不限量）、**5 分钟过期**、**只存在进程内存**（重启全失效）。`days<1` 统一按 30、`max<=0` 统一按"不限"归一，同一件事不会因写法不同而要两遍令牌。`dryRun=true` 一律免令牌——它不改数据。旧的 `POST /api/Monitor/raw-data/cleanup` 与 `blob-gc` 命令都还在，但前者现在同样受这条规则约束。
 
 正文读取带**空闲超时**（`Timeout`，默认 30 秒无新字节即失败并保留分片）。`ResponseHeadersRead` 模式下 `HttpClient.Timeout` 只约束到响应头，卡住的正文靠这个机制兜底，否则连接会一直占着并发名额。
 
@@ -1069,9 +1096,9 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `POST /api/Monitor/control/start\|stop` | 启动/停止 |
 | `POST /api/Monitor/control/add-seeds` | 追加种子 URL |
 | `POST /api/Monitor/maintenance/cleanup?target=all&days=30&max=5000&dryRun=true` | 合并运维入口：`target=rawdata\|blobs\|all`（默认 `all`），一次调用完成历史 RawData 清理与孤儿 blob 回收，返回按 `rawData` / `blobs` 分节；`rawData.affectedUrls` 回显本次动到的地址（最多 20 条，截断时 `affectedUrlsTruncated=true`），`rawData.remaining` 回显被 `max` 截断后还剩多少条（`> 0` 说明保留策略尚未落地）；`dryRun` 默认 `true`；爬虫运行中 `409`；引用集为空或残缺时默认拒绝，`blobs` 段回显 `reason` / `recordsScanned` / `recordsUnreadable`；"不可信也照删"需两步确认（先取 428 的 `confirmToken`，再带回来执行） |
-| `POST /api/Monitor/raw-data/cleanup?days=30&max=5000&dryRun=true` | 只清历史 RawData（旧入口，保留兼容）；同样回显 `affectedUrls` / `affectedUrlsTruncated` / `remaining` |
+| `POST /api/Monitor/raw-data/cleanup?days=30&max=5000&dryRun=true` | 只清历史 RawData（旧入口，保留兼容）；同样回显 `affectedUrls` / `affectedUrlsTruncated` / `remaining`；`dryRun=false` 需 `confirmToken`（两步确认，见 8.4） |
 | `DELETE /api/Monitor/urls/{url}` | 删除单条结果 |
-| `POST /api/Monitor/api-responses/prune?days=30&max=&dryRun=true` | 裁剪接口索引：`max` 留空时按 `ApiIndexRetention:maxEntries` 的后端默认值（文件 5 万 / SQL 10 万）；`max=0` 显式表示不限 |
+| `POST /api/Monitor/api-responses/prune?days=30&max=&dryRun=true` | 裁剪接口索引：`max` 留空时按 `ApiIndexRetention:maxEntries` 的后端默认值（文件 5 万 / SQL 10 万）；`max=0` 显式表示不限；`dryRun=false` 需 `confirmToken`（两步确认，见 8.4） |
 | `POST /api/Monitor/api-responses/reindex?applyRetention=&days=&max=` | 从结果记录重重建索引，可顺带套用保留策略 |
 | `GET /api/Monitor/api-responses?q=&host=&limit=` | 检索已捕获接口（`q` 匹配接口地址、页面地址与响应体摘要） |
 | `GET/POST /api/config`、`POST /api/config/reset\|reload\|validate` | 配置读写 |
