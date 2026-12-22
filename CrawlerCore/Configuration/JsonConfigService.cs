@@ -7,6 +7,8 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
     using System;
     using System.IO;
     using System.Text.Json;
+    using System.Text.Json.Nodes;
+    using System.Text.Json.Serialization;
     using System.Threading;
     using System.Threading.Tasks;
     using Consul;
@@ -57,6 +59,27 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         {
             WriteIndented = true,
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        };
+
+        /// <summary>
+        /// 写文件时用的序列化选项：camelCase（与样例 appsettings 一致），且不写 null 值.
+        /// </summary>
+        /// <remarks>
+        /// 不写 null 是 15.38 的直接推论：int/bool 属性的 null 读回来会抛 JsonException，
+        /// 而写文件的人不该顺手制造下一轮启动要处理的东西。
+        /// </remarks>
+        private readonly JsonSerializerOptions fileWriteOptions = new ()
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        };
+
+        /// <summary>
+        /// 落盘时的排版选项（缩进，方便人直接改；不改大小写，键名已经在合并时定好了）.
+        /// </summary>
+        private readonly JsonSerializerOptions indentedOptions = new ()
+        {
+            WriteIndented = true,
         };
 
         /// <summary>
@@ -209,8 +232,7 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
                 var configToSave = this.CloneConfig(config);
                 await this.EncryptSensitiveDataAsync(configToSave);
 
-                var json = JsonSerializer.Serialize(new { configToSave.CrawlerConfig, configToSave.Logging, configToSave.AllowedHosts }, this.serializeOptions);
-                await File.WriteAllTextAsync(path, json);
+                await this.WriteConfigFileAsync(path, configToSave);
 
                 this.logger.LogInformation("Config saved successfully to {Path}", path);
 
@@ -298,6 +320,87 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
             {
                 CrawlerConfig = new CrawlerConfigSection(),
             };
+        }
+
+        /// <summary>
+        /// 把公共配置写回文件：只覆盖我们建模的那几个键，文件里的其它段原样保留.
+        /// </summary>
+        /// <param name="path">配置文件路径.</param>
+        /// <param name="config">要写入的配置（已加密敏感字段）.</param>
+        /// <returns>任务.</returns>
+        /// <remarks>
+        /// <para>不能整份覆盖：appsettings.json 里还有 <c>Monitor</c>（<c>ApiToken</c>，写接口的令牌）和
+        /// <c>Logging:File</c>（滚动日志），它们不在 <see cref="AppCrawlerConfig"/> 里。以前这里
+        /// <c>Serialize(new { CrawlerConfig, Logging, AllowedHosts })</c> 直接覆盖整份文件，
+        /// 一次"保存配置"就把 API 令牌和文件日志配置抹掉了——令牌没了等于鉴权静默关闭。</para>
+        /// <para><c>Logging</c> 只建模了 <c>LogLevel</c>，所以按对象递归合并，<c>File</c> 段跟着留下。</para>
+        /// <para>先写 <c>.tmp</c> 再改名：中途失败不会留下半份 appsettings（那会被下一次启动当成"文件坏了"退回默认）。</para>
+        /// <para>读不懂的旧文件（根不是对象 / 不是合法 JSON）直接拒绝写：覆盖一份我们看不懂的配置，
+        /// 等于替用户删东西。</para>
+        /// </remarks>
+        private async Task WriteConfigFileAsync(string path, AppCrawlerConfig config)
+        {
+            var root = new JsonObject();
+
+            if (File.Exists(path))
+            {
+                var existingText = await File.ReadAllTextAsync(path);
+                if (!string.IsNullOrWhiteSpace(existingText))
+                {
+                    root = JsonNode.Parse(existingText) as JsonObject
+                        ?? throw new InvalidOperationException($"配置文件 {path} 的根不是 JSON 对象，拒绝覆盖");
+                }
+            }
+
+            var ours = JsonSerializer.SerializeToNode(
+                new { config.CrawlerConfig, config.Logging, config.AllowedHosts },
+                this.fileWriteOptions) as JsonObject
+                ?? throw new InvalidOperationException("配置序列化结果不是 JSON 对象");
+
+            MergeInto(root, ours);
+
+            var tempPath = path + ".tmp";
+            await File.WriteAllTextAsync(tempPath, root.ToJsonString(this.indentedOptions));
+            File.Move(tempPath, path, overwrite: true);
+        }
+
+        /// <summary>
+        /// 把 <paramref name="source"/> 递归合并进 <paramref name="target"/>：都是对象就往下走，否则整键替换.
+        /// </summary>
+        /// <param name="target">目标（保留原有键与顺序）.</param>
+        /// <param name="source">要写入的值.</param>
+        /// <remarks>
+        /// 键名按**忽略大小写**匹配，并保留文件里原有的写法。样例 appsettings 的
+        /// <c>crawlerConfig</c> 内层是 PascalCase（<c>Basic</c> / <c>Storage</c> / <c>Downloads</c>），
+        /// 而这个类序列化出来是 camelCase；如果按字面匹配，文件里就会同时出现 <c>Downloads</c> 和
+        /// <c>downloads</c> 两份（IConfiguration 读的时候不分大小写、后写的赢，但文件本身已经脏了，
+        /// 严格的 JSON 工具甚至会拒绝解析）。
+        /// </remarks>
+        private static void MergeInto(JsonObject target, JsonObject source)
+        {
+            foreach (var key in source.Select(p => p.Key).ToList())
+            {
+                var incoming = source[key];
+                var existingKey = target
+                    .Select(p => p.Key)
+                    .FirstOrDefault(k => string.Equals(k, key, StringComparison.OrdinalIgnoreCase));
+
+                if (existingKey != null)
+                {
+                    if (target[existingKey] is JsonObject existing && incoming is JsonObject incomingObject)
+                    {
+                        MergeInto(existing, incomingObject);
+                        continue;
+                    }
+
+                    // 保留原有键名与位置，只换值
+                    target[existingKey] = incoming?.DeepClone();
+                    continue;
+                }
+
+                // 节点已有父级，直接挂会抛，必须克隆
+                target[key] = incoming?.DeepClone();
+            }
         }
 
         /// <summary>
