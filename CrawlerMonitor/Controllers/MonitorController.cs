@@ -168,6 +168,14 @@ public class MonitorController : ControllerBase
     {
         try
         {
+            // 存储还在初始化：直接答 503 + Retry-After，别去排队等初始化持有的锁
+            // （MySQL 冷启动实测排队 13.78s，面板按 5s 超时会误判成"服务异常"）
+            var notReady = this.StorageNotReady();
+            if (notReady != null)
+            {
+                return notReady;
+            }
+
             var stats = new
             {
                 TotalUrls = await this.storageProvider.GetTotalCountAsync(),
@@ -204,6 +212,12 @@ public class MonitorController : ControllerBase
     {
         try
         {
+            var notReady = this.StorageNotReady();
+            if (notReady != null)
+            {
+                return notReady;
+            }
+
             page = Math.Max(1, page);
             pageSize = Math.Clamp(pageSize, 1, 500);
 
@@ -245,6 +259,12 @@ public class MonitorController : ControllerBase
     {
         try
         {
+            var notReady = this.StorageNotReady();
+            if (notReady != null)
+            {
+                return notReady;
+            }
+
             var result = await this.storageProvider.GetByUrlAsync(url);
             if (result == null)
             {
@@ -304,6 +324,12 @@ public class MonitorController : ControllerBase
     {
         try
         {
+            var notReady = this.StorageNotReady();
+            if (notReady != null)
+            {
+                return notReady;
+            }
+
             if (this.storageProvider is not IApiResponseIndex index)
             {
                 return this.Ok(new
@@ -940,6 +966,12 @@ public class MonitorController : ControllerBase
     {
         try
         {
+            var notReady = this.StorageNotReady();
+            if (notReady != null)
+            {
+                return notReady;
+            }
+
             // 真数据：存储层按 IsSuccess 统计并 group by StatusCode
             var summary = await this.storageProvider.GetErrorSummaryAsync();
             var byType = summary.Distribution.ToDictionary(b => b.ErrorType, b => b.Count, StringComparer.OrdinalIgnoreCase);
@@ -977,6 +1009,12 @@ public class MonitorController : ControllerBase
     {
         try
         {
+            var notReady = this.StorageNotReady();
+            if (notReady != null)
+            {
+                return notReady;
+            }
+
             var summary = await this.storageProvider.GetErrorSummaryAsync();
 
             var distribution = summary.Distribution
@@ -1016,6 +1054,12 @@ public class MonitorController : ControllerBase
     {
         try
         {
+            var notReady = this.StorageNotReady();
+            if (notReady != null)
+            {
+                return notReady;
+            }
+
             count = Math.Clamp(count, 1, 500);
 
             // 只从存储取失败记录（下推到查询），不再拉一批再内存筛
@@ -1052,4 +1096,29 @@ public class MonitorController : ControllerBase
 
     private static int GetCount(IReadOnlyDictionary<string, int> byType, string type)
         => byType.TryGetValue(type, out var count) ? count : 0;
+
+    /// <summary>
+    /// 存储未就绪时的统一出口：503 + Retry-After，不去排队等初始化持有的锁.
+    /// </summary>
+    /// <returns>未就绪时返回 503 结果；就绪时返回 null，调用方继续走原逻辑.</returns>
+    private IActionResult? StorageNotReady()
+    {
+        var decision = StorageReadinessGate.Evaluate(this.storageStartup);
+        if (decision.Allow)
+        {
+            return null;
+        }
+
+        // 让"5 秒后再来"变成协议层可机读的信息，而不是只写在正文里等人去解析
+        this.Response.Headers.RetryAfter = decision.RetryAfterSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return this.StatusCode(503, new
+        {
+            error = decision.Message,
+            storageReady = false,
+            storageState = decision.State,
+            storageInitSeconds = decision.InitSeconds,
+            retryAfterSeconds = decision.RetryAfterSeconds,
+            hint = "读端点在存储初始化期间直接答 503，不再排队等初始化锁；/status、/health、/ready 随时可答。",
+        });
+    }
 }
