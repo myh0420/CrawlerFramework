@@ -1119,6 +1119,29 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 - **计数与日志同源**：`counters` 就是这一轮返回值的字段，字段名与日志里的一致，对照着看不会出现两个数。
 - `dryRun` 下 `cleared`/`deleted` 恒为 0，要看"预计会动多少"读 `selected`/`orphans`。
 
+**`note`：当前配置下"不会发生什么"。** 有些空转靠 `enabled` 与 `outcome` 看不出来：
+
+- `apiIndexRetention` 关闭时，`MaxEntries` 与 `RetentionDays` 一个都不生效（索引只会增长），但状态里只看到 `enabled=false`；
+- 开启但 `dryRun=true` 时会跑、会算、`counters.pruned=N`，**却一条都不删**——`pruned=0` 很容易被读成"没有过期条目"。
+
+所以 `apiIndexRetention` 会带一条人话说明（报的是**实际生效值**，文件后端上限是 5 万）：
+
+```json
+"apiIndexRetention": {
+  "task": "apiIndexRetention", "enabled": false, "outcome": "disabled",
+  "note": "enabled=false：定时清理不会运行，MaxEntries=50000 与 RetentionDays=30 都不会生效，接口索引只会增长",
+  "lastRunAt": null, "nextRunAt": null, "counters": null
+}
+```
+
+开启且 `dryRun=true` 时：
+
+```json
+"note": "dryRun=true：会按计划运行并报数，但只统计不删除，接口索引条目不会被真正回收"
+```
+
+开起来且关掉 `dryRun`（真的会删）时 `note` 为 `null`——不留常驻空话。关闭状态下启动日志也会给一条 `[Warning]`，同样点名两个不生效的上限。`note` 跟着状态走：跑完一轮不会被冲掉，重新读配置时才更新。
+
 #### 接口索引的体积：为什么文件后端默认只留 5 万条
 
 接口索引（captured API）在两种后端里不是一个东西：SQL 后端把条目存在表里，多留只是多占磁盘；文件后端把**整份 `metadata/api_index.jsonl` 读进内存常驻**，一条大约 3.3KB 私有内存。实测（10 万条合成数据，240 字符摘要）：

@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 396 个测试
+    ├── CrawlerCore.Tests                     # 402 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -546,3 +546,10 @@ CrawlerMonitor
    - 实测（CrawlerMonitor.exe 127.0.0.1:5353）: GET configCenter enabled=False type=Consul address=http://localhost:8500；原样回传 → 200 {"success":true,...,"normalizedSections":[]}（GET→改→POST 用法不被误拒）；改 consul.address → 400 且 configCenterChanges 点名 "configCenter.consul.address: http://localhost:8500 -> http://consul.internal:8500"；改 enabled+token → 400，changes 为 ["configCenter.enabled: False -> True","configCenter.consul.token: 已设置的值被修改"]，响应里没有 token 值；被拒后文件内容完全一致且文件里没有 configCenter 段；/health 200
    - 边界: 想做成可改需要"改文件 + 必须重启"甚至自重启，还要处理重启后连不上 Consul 的回退（无真实 Consul 夹具），不在本轮；拒绝的是这一段变更，整份请求 400，不会保存一半
    - 单测: 6 例（原样回传无差异 / 两边 null 按默认 / 开关翻转点名 / 连接参数逐字段点名 / token 只报被改不回显 / 空串不算改），总数 396
+29. **索引清理的空转要能看见（status 加 note）**
+   - 问题: 样例 apiIndexRetention 是 enabled=false + dryRun=true，但同一个对象上写着 retentionDays=30 / maxEntries（文件后端生效值 50000），读起来像"已经在管了"；实际两种空转——关闭时后台循环直接 return，两个上限都不参与计算；开着但 dryRun 时会跑会算、counters.pruned=N 却一条不删
+   - 文件: CrawlerCore/Maintenance/MaintenanceRunStatus.cs（新增 Note）、MaintenanceStatusRegistry.Configure（可选 note 参数，其余写路径用 record with 自动保留）、CrawlerCore/Maintenance/RetentionNotes.cs（Describe 生成说明）、CrawlerMonitor/Services/ApiIndexRetentionHostedService.cs（关闭日志 Information→Warning，三个 Configure 点带 note）
+   - 口径: 只加可见性，不改任何清理行为与默认值；开启且真删时 Describe 返回 null（不塞常驻空话）；note 报的是"实际生效值"（文件后端 5 万）而不是配置字面值
+   - 实测（/api/monitor/status）: 关闭态 enabled=False outcome=disabled nextRunAt=null，note="enabled=false：定时清理不会运行，MaxEntries=50000 与 RetentionDays=30 都不会生效，接口索引只会增长"，启动日志 [Warning] 同名信息；开启+dryRun（initialDelay=0，等 20s）outcome=ok lastRunAt=21:18:20 nextRunAt=次日 21:18:20 counters={"pruned":0}，note="dryRun=true：会按计划运行并报数，但只统计不删除"
+   - 边界: 只加在接口索引清理这一处（另两个维护任务语义已在 README dry-run 段说明，Note 字段通用可照加）；note 是进程内状态，重启后等后台任务再写；不阻断、/health 仍 200
+   - 单测: 6 例（关闭说上限不生效 / dryRun 说不删 / 真删返回 null + 关闭时 note 可见 / note 在 MarkCompleted 后仍在 / 重新 Configure 替换 note），总数 402
