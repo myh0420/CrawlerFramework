@@ -154,13 +154,44 @@ public sealed class RawDataCleanupHostedService : BackgroundService
                 stoppingToken);
 
             this.logger.LogInformation(
-                "RawData 清理完成：{Action} {Cleared} 条（符合条件 {Eligible}，选中 {Selected}，约 {Bytes} 字节，失败 {Failures}）",
+                "RawData 清理完成：{Action} {Cleared} 条（符合条件 {Eligible}，选中 {Selected}，约 {Bytes} 字节，失败 {Failures}，剩余 {Remaining}）",
                 options.DryRun ? "预计清理" : "清理",
                 result.DryRun ? result.Selected : result.Cleared,
                 result.Eligible,
                 result.Selected,
                 result.EstimatedBytesFreed,
-                result.Failures);
+                result.Failures,
+                result.Remaining);
+
+            // 被上限截断时必须喊出来：只报"清理 5000 条"而不报"还欠 95000 条"，
+            // 读日志的人会以为保留策略已经生效，实际要 19 天才能追上
+            if (result.Remaining > 0)
+            {
+                var maxRecords = options.MaxRecords;
+                var hours = Math.Max(1, options.IntervalHours);
+                if (maxRecords > 0)
+                {
+                    // 有上限：remaining 一定是被截断剩下的
+                    var rounds = EstimateRounds(result.Remaining, maxRecords);
+                    this.logger.LogWarning(
+                        "RawData 清理落后 {Remaining} 条：本轮被单轮上限 {Max} 条截断。按当前间隔 {Hours}h 约需再跑 {Rounds} 轮"
+                        + "（约 {Days:0.#} 天）才能追上；不想等就把 {Section}:MaxRecords 调大（<=0 表示不限）或缩短 IntervalHours",
+                        result.Remaining,
+                        maxRecords,
+                        hours,
+                        rounds,
+                        rounds * hours / 24.0,
+                        ConfigSectionPath);
+                }
+                else
+                {
+                    // 没设上限还剩下，只可能是单条失败：说清是失败，别把人往"调大上限"上引
+                    this.logger.LogWarning(
+                        "RawData 清理未能清空：未设单轮上限但仍剩 {Remaining} 条，其中失败 {Failures} 条（坏文件、锁冲突等），详见上方的逐条告警",
+                        result.Remaining,
+                        result.Failures);
+                }
+            }
 
             return true;
         }
@@ -177,11 +208,35 @@ public sealed class RawDataCleanupHostedService : BackgroundService
     }
 
     /// <summary>
+    /// 估计按当前单轮上限还要跑几轮才能把剩余的清完.
+    /// </summary>
+    /// <param name="remaining">仍待清理的条数.</param>
+    /// <param name="maxRecords">单轮上限；小于等于 0 表示不限.</param>
+    /// <returns>轮数；未设上限时返回 0，表示"下一轮就该清完".</returns>
+    /// <remarks>
+    /// 这是给人读的估算，不是精确排程：它假设下一轮的符合条件条数不增加。
+    /// 抓取仍在继续时新增记录会让实际轮数变多，但用来判断"是不是差一个数量级"已经够。
+    /// </remarks>
+    private static int EstimateRounds(long remaining, int maxRecords)
+    {
+        if (remaining <= 0)
+        {
+            return 0;
+        }
+
+        if (maxRecords <= 0)
+        {
+            return 0;
+        }
+
+        return (int)Math.Ceiling((double)remaining / maxRecords);
+    }
+
+    /// <summary>
     /// 爬虫是否正在运行.
     /// </summary>
     /// <returns>true 表示有任务在跑.</returns>
-    private bool IsCrawlerBusy()
-    {
+    private bool IsCrawlerBusy()    {
         var engine = this.serviceProvider.GetService<CrawlerEngine>();
         return engine != null && engine.CurrentStatus == CrawlerStatus.Running;
     }

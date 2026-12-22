@@ -65,6 +65,21 @@ public sealed class RawDataCleanupResult
     public bool DryRun { get; set; }
 
     /// <summary>
+    /// Gets or sets 本次清完后仍待清理的记录数（<c>Eligible - Cleared</c>，非负）.
+    /// </summary>
+    /// <remarks>
+    /// <para>这是"落后多少"的唯一直接指标。没有它，<c>Eligible=100000 / Selected=5000 / Cleared=5000</c>
+    /// 这一行日志得靠人自己相减才知道还欠 95000 条，而按 24 小时一轮算要 19 天才能清完——
+    /// 期间"保留 30 天"的策略实际上从未生效。</para>
+    /// <para>为什么不再查一次库：<see cref="Eligible"/> 用的条件和本条记录完全一致（带 RawData 且早于 cutoff），
+    /// <see cref="Cleared"/> 就是本轮从这批里去掉的条数，所以差值精确，且清理期间有 409 / 爬虫忙碌闸门挡着并发写入。
+    /// 多一次 <c>COUNT(*)</c> 只是把同一件事再算一遍，还多一次全表扫。</para>
+    /// <para>dry-run 时 <see cref="Cleared"/> 恒为 0，所以这里等于 <see cref="Eligible"/>：语义仍是
+    /// "若按当前配置只跑这一轮，还剩多少没清"。</para>
+    /// </remarks>
+    public long Remaining { get; set; }
+
+    /// <summary>
     /// Gets or sets 单条处理失败的记录数（坏文件、锁冲突等），不阻断整批.
     /// </summary>
     public int Failures { get; set; }

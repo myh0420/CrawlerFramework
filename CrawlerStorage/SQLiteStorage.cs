@@ -754,13 +754,17 @@ using Microsoft.Extensions.Logging.Abstractions;
             {
                 stopwatch.Stop();
                 result.ElapsedMilliseconds = stopwatch.ElapsedMilliseconds;
+
+                // 放在 finally：dry-run 与正常路径都会经过这里，一处算完不留两条分支
+                result.Remaining = Math.Max(0, result.Eligible - result.Cleared);
                 this.dbLock.Release();
 
                 this.logger.LogInformation(
-                    "Raw data cleanup in SQLite: eligible {Eligible}, selected {Selected}, cleared {Cleared}, ~{Bytes} bytes, dryRun={DryRun}",
+                    "Raw data cleanup in SQLite: eligible {Eligible}, selected {Selected}, cleared {Cleared}, remaining {Remaining}, ~{Bytes} bytes, dryRun={DryRun}",
                     result.Eligible,
                     result.Selected,
                     result.Cleared,
+                    result.Remaining,
                     result.EstimatedBytesFreed,
                     result.DryRun);
             }

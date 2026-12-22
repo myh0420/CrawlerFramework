@@ -497,6 +497,9 @@ public class MonitorController : ControllerBase
                 // 明细最多 20 条：够定位"动了哪些"，总数仍看 cleared
                 affectedUrls = result.AffectedUrls,
                 affectedUrlsTruncated = result.AffectedUrls.Count < (result.DryRun ? result.Selected : result.Cleared),
+
+                // 落后多少：>0 说明这一轮被 max 截断，保留策略尚未真正落地
+                remaining = result.Remaining,
             });
         }
         catch (Exception ex)
@@ -637,6 +640,7 @@ public class MonitorController : ControllerBase
                         elapsedMs = result.ElapsedMilliseconds,
                         affectedUrls = result.AffectedUrls,
                         affectedUrlsTruncated = result.AffectedUrls.Count < (result.DryRun ? result.Selected : result.Cleared),
+                        remaining = result.Remaining,
                     };
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)

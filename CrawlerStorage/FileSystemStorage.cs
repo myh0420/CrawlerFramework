@@ -547,12 +547,16 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
         result.ElapsedMilliseconds = stopwatch.ElapsedMilliseconds;
         result.AffectedUrls = affected;
 
+        // 失败的那几条仍然带 RawData、也仍然满足时间条件，所以不计入"已清"，自然留在 remaining 里
+        result.Remaining = Math.Max(0, result.Eligible - result.Cleared);
+
         this.logger.LogInformation(
-            "Raw data cleanup on file storage: scanned {Scanned}, eligible {Eligible}, selected {Selected}, cleared {Cleared}, ~{Bytes} bytes, dryRun={DryRun}, failures {Failures}",
+            "Raw data cleanup on file storage: scanned {Scanned}, eligible {Eligible}, selected {Selected}, cleared {Cleared}, remaining {Remaining}, ~{Bytes} bytes, dryRun={DryRun}, failures {Failures}",
             result.Scanned,
             result.Eligible,
             result.Selected,
             result.Cleared,
+            result.Remaining,
             result.EstimatedBytesFreed,
             result.DryRun,
             result.Failures);

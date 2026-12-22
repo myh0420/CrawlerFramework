@@ -321,6 +321,55 @@ public sealed class FileSystemStorageTests : IAsyncLifetime
         Assert.Equal(RawDataCleanupResult.MaxAffectedUrls, result.AffectedUrls.Count);
     }
 
+    [Fact]
+    public async Task ClearRawDataAsync_ReportsRemainingWhenCappedByMaxRecords()
+    {
+        var total = 12;
+        var results = Enumerable.Range(0, total)
+            .Select(i =>
+            {
+                var r = BuildResult($"https://example.com/behind{i}");
+                r.ProcessedAt = DateTime.UtcNow.AddDays(-10).AddMinutes(i);
+                return r;
+            })
+            .ToList();
+        await this.storage.BatchSaveAsync(results);
+
+        var first = await this.storage.ClearRawDataAsync(new RawDataCleanupOptions { MaxRecords = 5, DryRun = false });
+
+        Assert.Equal(12, first.Eligible);
+        Assert.Equal(5, first.Selected);
+        Assert.Equal(5, first.Cleared);
+
+        // 落后 7 条：这就是"保留策略还没落地"的直接证据
+        Assert.Equal(7, first.Remaining);
+
+        var second = await this.storage.ClearRawDataAsync(new RawDataCleanupOptions { MaxRecords = 0, DryRun = false });
+
+        Assert.Equal(7, second.Eligible);
+        Assert.Equal(7, second.Cleared);
+        Assert.Equal(0, second.Remaining);
+    }
+
+    [Fact]
+    public async Task ClearRawDataAsync_DryRun_RemainingEqualsEligible()
+    {
+        var d1 = BuildResult("https://example.com/d1");
+        var d2 = BuildResult("https://example.com/d2");
+        d1.ProcessedAt = DateTime.UtcNow.AddDays(-10);
+        d2.ProcessedAt = DateTime.UtcNow.AddDays(-10);
+        await this.storage.BatchSaveAsync([d1, d2]);
+
+        var result = await this.storage.ClearRawDataAsync(new RawDataCleanupOptions { MaxRecords = 1, DryRun = true });
+
+        Assert.Equal(2, result.Eligible);
+        Assert.Equal(1, result.Selected);
+        Assert.Equal(0, result.Cleared);
+
+        // dry-run 什么都没清，所以"还剩多少"就是全部符合条件的
+        Assert.Equal(2, result.Remaining);
+    }
+
     private List<string> FindTempFiles()
     {
         if (!Directory.Exists(this.root))
