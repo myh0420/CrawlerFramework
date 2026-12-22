@@ -139,7 +139,7 @@ class Program
 - **访问配置界面**：`http://<host>:<port>/Config`
 - **修改配置**：界面上改并保存，或直接编辑 appsettings.json
 - **保存配置**：界面保存会写回文件；文件被外部修改时由配置监听触发重载
-- **验证配置**：`POST /api/config/validate`，或界面上点校验
+- **验证配置**：`POST /api/config/validate`，或界面上点校验。请求体带 `{"draft": <配置全文>}` 校验的是**草稿**（表单项改了还没保存也能验，响应 `source: "draft"`）；不带 `draft` 时校验当前生效的配置（`source: "current"`），老调用方行为不变
 
 ### 配置文件位置
 - **控制台应用**：CrawlerConsole/appsettings.json
@@ -1341,6 +1341,20 @@ Hub 地址 `/crawlerHub`。事件订阅只发生一次（单例 `CrawlerEventBro
 客户端 → 服务端：`RequestCurrentStatus()`、`ControlCrawler(action)`，`action` 取 `start|stop|pause|resume`。
 
 `CrawlError` 只发错误类型与消息，不发异常堆栈。
+
+#### 8.5.1 载荷大小写分层（前端读取要"双认"）
+
+同一个后端同时存在三种命名形态，前端不能只按一种写：
+
+| 载荷来源 | 形态 | 例子 |
+|---|---|---|
+| 匿名对象 / 类型化对象（MVC 默认 `CamelCase` 策略） | **camelCase** | `/api/monitor/errors/statistics` 的 `totalErrors`；SignalR 外层 `status`、`crawlState.totalUrlsProcessed` |
+| `Dictionary<string,object>` 直接 `Ok(...)` | **PascalCase**（键原样输出） | `/api/export/statistics` 的 `Status` / `Uptime` / `ProcessedCount`；SignalR 的 `statistics` 段 |
+| `enum` 数字 | **整数** | `StatusChanged` 的 `status`：`0 Idle / 1 Running / 2 Paused / 3 Stopping / 4 Stopped / 5 Completed / 6 Error` |
+
+修前三个页面全部按 PascalCase 读，结果是静默失效：错误统计页恒 0、饼图与最近错误表永远为空，配置页 `Storage.Type` 读不到（真实键是 `type`），仪表盘 `status` 恒显示 `Unknown`、进度恒 0。现在三处页面各有 `pick(obj, 'camelName', 'PascalName')`，枚举走 `statusName()` 映射后再显示；`Config/Index` 的 `config.CrawlerConfig.*` 外层保持 PascalCase 是对的——那是 `AppCrawlerConfig` 的属性名，`POST /api/config` 按它绑定。
+
+需要新增字段时，先 `curl` 一次真实响应确认形态，再写读取代码；不要照抄别的端点的写法。
 
 ### 8.6 安全边界
 

@@ -610,3 +610,11 @@ CrawlerMonitor
    - 顺手修: refreshServerStatus 原来读 PascalCase（data.TotalUrls / data.Memory.Used），MVC 实际输出 camelCase；改为两种都认。仅按 /status 响应确认了命名策略，未构造非零数据做前后界面对照
    - 验证: MySQL 冷启动 5384，POST /api/Export/urls 初始化 0.424s 时 503 Retry-After=5；ready 29.767s 后 200、2 字节 []；UI 两函数从页面源码原样提取后用真实 503 body 在 Node 里执行通过；整段内联脚本 node --check 通过（未跑真浏览器）
    - 计数: 单测仍 433（本轮只改控制器与视图）
+38. **前端字段契约统一（三处页面不再读不存在的字段）**
+   - 问题: 页面按 PascalCase 写、MVC 实际输出 camelCase，三处页面静默失效——错误统计页恒 0 / 饼图与最近错误表永远空，配置页 Storage.Type 读不到（真名 type），仪表盘状态恒 Unknown、进度恒 0
+   - 三种形态: 匿名对象与类型化对象 = camelCase（totalErrors、crawlState.totalUrlsProcessed）；Dictionary<string,object> 键原样 = PascalCase（/api/export/statistics 的 Status/ProcessedCount、SignalR 的 statistics 段）；enum 直接是数字（StatusChanged 的 status 0~6）
+   - 文件: Views/Home/ErrorStats.cshtml（pick() + 概览 7 项 / 分布 items / 最近错误 6 字段）、Views/Config/Index.cshtml（Storage.type ?? Storage.Type；save 失败读 errors[0]；displayValidationResult 不再直接解引用数组）、Views/Home/index.cshtml（pick() + statusName() 枚举映射 + 6 个 hub 回调 + updateCurrentStatus/updateProgressData/updateStatusDisplay/updateStatisticsDisplay/updateUrlList）
+   - 顺带补契约: POST /api/config/validate 新增可选体 DraftValidationRequest{draft}——带 draft 验表单草稿（先 FillMissingSections），不带仍验当前配置，响应加 source=draft|current；修前该端点永远只验已保存配置
+   - 实测（FileSystem、5390）: 真实 SignalR 帧喂脚本，HEAD 版 statusText=Unknown / uptime 与 totalUrls 空串；工作区版 Idle / 0.0 / 0 / 0%，StatusChanged 后也 Idle。ErrorStats 用按后端字段名构造的非零样本: HEAD 全 0、饼图空、0 行；工作区 9/2/3、7.50%、labels=[Network,ContentInsufficient]、2 行
+   - 验证边界: 没有真浏览器（DOM stub + 页面源码原样执行）；ErrorStats 非零值是按字段名构造，非真实库数据（种子跑 20~25s 仍 totalProcessed=0、QueueLength 停在 1，原因未查明）
+   - 计数: 单测仍 433（只改控制器与视图）
