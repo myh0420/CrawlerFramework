@@ -5,7 +5,7 @@
 namespace CrawlerFramework.CrawlerMonitor.Controllers
 {
     using System.Diagnostics;
-    // using CrawlerFramework.CrawlerCore.Configuration;
+    using CrawlerFramework.CrawlerCore.Configuration;
     using CrawlerFramework.CrawlerEntity.Configuration;
     using CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration;
     using CrawlerFramework.CrawlerMonitor.Filters;
@@ -84,6 +84,19 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
         [LoopbackOnly]
         public async Task<IActionResult> UpdateConfig([FromBody] AppCrawlerConfig config)
         {
+            if (config == null)
+            {
+                return this.BadRequest(new
+                {
+                    success = false,
+                    errors = new[] { "Request body is required" },
+                });
+            }
+
+            // 显式 null 的配置节按"未配置 = 默认值"补齐（口径同 15.37 / 15.38）。
+            // 补完再校验，校验器和保存路径看到的都是完整的对象，下游不会拿到 null 节。
+            var normalizedSections = ConfigSectionNormalizer.FillMissingSections(config);
+
             // 验证配置
             var validationResult = this.configValidator.Validate(config);
             if (!validationResult.IsValid)
@@ -99,7 +112,12 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             try
             {
                 await this.configService.SaveConfigAsync(config);
-                return this.Ok(new { success = true, message = "Configuration updated successfully" });
+                return this.Ok(new
+                {
+                    success = true,
+                    message = "Configuration updated successfully",
+                    normalizedSections,
+                });
             }
             catch (Exception ex)
             {

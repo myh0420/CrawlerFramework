@@ -23,6 +23,23 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         public ValidationResult Validate(AppCrawlerConfig config)
         {
             var result = new ValidationResult();
+
+            if (config == null)
+            {
+                result.Errors.Add("Configuration cannot be null");
+                return result;
+            }
+
+            // 显式 null 的含义是"未配置，用默认值"（口径同 15.37 / 15.38 / 15.39）。
+            // 修前这里是裸解引用：POST /api/config 传 "proxy": null 直接 NRE → 500，
+            // 报的是 "Object reference not set..."，而不是一条能看懂的错误。
+            var filled = ConfigSectionNormalizer.FillMissingSections(config);
+            if (filled.Count > 0)
+            {
+                result.Warnings.Add(
+                    $"以下配置节为 null，已按默认值处理：{string.Join(", ", filled)}");
+            }
+
             var crawlerConfig = config.CrawlerConfig;
 
             // 基础配置验证
