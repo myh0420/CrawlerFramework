@@ -1085,7 +1085,8 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /health` | 健康检查：`200` + `{status, storage, crawler, uptimeSeconds}`，存储初始化失败返回 `503`；不查 COUNT，可安全高频探活 |
+| `GET /health` | 存活探针：`200` + `{status, storage, storageReady, storageState, storageInitSeconds, crawler, uptimeSeconds}`。`status` 取值 `starting`（存储仍在初始化，仍 200）/ `healthy` / `degraded`（能力缺失，仍 200）/ `unhealthy`（初始化失败，`503`）；不查 COUNT、不触发初始化，可安全高频探活 |
+| `GET /ready` | 就绪探针：存储初始化完成才 `200` + `{ready:true,...}`，初始化中/失败一律 `503` + `{ready:false, state, elapsedSeconds, error}`；给负载均衡判断要不要导流，别拿它当存活探针 |
 | `GET /api/Monitor/status` | 运行状态、已处理总数、进程内存、线程数；另带 `dedup`（本轮去重计数）与 `maintenance`（三个定时维护任务的上次/下次/结果，见 8.4） |
 | `GET /api/Monitor/statistics?domain=` | 总数、最近 10 条（不传 domain 时取全库最近）、内存占用 |
 | `GET /api/Monitor/urls?page=1&pageSize=50` | 真分页：`offset/limit` 下推到存储，返回 `total` 与 `totalPages`；`pageSize` 限制 1–500 |
@@ -1261,7 +1262,31 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 
 另外：整个索引的裁剪是一次性的内存峰值操作——10 万条裁剪时进程内存会从 235MB 冲到 382MB（`ToList` + 序列化缓冲），不要在内存本来就紧的机器上把上限调到几十万。
 
-存储连接在 Monitor **启动时**就会初始化一次（SQLite 的连接是懒打开的，之前只有 `/health` 会触发初始化，导致重启后第一个打统计/索引端点的请求拿到 `The connection is not open`）。`/health` 仍然每次幂等初始化一次，失败只记日志、不拦启动。
+存储连接在 Monitor **启动时**就会初始化一次（SQLite 的连接是懒打开的，之前只有 `/health` 会触发初始化，导致重启后第一个打统计/索引端点的请求拿到 `The connection is not open`）。
+
+**但这步初始化不再挡住 HTTP 监听。** 修前它是在 `app.RunAsync()` 之前 `await` 的：SQLite/文件是毫秒级，看不出来；MySQL 冷启动要逐条 `CREATE TABLE` + 补列，实测 26 秒到 1~2 分钟，这段时间 **Kestrel 根本没绑定端口**，探活只能拿到"目标计算机积极拒绝"，编排层据此把一个完全正常的进程判死并重启——重启又要重新建表，循环永远跑不完。现在初始化交给后台的 `StorageStartupBootstrap`，`StartAsync` 立刻返回，端口先起来，进度写进 `StorageStartupState`：
+
+```bash
+# 冷启动 MySQL（空 datadir），进程起来 3.1s 端口就能连上，此时建表还在跑
+curl -s http://127.0.0.1:5370/health
+# {"status":"starting","storage":"MySQLStorage","storageReady":false,
+#  "storageState":"Initializing","storageInitSeconds":1.05,...}          # 200
+
+curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5370/ready    # 503
+
+# 25.9s 建表完成
+curl -s http://127.0.0.1:5370/ready
+# {"ready":true,"storage":"MySQLStorage","state":"Ready","elapsedSeconds":25.873}   # 200
+```
+
+两条探针分工明确，别混用：
+
+| 探针 | 什么时候 200 | 拿来干什么 |
+|---|---|---|
+| `/health` | 进程能收请求就 200（`starting` / `degraded` 都是 200），只有初始化**失败**才 503 | liveness：失败重启，其余别重启 |
+| `/ready` | 存储初始化完成才 200，`Initializing` 与 `Failed` 都 503 | readiness：别把流量导给还没建完表的实例 |
+
+初始化**失败**时进程不退出（退出只会让编排层陷入"重启也建不完表"的循环）：`/health` 立刻转 503 `status=unhealthy`、`storageError` 带原因，`/ready` 持续 503。实测把端口改成 3398（无实例）：1.4s 端口可连，3.5s `/health` 503 `Failed`、`error=Unable to connect to any of the specified MySQL hosts.`，进程仍在。
 
 ### 8.5 SignalR 事件
 

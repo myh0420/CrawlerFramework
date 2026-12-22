@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 415 个测试
+    ├── CrawlerCore.Tests                     # 422 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -575,3 +575,11 @@ CrawlerMonitor
    - 实测（截断与收尾）: 各再灌 25 条后 max=30&dryRun=true → selected=30 remaining=32(MySQL)/30(SQLite) affectedUrls 20 条 truncated=true；max=0&dryRun=false → remaining=0，两库都只剩 2 条新记录的 RawData（38 条记录 / 2 条非空）；prune max=2 → removed=10 库内剩 2
    - 结论: 未发现 bug，代码零改动；顺带记录 MySQL 冷启动建表约 1~2 分钟、期间端口不监听（日志已打 healthy），列为待办，不在本轮修
    - 边界: 未覆盖 MongoDB（不支持 IRawDataMaintenance，端点直接 supported:false）；夹具脚本随临时目录删除，重跑需按表结构重建
+33. **启动不再被建表卡住（初始化挪后台 + live/ready 分家）**
+   - 问题: Program.cs 在 app.RunAsync() 之前 await InitializeAsync()；SQLite 是毫秒级看不出，MySQL 冷启动建表 26s~1~2 分钟，这段时间 Kestrel 未绑定端口，探活只能拿到"连接被拒"→ 编排层重启一个完全正常的进程→ 又要重新建表，循环跑不完。同时 /health 自己也会 await InitializeAsync（3s 超时），和后台初始化抢同一把 dbLock，把"正在初始化"错报成"失败"
+   - 文件: CrawlerCore/Services/StorageStartupState.cs（新增，Pending/Initializing/Ready/Failed + 耗时 + 错误，Failed 为终态）、CrawlerMonitor/Services/StorageStartupBootstrap.cs（新增 BackgroundService，ExecuteAsync 先 Task.Yield 再初始化）、CrawlerMonitor/Program.cs（删掉 RunAsync 前的 await，/health 改为只读快照，新增 /ready）、CrawlerCore.Tests/Services/StorageStartupStateTests.cs
+   - 口径: /health = liveness（starting/degraded 都 200，只有 Failed 才 503，且不再触发初始化）；/ready = readiness（只有 Ready 才 200，Initializing/Failed 都 503）；失败不退出进程
+   - 实测（独立 MySQL 8.0、空 datadir、5370）: 3.14s 端口可连；3.82s /health 200 status=starting storageReady=false state=Initializing initSec=1.05；3.98s /ready 503 Initializing；30.1s /ready 200 elapsedSeconds=25.873，同时 /health 200 healthy；information_schema 八张表齐备，/api/monitor/status 200
+   - 实测（失败态，端口改 3398）: 1.41s 可连；3.53s /health 503 status=unhealthy state=Failed error=Unable to connect to any of the specified MySQL hosts.；/ready 持续 503；进程仍存活
+   - 边界: 只改启动顺序与探针语义，不改建表逻辑、不变快；初始化完成后 /health 才可能报 healthy（修前那句 healthy 出现在端口可用前，等于撒谎）；要重试初始化仍走 /api/monitor/control/start 的幂等路径
+   - 单测: 7 例（Pending 不自称 ready / MarkStarted 记名 / MarkReady 清错误 / MarkFailed 带原因 / 失败后迟到的 Ready 不覆盖 / 重复 MarkStarted 不重置计时 / 快照是值拷贝），总数 422
