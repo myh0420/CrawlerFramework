@@ -39,6 +39,21 @@ public sealed record MaintenanceRunStatus
     public string? Unsupported { get; init; }
 
     /// <summary>
+    /// Gets 当前配置下"不会发生什么"的说明；没有需要提醒的语义时为 null.
+    /// </summary>
+    /// <remarks>
+    /// <para><see cref="Enabled"/> 只回答"开关开了吗"，回答不了"开了会怎样"。两个典型例子：</para>
+    /// <list type="bullet">
+    /// <item><c>enabled=false</c> 时，<c>MaxEntries</c> / <c>RetentionDays</c> 一个都不生效，索引会一直长——
+    /// 但面板上只看到 <c>outcome=disabled</c>，容易以为"配了上限就有人管"。</item>
+    /// <item><c>enabled=true</c> + <c>dryRun=true</c> 时会跑、会算、会报数，但**一条都不删**，
+    /// 看到 <c>counters.cleared=120</c> 的人很容易以为已经清掉了 120 条。</item>
+    /// </list>
+    /// <para>所以把结论直接写在状态里，而不是让人去把两个布尔值和一份配置在脑子里合起来算。</para>
+    /// </remarks>
+    public string? Note { get; init; }
+
+    /// <summary>
     /// Gets 上一次真正开跑的 UTC 时间；从未跑过（未启用/不支持/刚启动）时为 null.
     /// </summary>
     public DateTimeOffset? LastRunAt { get; init; }

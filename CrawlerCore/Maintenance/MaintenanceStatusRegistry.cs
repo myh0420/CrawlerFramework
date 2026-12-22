@@ -42,7 +42,8 @@ public sealed class MaintenanceStatusRegistry
     /// <param name="task">任务标识.</param>
     /// <param name="enabled">是否启用.</param>
     /// <param name="unsupported">后端不支持时的说明；支持时传 null.</param>
-    public void Configure(string task, bool enabled, string? unsupported = null)
+    /// <param name="note">当前配置下"不会发生什么"的说明（例如 <c>enabled=false</c> 时上限不生效）；没有就传 null.</param>
+    public void Configure(string task, bool enabled, string? unsupported = null, string? note = null)
     {
         this.Mutate(
             task,
@@ -57,6 +58,7 @@ public sealed class MaintenanceStatusRegistry
                         Enabled = false,
                         Unsupported = unsupported,
                         Outcome = MaintenanceOutcomes.Unsupported,
+                        Note = note,
                     };
                 }
 
@@ -66,6 +68,7 @@ public sealed class MaintenanceStatusRegistry
                     Unsupported = null,
                     Outcome = enabled ? current.Outcome : MaintenanceOutcomes.Disabled,
                     NextRunAt = enabled ? current.NextRunAt : null,
+                    Note = note,
                 };
             });
     }

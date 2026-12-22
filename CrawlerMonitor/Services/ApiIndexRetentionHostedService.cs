@@ -73,21 +73,32 @@ public sealed class ApiIndexRetentionHostedService : BackgroundService
             this.statusRegistry.Configure(
                 MaintenanceStatusRegistry.ApiIndexRetention,
                 enabled: false,
-                unsupported: this.storageProvider.GetType().Name);
+                unsupported: this.storageProvider.GetType().Name,
+                note: "当前存储不支持接口索引，MaxEntries / RetentionDays 无处施加");
             return;
         }
 
         var options = this.ReadOptions();
         if (!options.Enabled)
         {
-            this.logger.LogInformation(
-                "接口索引自动清理未开启（{Section}:Enabled=false），如需启用请显式配置",
-                ConfigSectionPath);
-            this.statusRegistry.Configure(MaintenanceStatusRegistry.ApiIndexRetention, enabled: false);
+            // 这里用 Warning 而不是 Information：默认配置就是 false，而 MaxEntries / RetentionDays
+            // 看起来像"已经在管了"。启动时不说清楚，等索引长到几十万条才发现没人清。
+            this.logger.LogWarning(
+                "接口索引自动清理未启用（{Section}:Enabled=false）：MaxEntries={Max} 与 RetentionDays={Days} 都不会生效，索引只会增长；如需启用请显式配置",
+                ConfigSectionPath,
+                options.MaxEntries,
+                options.RetentionDays);
+            this.statusRegistry.Configure(
+                MaintenanceStatusRegistry.ApiIndexRetention,
+                enabled: false,
+                note: RetentionNotes.Describe(options));
             return;
         }
 
-        this.statusRegistry.Configure(MaintenanceStatusRegistry.ApiIndexRetention, enabled: true);
+        this.statusRegistry.Configure(
+            MaintenanceStatusRegistry.ApiIndexRetention,
+            enabled: true,
+            note: RetentionNotes.Describe(options));
 
         this.logger.LogInformation(
             "接口索引自动清理已启用：保留 {Days} 天、上限 {Max} 条、间隔 {Hours}h、首轮延迟 {Delay}min、dryRun={DryRun}",
@@ -112,7 +123,10 @@ public sealed class ApiIndexRetentionHostedService : BackgroundService
             if (!options.Enabled)
             {
                 this.logger.LogInformation("接口索引自动清理已关闭，后台循环退出");
-                this.statusRegistry.Configure(MaintenanceStatusRegistry.ApiIndexRetention, enabled: false);
+                this.statusRegistry.Configure(
+                    MaintenanceStatusRegistry.ApiIndexRetention,
+                    enabled: false,
+                    note: RetentionNotes.Describe(options));
                 return;
             }
 

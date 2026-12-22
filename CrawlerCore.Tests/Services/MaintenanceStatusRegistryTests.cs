@@ -196,4 +196,62 @@ public class MaintenanceStatusRegistryTests
                 .OrderBy(x => x, StringComparer.Ordinal),
             snapshot.Keys.OrderBy(x => x, StringComparer.Ordinal));
     }
+
+    /// <summary>
+    /// 关闭时把"什么不生效"写进状态：光有 enabled=false 看不出上限其实不管事.
+    /// </summary>
+    [Fact]
+    public void Configure_DisabledWithNote_ExposesWhyNothingHappens()
+    {
+        var registry = new MaintenanceStatusRegistry();
+
+        registry.Configure(
+            MaintenanceStatusRegistry.ApiIndexRetention,
+            enabled: false,
+            note: "enabled=false：MaxEntries 与 RetentionDays 都不会生效");
+
+        var status = registry.Get(MaintenanceStatusRegistry.ApiIndexRetention);
+        Assert.False(status.Enabled);
+        Assert.Equal(MaintenanceOutcomes.Disabled, status.Outcome);
+        Assert.Contains("MaxEntries", status.Note!, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 开着但 dryRun 的提醒同样挂在状态上，且一轮跑完（MarkCompleted）不会把提醒冲掉.
+    /// </summary>
+    [Fact]
+    public void Note_SurvivesCompletedRun()
+    {
+        var registry = new MaintenanceStatusRegistry();
+        registry.Configure(
+            MaintenanceStatusRegistry.ApiIndexRetention,
+            enabled: true,
+            note: "dryRun=true：只统计不删除");
+
+        registry.MarkCompleted(
+            MaintenanceStatusRegistry.ApiIndexRetention,
+            new Dictionary<string, long> { ["cleared"] = 120 },
+            DateTimeOffset.UtcNow.AddHours(24));
+
+        var status = registry.Get(MaintenanceStatusRegistry.ApiIndexRetention);
+        Assert.Equal(MaintenanceOutcomes.Ok, status.Outcome);
+        Assert.Equal(120, status.Counters!["cleared"]);
+        Assert.Contains("dryRun", status.Note!, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 重新 Configure 时 note 跟着换：从"没启用"改成"启用且真删"就没有提醒了.
+    /// </summary>
+    [Fact]
+    public void Reconfigure_ReplacesNote()
+    {
+        var registry = new MaintenanceStatusRegistry();
+        registry.Configure(MaintenanceStatusRegistry.ApiIndexRetention, enabled: false, note: "旧提醒");
+
+        registry.Configure(MaintenanceStatusRegistry.ApiIndexRetention, enabled: true, note: null);
+
+        var status = registry.Get(MaintenanceStatusRegistry.ApiIndexRetention);
+        Assert.True(status.Enabled);
+        Assert.Null(status.Note);
+    }
 }
