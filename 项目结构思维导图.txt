@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 402 个测试
+    ├── CrawlerCore.Tests                     # 409 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -553,3 +553,10 @@ CrawlerMonitor
    - 实测（/api/monitor/status）: 关闭态 enabled=False outcome=disabled nextRunAt=null，note="enabled=false：定时清理不会运行，MaxEntries=50000 与 RetentionDays=30 都不会生效，接口索引只会增长"，启动日志 [Warning] 同名信息；开启+dryRun（initialDelay=0，等 20s）outcome=ok lastRunAt=21:18:20 nextRunAt=次日 21:18:20 counters={"pruned":0}，note="dryRun=true：会按计划运行并报数，但只统计不删除"
    - 边界: 只加在接口索引清理这一处（另两个维护任务语义已在 README dry-run 段说明，Note 字段通用可照加）；note 是进程内状态，重启后等后台任务再写；不阻断、/health 仍 200
    - 单测: 6 例（关闭说上限不生效 / dryRun 说不删 / 真删返回 null + 关闭时 note 可见 / note 在 MarkCompleted 后仍在 / 重新 Configure 替换 note），总数 402
+30. **三个维护任务统一"说清不会发生什么"（note 扩到 rawDataCleanup / blobGc）**
+   - 问题: 15.42 只给接口索引加了 note，另两个任务同一形状（enabled=false + dryRun=true + 写着上限）仍然空转不可见；blobGc 还多一种更阴的——allowEmptyReferenceSet=true 单独写不放行，缺 allowUntil / 时间戳非法 / 窗口过期 / 只给时间戳不给开关，四种都仍拦空引用集，而配置看起来是开的
+   - 文件: CrawlerCore/Maintenance/RetentionNotes.cs → MaintenanceNotes.cs（三个 Describe 重载）、BlobGcAllowanceGate.EvaluateConfig（静态纯函数，不消费"本进程已用过一次"）、RawDataCleanupHostedService 与 BlobGcHostedService（关闭日志 Information→Warning 并带 note，启用/循环中关闭也写 note）
+   - 口径: 只加说明不改行为；note 是"配置事实"不是"运行事实"；两段成立才拼（dryRun + 放行无效），全不成立返回 null
+   - 实测（/api/monitor/status）: 默认态 rawDataCleanup/blobGc 均 enabled=False outcome=disabled，note 分别点名 RetentionDays=30/MaxRecords=5000 不生效与孤儿块只增不减，启动各一条 [Warning]；开启+dryRun（initialDelay=0，等 26s）rawDataCleanup outcome=ok scanned=0 selected=0 cleared=0，blobGc outcome=ok total=4 orphans=4 deleted=0 recordsScanned=0，note 同时报 dryRun 不删与"allowEmptyReferenceSet=true 但没给 allowUntil 等于没放行"
+   - 边界: 默认部署一次启动共 3 条这类 Warning（有意为之）；"已用过一次窗口"不进 note，只看当轮 already-used 日志；不阻断、/health 仍 200
+   - 单测: 7 例（RawData 关闭/dryRun、BlobGc 关闭/dryRun、放行缺时间戳、窗口过期、健康态返回 null），总数 409

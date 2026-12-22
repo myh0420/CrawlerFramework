@@ -1119,12 +1119,15 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 - **计数与日志同源**：`counters` 就是这一轮返回值的字段，字段名与日志里的一致，对照着看不会出现两个数。
 - `dryRun` 下 `cleared`/`deleted` 恒为 0，要看"预计会动多少"读 `selected`/`orphans`。
 
-**`note`：当前配置下"不会发生什么"。** 有些空转靠 `enabled` 与 `outcome` 看不出来：
+**`note`：当前配置下"不会发生什么"。** 三个维护任务都会带这条字段。空转靠 `enabled` 与 `outcome` 看不出来：
 
-- `apiIndexRetention` 关闭时，`MaxEntries` 与 `RetentionDays` 一个都不生效（索引只会增长），但状态里只看到 `enabled=false`；
-- 开启但 `dryRun=true` 时会跑、会算、`counters.pruned=N`，**却一条都不删**——`pruned=0` 很容易被读成"没有过期条目"。
+| 任务 | 关闭时 | 开启 + `dryRun` 时 |
+|---|---|---|
+| `apiIndexRetention` | `MaxEntries` / `RetentionDays` 都不参与计算，索引只增不减 | `counters.pruned=N` 但一条不删 |
+| `rawDataCleanup` | `RetentionDays` / `MaxRecords` 都不参与计算，原始字节留住 | `counters.selected=N` 但一个字节不清 |
+| `blobGc` | 孤儿块不回收，`blobs` 目录只增不减 | `counters.orphans=N` 但不删文件 |
 
-所以 `apiIndexRetention` 会带一条人话说明（报的是**实际生效值**，文件后端上限是 5 万）：
+`apiIndexRetention` 关闭时（报的是**实际生效值**，文件后端上限是 5 万）：
 
 ```json
 "apiIndexRetention": {
@@ -1134,13 +1137,25 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 }
 ```
 
-开启且 `dryRun=true` 时：
+`rawDataCleanup` 关闭时：
 
 ```json
-"note": "dryRun=true：会按计划运行并报数，但只统计不删除，接口索引条目不会被真正回收"
+"note": "enabled=false：定时清理不会运行，RetentionDays=30 与 MaxRecords=5000 都不会生效，已存的原始字节不会被回收"
 ```
 
-开起来且关掉 `dryRun`（真的会删）时 `note` 为 `null`——不留常驻空话。关闭状态下启动日志也会给一条 `[Warning]`，同样点名两个不生效的上限。`note` 跟着状态走：跑完一轮不会被冲掉，重新读配置时才更新。
+`blobGc` 还有一种更阴的空转：**放行开关看着开了、其实没放行**。下面这条 `note` 是两个事实拼起来的（`dryRun` 不删 + 空引用集仍被拦）：
+
+```json
+"blobGc": {
+  "task": "blobGc", "enabled": true, "outcome": "ok",
+  "note": "dryRun=true：会按计划扫描并报数（orphans 是候选数），但不会删除任何文件；allowEmptyReferenceSet=true 但没给 allowUntil，空引用集仍会被拦截（等于没放行）",
+  "counters": { "total": 4, "referenced": 0, "orphans": 4, "deleted": 0, "recordsScanned": 0 }
+}
+```
+
+这四种放行配置都会在 `note` 里被点名：缺 `allowUntil`、`allowUntil` 不是合法 ISO 8601、窗口已过期（不顺延）、只给 `allowUntil` 不给开关（时间戳被忽略）。`note` 只描述配置事实，"本进程已用过一次窗口"属于运行事实，只在当轮日志的 `already-used` 警告里出现。
+
+真删、且放行意图有效（或压根没配）时 `note` 为 `null`——不留常驻空话。**三个任务关闭时各有一条 `[Warning]`**（默认部署一次启动共 3 条），文字与 `note` 同源。`note` 跟着状态走：跑完一轮不会被冲掉，重新读配置时才更新。
 
 #### 接口索引的体积：为什么文件后端默认只留 5 万条
 
