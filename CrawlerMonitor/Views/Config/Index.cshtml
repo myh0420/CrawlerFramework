@@ -318,7 +318,9 @@
             setValue('Proxy.TestIntervalMinutes', config.CrawlerConfig.Proxy.testIntervalMinutes);
 
             // 存储配置
-            setValue('Storage.Type', config.CrawlerConfig.Storage.Type);
+            // 这一段的键名要跟着 /api/config 的实际响应走：外层 CrawlerConfig/Basic 是 PascalCase，
+            // 叶子节点是 camelCase；Storage.type 是小写 t（曾经按 Type 读，下拉框一直是空的）
+            setValue('Storage.Type', config.CrawlerConfig.Storage.type ?? config.CrawlerConfig.Storage.Type);
             setValue('Storage.FileSystemPath', config.CrawlerConfig.Storage.fileSystemPath);
             setValue('Storage.DatabaseConnection', config.CrawlerConfig.Storage.databaseConnection);
 
@@ -342,7 +344,9 @@
                 if (result.success) {
                     showSuccess('Configuration saved successfully');
                 } else {
-                    showError('Failed to save configuration: ' + (result.error || 'Unknown error'));
+                    // 400 时后端回的是 errors[]（没有 error 字段），只读 result.error 会永远显示 Unknown
+                    const detail = (result.errors && result.errors[0]) || result.error || 'Unknown error';
+                    showError('Failed to save configuration: ' + detail);
                 }
             } catch (error) {
                 console.error('Save failed:', error);
@@ -508,7 +512,8 @@
                 const response = await fetch('/api/config/validate', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(config)
+                    // 后端默认只验"已保存的配置"；整份表单包在 draft 里才是"验我改的这份"
+                    body: JSON.stringify({ draft: config })
                 });
 
                 const result = await response.json();
@@ -542,18 +547,30 @@
             errorsDiv.innerHTML = '';
             warningsDiv.innerHTML = '';
 
-            if (result.errors && result.errors.length > 0) {
+            // 后端可能回 400/500（{success:false,error:...}）或校验结果（isValid/errors/warnings），
+            // 两种都别让数组解引用把面板打成一片空白
+            const errors = result.errors || [];
+            const warnings = result.warnings || [];
+            const isValid = result.isValid ?? (errors.length === 0 && warnings.length === 0);
+            const scope = result.source === 'draft' ? '（校验的是当前表单内容，未保存）' : '（校验的是已保存的配置）';
+
+            if (result.error && errors.length === 0) {
+                errorsDiv.innerHTML = '<div class="alert alert-danger"><strong>Errors:</strong><ul><li>' +
+                    result.error + '</li></ul></div>';
+            }
+
+            if (errors.length > 0) {
                 errorsDiv.innerHTML = '<div class="alert alert-danger"><strong>Errors:</strong><ul>' +
-                    result.errors.map(error => `<li>${error}</li>`).join('') + '</ul></div>';
+                    errors.map(error => `<li>${error}</li>`).join('') + '</ul></div>';
             }
 
-            if (result.warnings && result.warnings.length > 0) {
+            if (warnings.length > 0) {
                 warningsDiv.innerHTML = '<div class="alert alert-warning"><strong>Warnings:</strong><ul>' +
-                    result.warnings.map(warning => `<li>${warning}</li>`).join('') + '</ul></div>';
+                    warnings.map(warning => `<li>${warning}</li>`).join('') + '</ul></div>';
             }
 
-            if (result.errors.length === 0 && result.warnings.length === 0) {
-                errorsDiv.innerHTML = '<div class="alert alert-success">Configuration is valid!</div>';
+            if (isValid) {
+                errorsDiv.innerHTML = '<div class="alert alert-success">Configuration is valid! ' + scope + '</div>';
             }
 
             container.style.display = 'block';

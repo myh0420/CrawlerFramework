@@ -9,6 +9,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
     using CrawlerFramework.CrawlerEntity.Configuration;
     using CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration;
     using CrawlerFramework.CrawlerMonitor.Filters;
+    using CrawlerFramework.CrawlerMonitor.Models;
     using Microsoft.AspNetCore.Mvc;
 
     // [ApiController]
@@ -167,15 +168,26 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
         }
 
         /// <summary>
-        /// 验证当前配置.
+        /// 验证配置：带 <c>draft</c> 时验证请求体里的草稿（表单还没保存也能验），否则验证当前生效配置.
+        /// 之前无参实现只能验"已保存的配置"，页面却把整份表单 POST 上来，用户改了表单点验证得到的
+        /// 仍是旧配置的结论；用 <c>draft</c> 包一层既不改变老调用方（空体仍是验当前配置），又能验草稿。
         /// </summary>
+        /// <param name="request">可选的草稿验证请求.</param>
         /// <returns>验证结果.</returns>
         [HttpPost("validate")]
 
         [Route("/api/config/validate")]
-        public IActionResult ValidateCurrentConfig()
+        public IActionResult ValidateCurrentConfig([FromBody] DraftValidationRequest? request = null)
         {
-            var config = this.configService.GetCurrentConfig();
+            var isDraft = request?.Draft != null;
+            var config = request?.Draft ?? this.configService.GetCurrentConfig();
+
+            if (isDraft)
+            {
+                // 草稿同样要补齐显式 null 节，否则校验器看到 null 节会报和真实保存不一致的错
+                ConfigSectionNormalizer.FillMissingSections(config);
+            }
+
             var result = this.configValidator.Validate(config);
 
             return this.Ok(new
@@ -183,6 +195,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
                 isValid = result.IsValid,
                 errors = result.Errors,
                 warnings = result.Warnings,
+                source = isDraft ? "draft" : "current",
             });
         }
 

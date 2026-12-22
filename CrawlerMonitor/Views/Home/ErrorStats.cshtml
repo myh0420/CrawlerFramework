@@ -260,24 +260,38 @@
             }
         }
 
+        // 同一个后端可能给出两种命名：匿名对象走 MVC 默认 camelCase（totalErrors），
+        // Dictionary<string,object> 则原样保留键名（/api/export/statistics 就是 Status/Uptime）。
+        // 这里两种都认，别让"字段名首字母"决定页面显示对不对。
+        function pick(obj, ...names) {
+            if (!obj) return undefined;
+            for (const name of names) {
+                if (obj[name] !== undefined && obj[name] !== null) return obj[name];
+            }
+            return undefined;
+        }
+
         // 更新错误概览
         function updateErrorOverview(stats) {
-            document.getElementById('totalErrors').textContent = stats.TotalErrors || 0;
-            document.getElementById('networkErrors').textContent = stats.NetworkErrors || 0;
-            document.getElementById('parseErrors').textContent = stats.ParseErrors || 0;
+            document.getElementById('totalErrors').textContent = pick(stats, 'totalErrors', 'TotalErrors') ?? 0;
+            document.getElementById('networkErrors').textContent = pick(stats, 'networkErrors', 'NetworkErrors') ?? 0;
+            document.getElementById('parseErrors').textContent = pick(stats, 'parseErrors', 'ParseErrors') ?? 0;
             // 空壳页：HTTP 成功但没内容，别让“0 失败”把它盖过去
-            document.getElementById('shellOnlyPages').textContent = stats.ShellOnlyPages || 0;
-            document.getElementById('antiBotErrors').textContent = stats.AntiBotErrors || 0;
-            document.getElementById('timeoutErrors').textContent = stats.TimeoutErrors || 0;
-            document.getElementById('errorRate').textContent = stats.ErrorRate ? stats.ErrorRate.toFixed(2) + '%' : '0.00%';
+            document.getElementById('shellOnlyPages').textContent = pick(stats, 'shellOnlyPages', 'ShellOnlyPages') ?? 0;
+            document.getElementById('antiBotErrors').textContent = pick(stats, 'antiBotErrors', 'AntiBotErrors') ?? 0;
+            document.getElementById('timeoutErrors').textContent = pick(stats, 'timeoutErrors', 'TimeoutErrors') ?? 0;
+
+            const rate = pick(stats, 'errorRate', 'ErrorRate');
+            document.getElementById('errorRate').textContent = rate ? Number(rate).toFixed(2) + '%' : '0.00%';
         }
 
         // 更新错误分布图表
         function updateErrorDistribution(distribution) {
-            if (!distribution.Distribution) return;
+            const items = pick(distribution, 'distribution', 'Distribution');
+            if (!items) return;
 
-            const labels = distribution.Distribution.map(item => item.ErrorType);
-            const data = distribution.Distribution.map(item => item.Count);
+            const labels = items.map(item => pick(item, 'errorType', 'ErrorType'));
+            const data = items.map(item => pick(item, 'count', 'Count'));
 
             errorDistributionChart.data.labels = labels;
             errorDistributionChart.data.datasets[0].data = data;
@@ -286,17 +300,18 @@
 
         // 更新最近错误列表
         function updateRecentErrors(recentErrors) {
-            if (!recentErrors.Errors) return;
+            const rows = pick(recentErrors, 'errors', 'Errors');
+            if (!rows) return;
 
             const errorList = document.getElementById('recentErrorsList');
             errorList.innerHTML = ''; // 清空现有内容
 
-            recentErrors.Errors.forEach(error => {
+            rows.forEach(error => {
                 const row = document.createElement('tr');
 
                 // URL列
                 const urlCell = document.createElement('td');
-                urlCell.textContent = error.Url;
+                urlCell.textContent = pick(error, 'url', 'Url');
                 urlCell.style.maxWidth = '300px';
                 urlCell.style.overflow = 'hidden';
                 urlCell.style.textOverflow = 'ellipsis';
@@ -304,7 +319,7 @@
 
                 // 错误类型列
                 const errorTypeCell = document.createElement('td');
-                const errorType = error.ErrorType || 'Unknown';
+                const errorType = pick(error, 'errorType', 'ErrorType') || 'Unknown';
                 const errorTypeSpan = document.createElement('span');
                 errorTypeSpan.className = `error-type error-type-${errorType.toLowerCase()}`;
                 errorTypeSpan.textContent = errorType;
@@ -313,19 +328,20 @@
                 // 状态码列
                 const statusCodeCell = document.createElement('td');
                 const statusCodeSpan = document.createElement('span');
-                if (error.StatusCode >= 400 && error.StatusCode < 500) {
+                const statusCode = pick(error, 'statusCode', 'StatusCode');
+                if (statusCode >= 400 && statusCode < 500) {
                     statusCodeSpan.className = 'status-code status-code-4xx';
-                } else if (error.StatusCode >= 500) {
+                } else if (statusCode >= 500) {
                     statusCodeSpan.className = 'status-code status-code-5xx';
                 } else {
                     statusCodeSpan.className = 'status-code status-code-other';
                 }
-                statusCodeSpan.textContent = error.StatusCode || 'N/A';
+                statusCodeSpan.textContent = statusCode || 'N/A';
                 statusCodeCell.appendChild(statusCodeSpan);
 
                 // 错误消息列
                 const errorMessageCell = document.createElement('td');
-                errorMessageCell.textContent = error.ErrorMessage;
+                errorMessageCell.textContent = pick(error, 'errorMessage', 'ErrorMessage');
                 errorMessageCell.style.maxWidth = '300px';
                 errorMessageCell.style.overflow = 'hidden';
                 errorMessageCell.style.textOverflow = 'ellipsis';
@@ -333,13 +349,13 @@
 
                 // 重试计数列
                 const retryCountCell = document.createElement('td');
-                retryCountCell.textContent = error.RetryCount || 0;
+                retryCountCell.textContent = pick(error, 'retryCount', 'RetryCount') || 0;
 
                 // 时间戳列
                 const timestampCell = document.createElement('td');
                 const timestampSpan = document.createElement('span');
                 timestampSpan.className = 'timestamp';
-                timestampSpan.textContent = new Date(error.Timestamp).toLocaleString();
+                timestampSpan.textContent = new Date(pick(error, 'timestamp', 'Timestamp')).toLocaleString();
                 timestampCell.appendChild(timestampSpan);
 
                 // 添加到行

@@ -309,9 +309,30 @@
             'Running': 'status-running',
             'Paused': 'status-paused', 
             'Stopped': 'status-stopped',
+            'Stopping': 'status-stopped',
+            'Completed': 'status-stopped',
             'Error': 'status-error',
             'Idle': 'status-stopped'
         };
+
+        // 枚举在 JSON 里是数字（Idle=0 … Error=6），这里转成名字，别让页面显示 "0"
+        const statusNames = ['Idle', 'Running', 'Paused', 'Stopping', 'Stopped', 'Completed', 'Error'];
+
+        function statusName(value) {
+            if (typeof value === 'number') return statusNames[value] || 'Unknown';
+            return value || 'Unknown';
+        }
+
+        // SignalR 的匿名对象走 camelCase（实测 status / isRunning），
+        // statistics 来自 Dictionary 所以保留 PascalCase（Status / ProcessedCount）。
+        // 前端两种都认，别让"首字母"决定页面是否静默显示 0。
+        function pick(obj, ...names) {
+            if (!obj) return undefined;
+            for (const name of names) {
+                if (obj[name] !== undefined && obj[name] !== null) return obj[name];
+            }
+            return undefined;
+        }
 
         // 初始化：先连上再请求状态，否则首次 invoke 必然失败（以前这里没 await，异常被 catch 吞掉）
         document.addEventListener('DOMContentLoaded', async function() {
@@ -394,21 +415,21 @@
 
                 // 注册事件处理器（字段名必须和 CrawlerEventBroadcaster 发的一致）
                 connection.on('CrawlCompleted', (data) => {
-                    addLogEntry(`Completed: ${data.Url} · ${formatSize(data.ContentLength)} · 发现 ${data.DiscoveredUrlCount} 个链接`, 'success');
+                    addLogEntry(`Completed: ${pick(data, 'url', 'Url')} · ${formatSize(pick(data, 'contentLength', 'ContentLength'))} · 发现 ${pick(data, 'discoveredUrlCount', 'DiscoveredUrlCount')} 个链接`, 'success');
                     updateUrlList(data);
                 });
 
                 connection.on('CrawlError', (data) => {
-                    addLogEntry(`Error[${data.ErrorType || 'Unknown'}]: ${data.Url} - ${data.ErrorMessage}`, 'error');
+                    addLogEntry(`Error[${pick(data, 'errorType', 'ErrorType') || 'Unknown'}]: ${pick(data, 'url', 'Url')} - ${pick(data, 'errorMessage', 'ErrorMessage')}`, 'error');
                 });
 
                 connection.on('UrlDiscovered', (data) => {
-                    addLogEntry(`Discovered: ${data.SourceUrl || 'seed'} 新增 ${data.AddedUrls} 个链接（本条共 ${data.DiscoveredUrlCount} 个）`, 'info');
+                    addLogEntry(`Discovered: ${pick(data, 'sourceUrl', 'SourceUrl') || 'seed'} 新增 ${pick(data, 'addedUrls', 'AddedUrls')} 个链接（本条共 ${pick(data, 'discoveredUrlCount', 'DiscoveredUrlCount')} 个）`, 'info');
                 });
 
                 connection.on('StatusChanged', (data) => {
                     updateStatusDisplay(data);
-                    addLogEntry(`Status: ${data.PreviousStatus} → ${data.Status}: ${data.Message}`, 'warning');
+                    addLogEntry(`Status: ${statusName(pick(data, 'previousStatus', 'PreviousStatus'))} → ${statusName(pick(data, 'status', 'Status'))}: ${pick(data, 'message', 'Message')}`, 'warning');
                 });
 
                 connection.on('CurrentStatus', (data) => {
@@ -416,10 +437,10 @@
                 });
 
                 connection.on('ControlResult', (data) => {
-                    if (data.Success) {
-                        addLogEntry(`Control: ${data.Message}`, 'success');
+                    if (pick(data, 'success', 'Success')) {
+                        addLogEntry(`Control: ${pick(data, 'message', 'Message')}`, 'success');
                     } else {
-                        addLogEntry(`Control Error: ${data.Message}`, 'error');
+                        addLogEntry(`Control Error: ${pick(data, 'message', 'Message')}`, 'error');
                     }
                 });
 
@@ -513,27 +534,31 @@
 
         function updateCurrentStatus(data) {
             updateStatusDisplay({
-                Status: data.Status,
-                IsRunning: data.IsRunning,
-                Uptime: data.Uptime
+                Status: statusName(pick(data, 'status', 'Status')),
+                IsRunning: pick(data, 'isRunning', 'IsRunning'),
+                Uptime: pick(data, 'uptime', 'Uptime')
             });
-            
-            if (data.Statistics) {
-                updateStatisticsDisplay(data.Statistics);
+
+            const stats = pick(data, 'statistics', 'Statistics');
+            if (stats) {
+                updateStatisticsDisplay(stats);
             }
-            
-            if (data.CrawlState) {
-                updateProgressData(data.CrawlState);
+
+            const crawlState = pick(data, 'crawlState', 'CrawlState');
+            if (crawlState) {
+                updateProgressData(crawlState);
             }
         }
 
         function updateProgressData(crawlState) {
-            document.getElementById('processedCount').textContent = crawlState.TotalUrlsProcessed || 0;
-            document.getElementById('errorCount').textContent = crawlState.TotalErrors || 0;
-            
+            const processed = pick(crawlState, 'totalUrlsProcessed', 'TotalUrlsProcessed') || 0;
+            const discovered = pick(crawlState, 'totalUrlsDiscovered', 'TotalUrlsDiscovered') || 0;
+
+            document.getElementById('processedCount').textContent = processed;
+            document.getElementById('errorCount').textContent = pick(crawlState, 'totalErrors', 'TotalErrors') || 0;
+
             // 更新进度条
-            const total = (crawlState.TotalUrlsProcessed || 0) + (crawlState.TotalUrlsDiscovered || 0);
-            const processed = crawlState.TotalUrlsProcessed || 0;
+            const total = processed + discovered;
             const progress = total > 0 ? (processed / total) * 100 : 0;
             document.getElementById('progressFill').style.width = `${progress}%`;
         }
@@ -558,7 +583,7 @@
         function updateStatusDisplay(status) {
             const statusText = document.getElementById('statusText');
             const statusIndicator = document.getElementById('statusIndicator');
-            const currentStatus = status.CurrentStatus || status.Status || 'Unknown';
+            const currentStatus = statusName(pick(status, 'currentStatus', 'CurrentStatus') ?? pick(status, 'status', 'Status'));
 
             statusText.textContent = currentStatus;
 
@@ -567,17 +592,25 @@
             statusIndicator.classList.add(statusClasses[currentStatus] || 'status-stopped');
 
             // 运行时间以服务端 Uptime（分钟）为准，不再本地 +0.5 假自增
-            if (typeof status.Uptime === 'number') {
-                document.getElementById('uptime').textContent = status.Uptime.toFixed(1);
+            const uptime = pick(status, 'uptime', 'Uptime');
+            if (typeof uptime === 'number') {
+                document.getElementById('uptime').textContent = uptime.toFixed(1);
             }
         }
 
         function updateStatisticsDisplay(stats) {
             if (!stats) return;
 
-            document.getElementById('totalUrls').textContent = stats.TotalUrlsProcessed || 0;
-            if (stats.Memory && typeof stats.Memory.Used === 'number') {
-                document.getElementById('memoryUsage').textContent = Math.round(stats.Memory.Used);
+            // statistics 是 Dictionary<string,object>（ProcessedCount / QueueLength …），
+            // 老代码读的是 TotalUrlsProcessed——那个字段在这个字典里根本不存在
+            const processed = pick(stats, 'processedCount', 'ProcessedCount', 'totalUrlsProcessed', 'TotalUrlsProcessed');
+            if (processed !== undefined) {
+                document.getElementById('totalUrls').textContent = processed;
+            }
+
+            const used = pick(stats, 'memory', 'Memory')?.used ?? pick(stats, 'memoryUsed', 'MemoryUsed');
+            if (typeof used === 'number') {
+                document.getElementById('memoryUsage').textContent = Math.round(used);
             }
         }
 
@@ -612,7 +645,7 @@
             
             // URL列
             const urlCell = document.createElement('td');
-            urlCell.textContent = data.Url || 'Unknown';
+            urlCell.textContent = pick(data, 'url', 'Url') || 'Unknown';
             urlCell.style.maxWidth = '300px';
             urlCell.style.overflow = 'hidden';
             urlCell.style.textOverflow = 'ellipsis';
@@ -620,17 +653,18 @@
             
             // 状态列：CrawlCompleted 事件里没有 StatusCode，用成功/失败标记，别再显示 "N/A"
             const statusCell = document.createElement('td');
-            const failed = data.IsSuccess === false;
+            const failed = pick(data, 'isSuccess', 'IsSuccess') === false;
             statusCell.textContent = failed ? 'Fail' : 'OK';
             statusCell.style.color = failed ? '#dc3545' : '#28a745';
             
             // 内容类型列
             const typeCell = document.createElement('td');
-            typeCell.textContent = data.ContentType || 'Unknown';
+            typeCell.textContent = pick(data, 'contentType', 'ContentType') || 'Unknown';
             
             // 大小列
             const sizeCell = document.createElement('td');
-            sizeCell.textContent = data.ContentLength ? `${(data.ContentLength / 1024).toFixed(2)} KB` : 'N/A';
+            const length = pick(data, 'contentLength', 'ContentLength');
+            sizeCell.textContent = length ? `${(length / 1024).toFixed(2)} KB` : 'N/A';
             
             // 时间列
             const timeCell = document.createElement('td');
