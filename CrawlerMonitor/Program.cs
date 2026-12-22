@@ -78,6 +78,11 @@ internal class Program
         // 后台服务写、/status 读，放在单例里而不是让它们各写各的静态字段
         builder.Services.AddSingleton<CrawlerFramework.CrawlerCore.Maintenance.MaintenanceStatusRegistry>();
 
+        // 存储初始化挪到后台：MySQL 冷启动建表实测 1~2 分钟，修前是在 app.RunAsync() 之前 await 的，
+        // 那段时间端口根本没监听，探活只能拿到"连接被拒"，编排层据此重启一个其实正常的进程。
+        builder.Services.AddSingleton<StorageStartupState>();
+        builder.Services.AddHostedService<StorageStartupBootstrap>();
+
         var app = builder.Build();
 
         // 启动体检：缺组件只报警不拦启动，但要把“装什么”说清楚，别让能力静默降级。
@@ -96,20 +101,9 @@ internal class Program
 
         capabilityLogger.LogInformation("能力自检完成，整体状态: {Status}", capabilityReport.Status);
 
-        // 存储初始化不能只挂在 /health 上：SQLite 的连接是懒打开的（要 InitializeAsync 才 OpenAsync），
-        // 第一个打到 /statistics、/api-responses 这类端点的请求会拿到 "The connection is not open"。
-        // 这里启动时先初始化一次；失败不拦启动（/health 会继续报不健康），但必须把原因写进日志。
-        try
-        {
-            await app.Services.GetRequiredService<IStorageProvider>().InitializeAsync();
-            capabilityLogger.LogInformation(
-                "存储已初始化：{Storage}",
-                app.Services.GetRequiredService<IStorageProvider>().GetType().Name);
-        }
-        catch (Exception ex)
-        {
-            capabilityLogger.LogError(ex, "存储初始化失败，统计与索引端点会不可用；/health 会继续暴露该状态");
-        }
+        // 存储初始化原来在这里 await：SQLite/文件是毫秒级看不出问题，MySQL 冷启动要 1~2 分钟，
+        // 期间端口不监听、探活一律连接被拒。现在交给 StorageStartupBootstrap 在后台跑
+        // （见 builder.Services.AddHostedService<StorageStartupBootstrap>()），状态由 /health 与 /ready 读取。
 
         // Configure the HTTP request pipeline.
         if (!app.Environment.IsDevelopment())
@@ -165,47 +159,60 @@ internal class Program
 
         // API routes
         // 健康检查：容器编排与负载均衡靠它判断实例是否可用。
-        // 这里只探“存储能不能初始化”，不查统计（COUNT 在大表上会把探活拖成秒级）。
+        // 这里只读存储初始化状态，不查统计（COUNT 在大表上会把探活拖成秒级），也不再自己触发初始化——
+        // 那会和后台初始化抢同一把锁，把探活拖成按超时失败。
         var startupUtc = DateTime.UtcNow;
-        app.MapGet("/health", async (IServiceProvider services, CancellationToken cancellationToken) =>
+        app.MapGet("/health", (IServiceProvider services) =>
         {
             var storage = services.GetRequiredService<IStorageProvider>();
+            var startup = services.GetRequiredService<StorageStartupState>().Snapshot();
             var engine = services.GetService<CrawlerEngine>();
             var capabilities = services.GetRequiredService<CapabilityProbe>().Probe();
 
-            try
+            var payload = new
             {
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeout.CancelAfter(TimeSpan.FromSeconds(3));
-                await storage.InitializeAsync().WaitAsync(timeout.Token);
-
-                // degraded 仍返回 200：容器探活只看“能不能服务”，能力缺失不该触发重启循环
-                return Results.Json(new
+                // 初始化期间报 starting 而不是 unhealthy：进程能收请求，只是后端还没建完表
+                status = startup.Starting ? "starting" : (startup.Ready ? capabilities.Status : "unhealthy"),
+                storage = storage.GetType().Name,
+                storageReady = startup.Ready,
+                storageState = startup.Phase.ToString(),
+                storageInitSeconds = startup.ElapsedSeconds,
+                storageError = startup.Error,
+                crawler = engine?.CurrentStatus.ToString() ?? "not-registered",
+                uptimeSeconds = (long)(DateTime.UtcNow - startupUtc).TotalSeconds,
+                capabilities = capabilities.Checks.Select(c => new
                 {
-                    status = capabilities.Status,
-                    storage = storage.GetType().Name,
-                    crawler = engine?.CurrentStatus.ToString() ?? "not-registered",
-                    uptimeSeconds = (long)(DateTime.UtcNow - startupUtc).TotalSeconds,
-                    capabilities = capabilities.Checks.Select(c => new
-                    {
-                        name = c.Name,
-                        status = c.Status.ToString(),
-                        detail = c.Detail,
-                    }),
-                    timeUtc = DateTime.UtcNow,
-                });
-            }
-            catch (Exception ex)
+                    name = c.Name,
+                    status = c.Status.ToString(),
+                    detail = c.Detail,
+                }),
+                timeUtc = DateTime.UtcNow,
+            };
+
+            // 只有初始化真失败才 503：那确实不能服务。starting/degraded 都 200，
+            // 否则"建表要 90 秒"会被当成"进程挂了"，重启循环永远跑不完初始化
+            return startup.Phase == StorageStartupPhase.Failed
+                ? Results.Json(payload, statusCode: StatusCodes.Status503ServiceUnavailable)
+                : Results.Json(payload);
+        });
+
+        // 就绪探针：与 /health 分开，才能既不被重启、又不被提前导流
+        // 初始化中 / 失败一律 503（别送流量），成功 200；liveness 继续用 /health
+        app.MapGet("/ready", (IServiceProvider services) =>
+        {
+            var startup = services.GetRequiredService<StorageStartupState>().Snapshot();
+            var payload = new
             {
-                return Results.Json(
-                    new
-                    {
-                        status = "unhealthy",
-                        storage = storage.GetType().Name,
-                        error = ex.Message,
-                    },
-                    statusCode: StatusCodes.Status503ServiceUnavailable);
-            }
+                ready = startup.Ready,
+                storage = startup.StorageName,
+                state = startup.Phase.ToString(),
+                elapsedSeconds = startup.ElapsedSeconds,
+                error = startup.Error,
+            };
+
+            return startup.Ready
+                ? Results.Json(payload)
+                : Results.Json(payload, statusCode: StatusCodes.Status503ServiceUnavailable);
         });
 
         app.MapHub<CrawlerHub>("/crawlerHub");
