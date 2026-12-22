@@ -1179,6 +1179,21 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 
 注意 `POST /api/config` 的语义是**整份替换**：请求体里没出现的建模键会被默认值覆盖。正确用法是"`GET /api/config` 拿一份 → 改要改的 → `POST` 回去"，不要手写片段。
 
+**`ConfigCenter` 这一段改不了，会明确拒绝（以前是静默无效）。** `ConfigCenter` 决定"配置从哪里读"（文件还是 Consul），在进程启动时由 `ConfigServiceFactory` 一次性选定，写路径既不写它、也不会热更新。所以：
+
+- 请求体里改了 `configCenter` 的任意字段（`enabled` / `type` / `consul.address` / `configPrefix` / `refreshIntervalSeconds` / `datacenter` / `token`）→ `400`，`configCenterChanges` 点名差异；
+- 想让改动生效，改 `appsettings.json` 后**重启进程**；
+- 原样回传（`GET` → `POST`）不算改动，照常 `200`，所以上面的推荐用法不受影响；
+- 差异信息里**不会回显 token 值**，只说"已设置的值被修改"。
+
+```json
+{
+  "success": false,
+  "errors": ["ConfigCenter cannot be changed through this endpoint: it is read once at startup ..."],
+  "configCenterChanges": ["configCenter.consul.address: http://localhost:8500 -> http://consul.internal:8500"]
+}
+```
+
 另外：整个索引的裁剪是一次性的内存峰值操作——10 万条裁剪时进程内存会从 235MB 冲到 382MB（`ToList` + 序列化缓冲），不要在内存本来就紧的机器上把上限调到几十万。
 
 存储连接在 Monitor **启动时**就会初始化一次（SQLite 的连接是懒打开的，之前只有 `/health` 会触发初始化，导致重启后第一个打统计/索引端点的请求拿到 `The connection is not open`）。`/health` 仍然每次幂等初始化一次，失败只记日志、不拦启动。

@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 390 个测试
+    ├── CrawlerCore.Tests                     # 396 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -539,3 +539,10 @@ CrawlerMonitor
    - 修后实测（同一份 body）: POST proxy=null → 200 {"success":true,...,"normalizedSections":["crawlerConfig.proxy"]}；GET 里 proxy 回来且 enabled=False、testIntervalMinutes=30，同 body 的 maxConcurrentTasks=11 也生效；写回 appsettings.json 仍是 Logging/Monitor/crawlerConfig/allowedHosts 四段（15.39 未回归）；日志 NRE 0 条；body='null' → 400 {"errors":["Request body is required"]}；/health 200
    - 边界: HTTP 路径上校验器那条"已按默认值处理"warning 不会出现（控制器先补好，信息走 normalizedSections），它只在别的直接调校验器的路径上出现；只处理整节 null，字段级 null 仍归 15.37/15.38；POST /api/config 语义仍是整份替换，body 里缺的建模键会被默认值覆盖（正确用法是 GET→改→POST）
    - 单测: 9 例（proxy null 补齐且校验通过 / 根下三节全 null / 七处深处 null 逐条点名 / 完整配置空操作且引用不变 / 幂等 / 传 null 不抛 / Validate(null) 返回错误 / 补齐不放水 / 从 JSON 复现前提），总数 390
+28. **ConfigCenter 改成明确拒绝（不再静默无效）**
+   - 问题: ConfigCenter 决定"配置从哪里读"，启动时由 ConfigServiceFactory 一次性选定（文件 or Consul），写路径不合并这一段、也不会热更新；于是 POST /api/config 改它等于静默无效——接口回 {"success":true}，文件与运行中的服务都没变
+   - 文件: CrawlerCore/Configuration/ConfigCenterChangeDetector.cs（DescribeChanges 逐字段比对 enabled / type / consul.address / configPrefix / refreshIntervalSeconds / datacenter / token）；ConfigController.UpdateConfig（校验后、保存前比对，有差异 400 + configCenterChanges）
+   - 口径: 两边 null 按默认实例比较（同 ⑯）；空串与默认值等价；token 只报"已设置的值被修改"，两端都不回显（差异信息本身也是输出）
+   - 实测（CrawlerMonitor.exe 127.0.0.1:5353）: GET configCenter enabled=False type=Consul address=http://localhost:8500；原样回传 → 200 {"success":true,...,"normalizedSections":[]}（GET→改→POST 用法不被误拒）；改 consul.address → 400 且 configCenterChanges 点名 "configCenter.consul.address: http://localhost:8500 -> http://consul.internal:8500"；改 enabled+token → 400，changes 为 ["configCenter.enabled: False -> True","configCenter.consul.token: 已设置的值被修改"]，响应里没有 token 值；被拒后文件内容完全一致且文件里没有 configCenter 段；/health 200
+   - 边界: 想做成可改需要"改文件 + 必须重启"甚至自重启，还要处理重启后连不上 Consul 的回退（无真实 Consul 夹具），不在本轮；拒绝的是这一段变更，整份请求 400，不会保存一半
+   - 单测: 6 例（原样回传无差异 / 两边 null 按默认 / 开关翻转点名 / 连接参数逐字段点名 / token 只报被改不回显 / 空串不算改），总数 396
