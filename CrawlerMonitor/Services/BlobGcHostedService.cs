@@ -220,7 +220,7 @@ public sealed class BlobGcHostedService : BackgroundService
             }
 
             this.logger.LogInformation(
-                "内容块回收完成：总数 {Total}，被引用 {Referenced}，孤儿 {Orphan}，删除 {Deleted}，释放 {Bytes} 字节，失败 {Errors}（dryRun={DryRun}，引用集 {Scanned} 条/读失败 {Unreadable}）",
+                "内容块回收完成：总数 {Total}，被引用 {Referenced}，孤儿 {Orphan}，删除 {Deleted}，释放 {Bytes} 字节，失败 {Errors}（dryRun={DryRun}，引用集扫描 {Scanned}/读失败 {Unreadable}）",
                 result.TotalBlobs,
                 result.ReferencedBlobs,
                 result.OrphanBlobs,
@@ -228,7 +228,7 @@ public sealed class BlobGcHostedService : BackgroundService
                 result.DeletedBytes,
                 result.Errors.Count,
                 options.DryRun,
-                result.RecordsScanned,
+                ReferenceScanReporting.DescribeForLog(result.RecordsScanned),
                 result.RecordsUnreadable);
 
             if (options.DryRun && result.OrphanBlobs > 0)

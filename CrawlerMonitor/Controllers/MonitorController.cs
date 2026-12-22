@@ -706,6 +706,8 @@ public class MonitorController : ControllerBase
                         deletedBytes = result.DeletedBytes,
                         errors = result.Errors,
                         recordsScanned = result.RecordsScanned,
+                        recordsScannedReported = ReferenceScanReporting.IsReported(result.RecordsScanned),
+                        recordsScannedNote = ReferenceScanReporting.Describe(result.RecordsScanned),
                         recordsUnreadable = result.RecordsUnreadable,
                         referenceSetComplete = result.ReferenceSetComplete,
                         scheduledAllowance = new
@@ -725,6 +727,8 @@ public class MonitorController : ControllerBase
                         error = ex.Message,
                         reason = ex.Reason.ToString(),
                         recordsScanned = ex.RecordsScanned,
+                        recordsScannedReported = ReferenceScanReporting.IsReported(ex.RecordsScanned),
+                        recordsScannedNote = ReferenceScanReporting.Describe(ex.RecordsScanned),
                         recordsUnreadable = ex.RecordsUnreadable,
                         unreadableErrors = ex.Errors,
                         hint = ex.Reason == UntrustedReferenceSetReason.PartialRead
