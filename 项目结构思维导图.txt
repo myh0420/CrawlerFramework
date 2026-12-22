@@ -590,3 +590,9 @@ CrawlerMonitor
    - 实测: FileSystem（空库）recordsScanned=0 reported=true note=null；SQLite recordsScanned=-1 reported=false，note 点名"不是扫了 0 条、看 referenceSetComplete"
    - 顺带清账: 安全增强总结第 21 节"ConfigValidator 对 proxy:null 会 NRE"这条待办早已由 ConfigSectionNormalizer 修掉（控制器 98 行 + 校验器 36 行），本轮实测 proxy:null / storage:null / crawlerConfig:null 均 200 且回显 normalizedSections，maxConcurrentTasks=0 仍 400
    - 单测: 4 例（负数不报告 / 0 算已报告 / 正数无 note / 文案指向完整性字段），总数 426
+35. **初始化期间 /status 快答"未就绪"（totalProcessed 用 null）**
+   - 问题: 15.46 之后端口早能收请求，但 /api/monitor/status 仍 await GetTotalCountAsync()，那条 SQL 卡在初始化持有的 dbLock 上；实测同时段 /statistics 要 13.78s 才返回，仪表盘按 5s 超时会显示"服务异常"，而进程一切正常
+   - 文件: CrawlerMonitor/Controllers/MonitorController.cs（注入可空 StorageStartupState；GetStatus 未就绪时跳过 COUNT，带 storageReady/storageState/storageInitSeconds）
+   - 口径: totalProcessed=null 表示"还没算"，0 表示"真的没有记录"，绝不用 0 顶替；未注册 StorageStartupState 时（Console/单测场景）视为已就绪，保持旧行为；只改 /status，其余查存储端点继续等锁（它们要的就是数据）
+   - 实测（MySQL 冷启动、5374）: 初始化中 /status 315ms 返回 {"totalProcessed":null,"storageReady":false,"storageState":"Initializing","storageInitSeconds":0.416}；同时段 /statistics 13.78s 返回 200 totalUrls=0；就绪后 /status 200 totalProcessed=0 storageReady=true storageState=Ready（/ready elapsedSeconds=14.346）
+   - 边界: storageState 是进程内状态、重启归零；Failed 时 /status 仍 200（能答），错误原因看 /health 的 storageError；无新增单测（控制器内三行分支，验证靠冷启动对照），总数仍 426

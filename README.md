@@ -1097,7 +1097,7 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 |---|---|
 | `GET /health` | 存活探针：`200` + `{status, storage, storageReady, storageState, storageInitSeconds, crawler, uptimeSeconds}`。`status` 取值 `starting`（存储仍在初始化，仍 200）/ `healthy` / `degraded`（能力缺失，仍 200）/ `unhealthy`（初始化失败，`503`）；不查 COUNT、不触发初始化，可安全高频探活 |
 | `GET /ready` | 就绪探针：存储初始化完成才 `200` + `{ready:true,...}`，初始化中/失败一律 `503` + `{ready:false, state, elapsedSeconds, error}`；给负载均衡判断要不要导流，别拿它当存活探针 |
-| `GET /api/Monitor/status` | 运行状态、已处理总数、进程内存、线程数；另带 `dedup`（本轮去重计数）与 `maintenance`（三个定时维护任务的上次/下次/结果，见 8.4） |
+| `GET /api/Monitor/status` | 运行状态、已处理总数、进程内存、线程数；另带 `dedup`（本轮去重计数）与 `maintenance`（三个定时维护任务的上次/下次/结果，见 8.4）；再带 `storageReady` / `storageState` / `storageInitSeconds`——存储尚未就绪时**不去查 COUNT**，直接返回 `totalProcessed: null`（`null` = 还没算，`0` = 真的没有记录），避免仪表盘被建表拖到超时 |
 | `GET /api/Monitor/statistics?domain=` | 总数、最近 10 条（不传 domain 时取全库最近）、内存占用 |
 | `GET /api/Monitor/urls?page=1&pageSize=50` | 真分页：`offset/limit` 下推到存储，返回 `total` 与 `totalPages`；`pageSize` 限制 1–500 |
 | `GET /api/Monitor/errors/statistics` | 错误总数与分类计数、错误率 |
@@ -1297,6 +1297,15 @@ curl -s http://127.0.0.1:5370/ready
 | `/ready` | 存储初始化完成才 200，`Initializing` 与 `Failed` 都 503 | readiness：别把流量导给还没建完表的实例 |
 
 初始化**失败**时进程不退出（退出只会让编排层陷入"重启也建不完表"的循环）：`/health` 立刻转 503 `status=unhealthy`、`storageError` 带原因，`/ready` 持续 503。实测把端口改成 3398（无实例）：1.4s 端口可连，3.5s `/health` 503 `Failed`、`error=Unable to connect to any of the specified MySQL hosts.`，进程仍在。
+
+初始化窗口里**只有 `/status` 会先答"未就绪"**，其余查存储的端点仍会等锁。同一时段的对照实测很直观：
+
+| 请求（同一秒，MySQL 冷启动中） | 耗时 | 响应 |
+|---|---|---|
+| `GET /api/Monitor/status` | **315ms** | `totalProcessed: null`、`storageReady: false`、`storageState: "Initializing"` |
+| `GET /api/Monitor/statistics` | **13.78s** | 等初始化跑完才返回 `200`（`totalUrls: 0`） |
+
+`/statistics` 这类"就是来查数据"的端点等锁是合理的（它没有别的答案），但仪表盘/告警轮询几乎都打 `/status`，让它在建表期间挂在 COUNT 上就会变成"服务异常"的假警报。就绪后 `/status` 恢复查 COUNT：`totalProcessed: 0`、`storageReady: true`。
 
 ### 8.5 SignalR 事件
 
