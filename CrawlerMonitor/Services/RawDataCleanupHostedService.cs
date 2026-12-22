@@ -5,6 +5,7 @@
 namespace CrawlerFramework.CrawlerMonitor.Services;
 
 using CrawlerFramework.CrawlerCore;
+using CrawlerFramework.CrawlerCore.Configuration;
 using CrawlerFramework.CrawlerCore.Maintenance;
 using CrawlerFramework.CrawlerEntity.Configuration;
 using CrawlerFramework.CrawlerEntity.Enums;
@@ -326,6 +327,7 @@ public sealed class RawDataCleanupHostedService : BackgroundService
     /// <returns>清理配置.</returns>
     private RawDataCleanupConfig ReadOptions()
     {
-        return this.configuration.GetSection(ConfigSectionPath).Get<RawDataCleanupConfig>() ?? new RawDataCleanupConfig();
+        return this.configuration.GetTolerant<RawDataCleanupConfig>(ConfigSectionPath, this.logger)
+            ?? new RawDataCleanupConfig();
     }
 }

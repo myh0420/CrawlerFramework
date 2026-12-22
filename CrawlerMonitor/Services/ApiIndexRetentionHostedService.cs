@@ -254,6 +254,7 @@ public sealed class ApiIndexRetentionHostedService : BackgroundService
     {
         // 与 prune / reindex 端点共用同一套默认值：文件后端把上限按 5 万收敛，SQL 后端仍是 10 万
 
-        return ApiIndexRetentionConfigReader.Read(this.configuration, this.storageProvider) ?? new ApiIndexRetentionConfig();
+        return ApiIndexRetentionConfigReader.Read(this.configuration, this.storageProvider, this.logger)
+            ?? new ApiIndexRetentionConfig();
     }
 }

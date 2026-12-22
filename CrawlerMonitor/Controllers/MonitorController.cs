@@ -6,6 +6,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers;
 
 using System.Diagnostics;
 using CrawlerFramework.CrawlerCore;
+using CrawlerFramework.CrawlerCore.Configuration;
 using CrawlerFramework.CrawlerCore.Exceptions;
 using CrawlerFramework.CrawlerCore.Maintenance;
 using CrawlerFramework.CrawlerCore.Services;
@@ -681,7 +682,9 @@ public class MonitorController : ControllerBase
                     // 定时任务那边的放行窗口是什么状态，顺手回显出来：排查“为什么昨晚没删/为什么删了”时，
                     // 只看这一次调用的参数是不够的
                     var scheduledAllowance = BlobGcAllowanceGate.EvaluateConfig(
-                        this.configuration?.GetSection(BlobGcHostedService.ConfigSectionPath).Get<BlobGcConfig>(),
+                        this.configuration?.GetTolerant<BlobGcConfig>(
+                            BlobGcHostedService.ConfigSectionPath,
+                            this.logger),
                         DateTimeOffset.UtcNow);
 
                     var result = await this.blobGarbageCollector.CollectAsync(

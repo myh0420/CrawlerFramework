@@ -5,6 +5,7 @@
 namespace CrawlerFramework.CrawlerMonitor.Services;
 
 using CrawlerFramework.CrawlerCore;
+using CrawlerFramework.CrawlerCore.Configuration;
 using CrawlerFramework.CrawlerCore.Exceptions;
 using CrawlerFramework.CrawlerCore.Maintenance;
 using CrawlerFramework.CrawlerCore.Services;
@@ -352,6 +353,6 @@ public sealed class BlobGcHostedService : BackgroundService
     /// <returns>回收配置.</returns>
     private BlobGcConfig ReadOptions()
     {
-        return this.configuration.GetSection(ConfigSectionPath).Get<BlobGcConfig>() ?? new BlobGcConfig();
+        return this.configuration.GetTolerant<BlobGcConfig>(ConfigSectionPath, this.logger) ?? new BlobGcConfig();
     }
 }
