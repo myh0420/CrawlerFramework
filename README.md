@@ -1161,6 +1161,15 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 
 顺带修掉一个有段时间的坑：`ConfigServiceFactory` 建 `JsonConfigService` 时没把"启动时已经读好的那份配置"和 `configPath` 传下去，新实例停在默认值上——**`/api/config` 曾经永远显示默认值**，跟你文件里写什么都没关系。现在两边一致：文件里 `enabled: true`、`retentionDays: 7`，`/api/config` 就是 `true` / `7`。
 
+**写配置是"合并"，不是"覆盖"（重要）。** 进程只建模了 `crawlerConfig` / `Logging:LogLevel` / `allowedHosts` 三段，而样例 `appsettings.json` 还有 `Monitor`（`ApiToken`）和 `Logging:File`（滚动文件日志）。修前 `POST /api/config` 与 `/api/config/reset` 的做法是"序列化建模的三段 + 整份覆盖文件"，后果是**点一次保存，接口鉴权与文件日志一起静默消失**，界面上还显示成功。现在：
+
+- 先把旧文件读成 JSON 对象，再只把建模的键合并进去，其它段（`Monitor`、`Logging:File`、你自己加的段）原样保留；
+- 合并**忽略大小写**并保留文件里原有的键名写法——样例 `crawlerConfig` 内层是 PascalCase（`Basic` / `Downloads`…），按字面合并会写出 `Downloads` 与 `downloads` 两份只差大小写的键，严格的 JSON 解析器会直接拒绝；
+- 先写 `appsettings.json.tmp` 再改名替换，不留半截文件；读不懂的文件（根不是 JSON 对象）**拒绝覆盖**，直接报错；
+- `ConfigCenter` 段不写（合并会保留旧值），也就是说通过 Web 改"配置中心自身怎么连"不会生效——这是有意为之。
+
+实测（`Monitor:ApiToken=e2e-token`、`Logging:File` 指向临时目录）：`POST /api/config` 把 `maxConcurrentTasks` 从 10 改成 13 → `200`，写回文件里 token 与 `Logging:File` 字段一个不少、值变成 13、无 `.tmp` 残留；`POST /api/config/reload` 后仍是 13（读的确实是文件）；`POST /api/config/reset` 后回到默认 10，token 与 `Logging:File` 依然在。
+
 另外：整个索引的裁剪是一次性的内存峰值操作——10 万条裁剪时进程内存会从 235MB 冲到 382MB（`ToList` + 序列化缓冲），不要在内存本来就紧的机器上把上限调到几十万。
 
 存储连接在 Monitor **启动时**就会初始化一次（SQLite 的连接是懒打开的，之前只有 `/health` 会触发初始化，导致重启后第一个打统计/索引端点的请求拿到 `The connection is not open`）。`/health` 仍然每次幂等初始化一次，失败只记日志、不拦启动。
@@ -1189,6 +1198,7 @@ Hub 地址 `/crawlerHub`。事件订阅只发生一次（单例 `CrawlerEventBro
 - 读接口对外开放（同一台机器或内网可直接访问页面）。
 - 写操作——启停爬虫、加种子、删记录、改/重置/重载配置——加了 `LoopbackOnly` 过滤器：回环来源直接放行；非回环来源需要携带正确 Token（`X-Api-Token` 头，或 `Authorization: Bearer <token>`），未配置 Token 时一律 `403`。
 - Token 来自环境变量 `CRAWLER_MONITOR_TOKEN`（优先）或配置 `Monitor:ApiToken`，建议只放环境变量/密钥管理，不要写进仓库；比较用定时比较，不按字节提前返回。
+- `POST /api/config`、`POST /api/config/reset` 会改写 `appsettings.json`，但**只合并建模的键**：`Monitor:ApiToken`、`Logging:File` 与其它自定义段不会被抹掉（修前会，等于一次保存把鉴权关掉）。
 - `/Views` 不再作为静态目录暴露（此前 `.cshtml` 与 `.cs` 源码可直接下载）。
 - `/debug-routes` 默认不注册，只有设置 `CRAWLER_DEBUG_ROUTES=1` 才启用。
 - 仍没有账号/角色体系：Token 是单值共享密钥，只解决“谁能调写接口”，不解决审计与分权。

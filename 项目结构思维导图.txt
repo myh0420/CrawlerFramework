@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 372 个测试
+    ├── CrawlerCore.Tests                     # 381 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -520,3 +520,13 @@ CrawlerMonitor
    - 实测: 文件 enabled=true / retentionDays=7 / initialDelayMinutes=0 / maxEntries=null → 修前 /api/config = {false, 30, 100000, 5}；修后 = {true, 7, 100000, 0}，warning 点名 $.crawlerConfig.Storage.apiIndexRetention.maxEntries，无 Error，/health 200，maintenance.apiIndexRetention=ok
    - 未覆盖: Consul 路径只有代码 + helper 单测（本机无 Consul 夹具）；数组 null 元素刻意不管；POST /api/config 与 reset 未回归
    - 单测: 10 例（只摘 null / 报路径 / 无 null 原样返回 / 数组不动 / 非法 JSON 抛 / 完整 LoadConfig 保兄弟值 / 整节 null 回默认实例 / "abc" 仍退回默认 + 工厂不丢配置 / 不丢路径），总数 372
+26. **配置写路径闭环（保存/重置只合并建模的键）**
+   - 问题: POST /api/config 与 /api/config/reset 走 SaveConfigAsync，修前是"序列化 AppCrawlerConfig 的 CrawlerConfig / Logging / AllowedHosts 三段 + File.WriteAllTextAsync 整份覆盖"。样例 appsettings 顶层是 Logging（含 File 滚动日志）/ Monitor（ApiToken）/ crawlerConfig / allowedHosts，模型里没有后两段 → 一次保存即抹掉 Monitor:ApiToken（鉴权静默关闭）与 Logging:File（文件日志静默关闭），界面还返回 success；顺带还有"先截断再写"的半截文件风险
+   - 修前证据（读代码）: 序列化的是匿名对象 new { CrawlerConfig, Logging, AllowedHosts }，写出 JSON 只有这三个键，Monitor 与 Logging:File 不可能出现；本轮未单独跑修前 POST 对照
+   - 文件: CrawlerCore/Configuration/JsonConfigService.cs（WriteConfigFileAsync + MergeInto；字段 fileWriteOptions / indentedOptions）
+   - 修法: 旧文件读成 JsonObject（根不是对象抛 InvalidOperationException，拒绝覆盖读不懂的文件）→ 只合并建模的三个段（都是对象就递归，否则换值）→ 写 appsettings.json.tmp 再 File.Move(overwrite: true) 原子替换
+   - 第二个缺陷（首轮 E2E 就暴露）: 样例 crawlerConfig 内层 PascalCase（Basic / Domains / Downloads），序列化出来 camelCase（basic / downloads），按字面合并会让文件里同时有 Downloads 与 downloads，ConvertFrom-Json 直接报 "Cannot convert the JSON string because it contains keys with different casing. The key that was attempted to be added to the existing key 'downloads' was 'Downloads'."；IConfiguration 不分大小写看似没事，文件已脏
+   - 修法 2: MergeInto 先按 OrdinalIgnoreCase 找既有键，命中就保留原键名与位置、只换值（写回时尊重文件原本的命名风格）
+   - 实测（CrawlerMonitor.exe 127.0.0.1:5351，token=e2e-token，Logging:File 指向临时目录）: GET maxConcurrentTasks=10 → POST 改 13 → 200 {"success":true}；写回文件 token=[e2e-token]、logFile.Enabled=True、logFile.Dir 原样保留、maxConcurrentTasks=13，顶层键 Logging,Monitor,crawlerConfig,allowedHosts 四段齐全，crawlerConfig 二级键 13 个无大小写重复，.tmp 残留 False；POST /api/config/reload → 200 且 GET 仍 13（读的是文件不是内存）；POST /api/config/reset → 200，文件与 GET 回默认 10，token 与 Logging:File 仍在；三步后 /health 均 200，日志目录正常产出
+   - 边界: ConfigCenter 段不写（合并保留旧值 → 通过 API 改"配置中心怎么连"不生效，有意为之）；ConsulConfigService.SaveConfigAsync 写 Consul KV 不碰文件，无夹具未回归；顺带发现未修——ConfigValidator 在 crawlerConfig.Proxy 为 null 时 NRE（POST 传 "proxy": null → 500 "Object reference not set..."），是"读 / 写 / 校验三条路对 null 态度不一致"的第三个出口
+   - 单测: 9 例（保其它段 / 保 Logging:File / reset 保 token / 写出无 null / round-trip / 不留 .tmp / 读不懂的文件拒绝覆盖且内容不变 / 文件不存在时创建且含 allowedHosts / 大小写不产生重复键），总数 381
