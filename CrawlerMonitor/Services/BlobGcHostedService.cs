@@ -6,6 +6,7 @@ namespace CrawlerFramework.CrawlerMonitor.Services;
 
 using CrawlerFramework.CrawlerCore;
 using CrawlerFramework.CrawlerCore.Exceptions;
+using CrawlerFramework.CrawlerCore.Maintenance;
 using CrawlerFramework.CrawlerCore.Services;
 using CrawlerFramework.CrawlerEntity.Configuration;
 using CrawlerFramework.CrawlerEntity.Enums;
@@ -32,6 +33,7 @@ public sealed class BlobGcHostedService : BackgroundService
     private readonly IConfiguration configuration;
     private readonly BlobGarbageCollector collector;
     private readonly IServiceProvider serviceProvider;
+    private readonly MaintenanceStatusRegistry statusRegistry;
     private readonly ILogger<BlobGcHostedService> logger;
     private readonly ContentBlobStore blobStore;
 
@@ -47,18 +49,21 @@ public sealed class BlobGcHostedService : BackgroundService
     /// <param name="collector">回收器.</param>
     /// <param name="blobStore">内容块仓库，用于输出实际目录.</param>
     /// <param name="serviceProvider">服务提供器，用于延迟解析爬虫引擎状态.</param>
+    /// <param name="statusRegistry">维护任务状态登记表（<c>/status</c> 读的就是它）.</param>
     /// <param name="logger">日志.</param>
     public BlobGcHostedService(
         IConfiguration configuration,
         BlobGarbageCollector collector,
         ContentBlobStore blobStore,
         IServiceProvider serviceProvider,
+        MaintenanceStatusRegistry statusRegistry,
         ILogger<BlobGcHostedService> logger)
     {
         this.configuration = configuration;
         this.collector = collector;
         this.blobStore = blobStore;
         this.serviceProvider = serviceProvider;
+        this.statusRegistry = statusRegistry;
         this.logger = logger;
     }
 
@@ -76,8 +81,11 @@ public sealed class BlobGcHostedService : BackgroundService
                 "内容块自动回收未开启（{Section}:Enabled=false），如需启用请显式配置；当前 blobs 目录：{Dir}",
                 ConfigSectionPath,
                 this.blobStore.RootDirectory);
+            this.statusRegistry.Configure(MaintenanceStatusRegistry.BlobGc, enabled: false);
             return;
         }
+
+        this.statusRegistry.Configure(MaintenanceStatusRegistry.BlobGc, enabled: true);
 
         this.logger.LogInformation(
             "内容块自动回收已启用：间隔 {Hours}h，首轮延迟 {Delay}min，dryRun={DryRun}，blobs 目录：{Dir}",
@@ -101,10 +109,16 @@ public sealed class BlobGcHostedService : BackgroundService
             if (!options.Enabled)
             {
                 this.logger.LogInformation("内容块自动回收已关闭，后台循环退出");
+                this.statusRegistry.Configure(MaintenanceStatusRegistry.BlobGc, enabled: false);
                 return;
             }
 
-            await this.RunOnceAsync(options, stoppingToken);
+            var run = await this.RunOnceAsync(options, stoppingToken);
+
+            // 回收没有"失败后 10 分钟重试"的分支：所有异常都在 RunOnceAsync 里落到结果码上，
+            // 下一轮统一按配置间隔，所以 nextRunAt 只有一个算式
+            var nextRunAt = DateTimeOffset.UtcNow.AddHours(Math.Max(1, options.IntervalHours));
+            this.RecordRun(run, nextRunAt);
 
             try
             {
@@ -118,18 +132,56 @@ public sealed class BlobGcHostedService : BackgroundService
     }
 
     /// <summary>
+    /// 把一轮结果写进状态登记表（<c>/status</c> 的 <c>maintenance.blobGc</c>）.
+    /// </summary>
+    /// <param name="run">本轮结果.</param>
+    /// <param name="nextRunAt">下一轮预计时间.</param>
+    private void RecordRun((string Outcome, string? Detail, IReadOnlyDictionary<string, long>? Counters) run, DateTimeOffset nextRunAt)
+    {
+        switch (run.Outcome)
+        {
+            case MaintenanceOutcomes.Skipped:
+                this.statusRegistry.MarkSkipped(
+                    MaintenanceStatusRegistry.BlobGc,
+                    run.Detail ?? "crawlerBusy",
+                    nextRunAt);
+                break;
+            case MaintenanceOutcomes.Failed:
+                this.statusRegistry.MarkFailed(
+                    MaintenanceStatusRegistry.BlobGc,
+                    run.Detail ?? "unknown",
+                    nextRunAt);
+                break;
+            case MaintenanceOutcomes.Blocked:
+                this.statusRegistry.MarkBlocked(
+                    MaintenanceStatusRegistry.BlobGc,
+                    run.Detail ?? "referenceSetUntrusted",
+                    nextRunAt);
+                break;
+            default:
+                this.statusRegistry.MarkCompleted(
+                    MaintenanceStatusRegistry.BlobGc,
+                    run.Counters,
+                    nextRunAt);
+                break;
+        }
+    }
+
+    /// <summary>
     /// 执行一轮回收.
     /// </summary>
     /// <param name="options">当前配置.</param>
     /// <param name="stoppingToken">停止令牌.</param>
-    /// <returns>任务.</returns>
-    private async Task RunOnceAsync(BlobGcConfig options, CancellationToken stoppingToken)
+    /// <returns>本轮结果：结果码、说明、计数（写进 <c>/status</c>）.</returns>
+    private async Task<(string Outcome, string? Detail, IReadOnlyDictionary<string, long>? Counters)> RunOnceAsync(
+        BlobGcConfig options,
+        CancellationToken stoppingToken)
     {
         if (this.IsCrawlerBusy())
         {
             // 正在爬取时删文件等于和写入抢同一个目录，直接跳过，下一轮再说
             this.logger.LogInformation("爬虫正在运行，本轮内容块回收跳过");
-            return;
+            return (MaintenanceOutcomes.Skipped, "crawlerBusy", null);
         }
 
         try
@@ -171,6 +223,8 @@ public sealed class BlobGcHostedService : BackgroundService
                     result.OrphanBlobs,
                     ConfigSectionPath);
             }
+
+            return (MaintenanceOutcomes.Ok, null, Counters(result));
         }
         catch (UntrustedReferenceSetException ex)
         {
@@ -190,10 +244,14 @@ public sealed class BlobGcHostedService : BackgroundService
                     ex.Message,
                     ConfigSectionPath);
             }
+
+            return (MaintenanceOutcomes.Blocked, ex.Message, null);
         }
         catch (InvalidOperationException ex)
         {
+            // 同上：配置/环境不成立导致的拒绝，重试也一样，标记成 blocked 而不是 failed
             this.logger.LogWarning("内容块回收被拦截：{Message}", ex.Message);
+            return (MaintenanceOutcomes.Blocked, ex.Message, null);
         }
         catch (OperationCanceledException)
         {
@@ -203,7 +261,30 @@ public sealed class BlobGcHostedService : BackgroundService
         {
             // 后台任务抛异常会带走整个宿主，回收失败只记日志，等下一轮
             this.logger.LogError(ex, "内容块回收失败，将在下一轮重试");
+            return (MaintenanceOutcomes.Failed, ex.Message, null);
         }
+    }
+
+    /// <summary>
+    /// 把回收结果摊成 <c>/status</c> 里的计数字典.
+    /// </summary>
+    /// <param name="result">回收结果.</param>
+    /// <returns>计数（字段名与日志一致）.</returns>
+    private static IReadOnlyDictionary<string, long> Counters(BlobGarbageCollectionResult result)
+    {
+        return new Dictionary<string, long>(StringComparer.Ordinal)
+        {
+            ["total"] = result.TotalBlobs,
+            ["referenced"] = result.ReferencedBlobs,
+            ["orphans"] = result.OrphanBlobs,
+
+            // dryRun 下 deleted 恒为 0，孤儿数看 orphans
+            ["deleted"] = result.DeletedBlobs,
+            ["bytes"] = result.DeletedBytes,
+            ["errors"] = result.Errors.Count,
+            ["recordsScanned"] = result.RecordsScanned,
+            ["recordsUnreadable"] = result.RecordsUnreadable,
+        };
     }
 
     /// <summary>

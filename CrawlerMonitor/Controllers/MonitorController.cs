@@ -7,6 +7,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers;
 using System.Diagnostics;
 using CrawlerFramework.CrawlerCore;
 using CrawlerFramework.CrawlerCore.Exceptions;
+using CrawlerFramework.CrawlerCore.Maintenance;
 using CrawlerFramework.CrawlerCore.Services;
 using CrawlerFramework.CrawlerEntity.Configuration;
 using CrawlerFramework.CrawlerEntity.Enums;
@@ -65,6 +66,11 @@ public class MonitorController : ControllerBase
     private readonly MaintenanceConfirmationStore? confirmationStore;
 
     /// <summary>
+    /// 后台维护任务的运行状态（未注册时为 null，此时 /status 不带 maintenance 段）.
+    /// </summary>
+    private readonly MaintenanceStatusRegistry? maintenanceStatus;
+
+    /// <summary>
     /// 初始化 <see cref="MonitorController"/> 类的新实例.
     /// </summary>
     /// <param name="crawlerEngine">爬虫引擎.</param>
@@ -75,10 +81,12 @@ public class MonitorController : ControllerBase
     /// <param name="configuration">配置.</param>
     /// <param name="blobGarbageCollector">内容块回收器.</param>
     /// <param name="confirmationStore">二次确认令牌.</param>
+    /// <param name="maintenanceStatus">维护任务运行状态.</param>
     public MonitorController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider,
         IMetadataStore metadataStore, CapabilityProbe capabilityProbe, ILogger<MonitorController> logger,
         IConfiguration? configuration = null, BlobGarbageCollector? blobGarbageCollector = null,
-        MaintenanceConfirmationStore? confirmationStore = null)
+        MaintenanceConfirmationStore? confirmationStore = null,
+        MaintenanceStatusRegistry? maintenanceStatus = null)
     {
         this.crawlerEngine = crawlerEngine ?? throw new ArgumentNullException(nameof(crawlerEngine), "爬虫引擎参数不能为空");
         this.storageProvider = storageProvider ?? throw new ArgumentNullException(nameof(storageProvider), "存储提供程序参数不能为空");
@@ -88,6 +96,7 @@ public class MonitorController : ControllerBase
         this.configuration = configuration;
         this.blobGarbageCollector = blobGarbageCollector;
         this.confirmationStore = confirmationStore;
+        this.maintenanceStatus = maintenanceStatus;
     }
 
     /// <summary>
@@ -114,6 +123,10 @@ public class MonitorController : ControllerBase
                     fingerprints = this.crawlerEngine.FingerprintCount,
                     byGroup = this.crawlerEngine.DuplicateCountByGroup,
                 },
+
+                // 三个定时维护任务的上次/下次/结果：以前只能翻日志，现在一个接口就能答
+                // "它昨晚跑了吗、跑成没跑成、还欠多少、下次什么时候"
+                Maintenance = this.maintenanceStatus?.Snapshot(),
             };
 
             return this.Ok(status);

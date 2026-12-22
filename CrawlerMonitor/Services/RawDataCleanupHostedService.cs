@@ -5,6 +5,7 @@
 namespace CrawlerFramework.CrawlerMonitor.Services;
 
 using CrawlerFramework.CrawlerCore;
+using CrawlerFramework.CrawlerCore.Maintenance;
 using CrawlerFramework.CrawlerEntity.Configuration;
 using CrawlerFramework.CrawlerEntity.Enums;
 using CrawlerFramework.CrawlerEntity.Models;
@@ -33,6 +34,7 @@ public sealed class RawDataCleanupHostedService : BackgroundService
     private readonly IConfiguration configuration;
     private readonly IStorageProvider storageProvider;
     private readonly IServiceProvider serviceProvider;
+    private readonly MaintenanceStatusRegistry statusRegistry;
     private readonly ILogger<RawDataCleanupHostedService> logger;
 
     /// <summary>
@@ -41,16 +43,19 @@ public sealed class RawDataCleanupHostedService : BackgroundService
     /// <param name="configuration">应用配置.</param>
     /// <param name="storageProvider">存储提供程序.</param>
     /// <param name="serviceProvider">服务提供器，用于延迟解析爬虫引擎状态.</param>
+    /// <param name="statusRegistry">维护任务状态登记表（<c>/status</c> 读的就是它）.</param>
     /// <param name="logger">日志.</param>
     public RawDataCleanupHostedService(
         IConfiguration configuration,
         IStorageProvider storageProvider,
         IServiceProvider serviceProvider,
+        MaintenanceStatusRegistry statusRegistry,
         ILogger<RawDataCleanupHostedService> logger)
     {
         this.configuration = configuration;
         this.storageProvider = storageProvider;
         this.serviceProvider = serviceProvider;
+        this.statusRegistry = statusRegistry;
         this.logger = logger;
     }
 
@@ -66,6 +71,10 @@ public sealed class RawDataCleanupHostedService : BackgroundService
             this.logger.LogInformation(
                 "当前存储 {Storage} 不支持清理 RawData，跳过定时清理",
                 this.storageProvider.GetType().Name);
+            this.statusRegistry.Configure(
+                MaintenanceStatusRegistry.RawDataCleanup,
+                enabled: false,
+                unsupported: this.storageProvider.GetType().Name);
             return;
         }
 
@@ -75,8 +84,11 @@ public sealed class RawDataCleanupHostedService : BackgroundService
             this.logger.LogInformation(
                 "历史 RawData 自动清理未开启（{Section}:Enabled=false），如需启用请显式配置",
                 ConfigSectionPath);
+            this.statusRegistry.Configure(MaintenanceStatusRegistry.RawDataCleanup, enabled: false);
             return;
         }
+
+        this.statusRegistry.Configure(MaintenanceStatusRegistry.RawDataCleanup, enabled: true);
 
         this.logger.LogInformation(
             "历史 RawData 自动清理已启用：保留 {Days} 天、单轮上限 {Max} 条、间隔 {Hours}h、首轮延迟 {Delay}min、dryRun={DryRun}",
@@ -101,16 +113,21 @@ public sealed class RawDataCleanupHostedService : BackgroundService
             if (!options.Enabled)
             {
                 this.logger.LogInformation("历史 RawData 自动清理已关闭，后台循环退出");
+                this.statusRegistry.Configure(MaintenanceStatusRegistry.RawDataCleanup, enabled: false);
                 return;
             }
 
-            var succeeded = await this.RunOnceAsync(options, stoppingToken);
+            var run = await this.RunOnceAsync(options, stoppingToken);
+
+            // 失败按 10 分钟重试，其余按配置间隔；nextRunAt 与真正 Delay 用的是同一个 delay，
+            // 否则 /status 报的"下次运行"会和实际排程差一个数量级
+            var delay = run.RetrySoon
+                ? TimeSpan.FromMinutes(10)
+                : TimeSpan.FromHours(Math.Max(1, options.IntervalHours));
+            this.RecordRun(run, DateTimeOffset.UtcNow.Add(delay));
 
             try
             {
-                var delay = succeeded
-                    ? TimeSpan.FromHours(Math.Max(1, options.IntervalHours))
-                    : TimeSpan.FromMinutes(10);
                 await Task.Delay(delay, stoppingToken);
             }
             catch (OperationCanceledException)
@@ -121,17 +138,55 @@ public sealed class RawDataCleanupHostedService : BackgroundService
     }
 
     /// <summary>
+    /// 把一轮结果写进状态登记表（<c>/status</c> 的 <c>maintenance.rawDataCleanup</c>）.
+    /// </summary>
+    /// <param name="run">本轮结果.</param>
+    /// <param name="nextRunAt">下一轮预计时间.</param>
+    private void RecordRun((string Outcome, string? Detail, bool RetrySoon, IReadOnlyDictionary<string, long>? Counters) run, DateTimeOffset nextRunAt)
+    {
+        switch (run.Outcome)
+        {
+            case MaintenanceOutcomes.Skipped:
+                this.statusRegistry.MarkSkipped(
+                    MaintenanceStatusRegistry.RawDataCleanup,
+                    run.Detail ?? "crawlerBusy",
+                    nextRunAt);
+                break;
+            case MaintenanceOutcomes.Failed:
+                this.statusRegistry.MarkFailed(
+                    MaintenanceStatusRegistry.RawDataCleanup,
+                    run.Detail ?? "unknown",
+                    nextRunAt);
+                break;
+            case MaintenanceOutcomes.Unsupported:
+                this.statusRegistry.Configure(
+                    MaintenanceStatusRegistry.RawDataCleanup,
+                    enabled: false,
+                    unsupported: run.Detail);
+                break;
+            default:
+                this.statusRegistry.MarkCompleted(
+                    MaintenanceStatusRegistry.RawDataCleanup,
+                    run.Counters,
+                    nextRunAt);
+                break;
+        }
+    }
+
+    /// <summary>
     /// 执行一轮清理.
     /// </summary>
     /// <param name="options">当前配置.</param>
     /// <param name="stoppingToken">停止令牌.</param>
-    /// <returns>true 表示本轮正常完成（含跳过）；false 表示失败，调用方应尽快重试.</returns>
-    private async Task<bool> RunOnceAsync(RawDataCleanupConfig options, CancellationToken stoppingToken)
+    /// <returns>本轮结果：结果码、说明、是否需要尽快重试、计数（写进 <c>/status</c>）.</returns>
+    private async Task<(string Outcome, string? Detail, bool RetrySoon, IReadOnlyDictionary<string, long>? Counters)> RunOnceAsync(
+        RawDataCleanupConfig options,
+        CancellationToken stoppingToken)
     {
         if (this.IsCrawlerBusy())
         {
             this.logger.LogInformation("爬虫正在运行，本轮 RawData 清理跳过");
-            return true;
+            return (MaintenanceOutcomes.Skipped, "crawlerBusy", false, null);
         }
 
         try
@@ -141,7 +196,7 @@ public sealed class RawDataCleanupHostedService : BackgroundService
 
             if (this.storageProvider is not IRawDataMaintenance maintenance)
             {
-                return true;
+                return (MaintenanceOutcomes.Unsupported, this.storageProvider.GetType().Name, false, null);
             }
 
             var result = await maintenance.ClearRawDataAsync(
@@ -193,7 +248,7 @@ public sealed class RawDataCleanupHostedService : BackgroundService
                 }
             }
 
-            return true;
+            return (MaintenanceOutcomes.Ok, null, false, Counters(result));
         }
         catch (OperationCanceledException)
         {
@@ -203,8 +258,32 @@ public sealed class RawDataCleanupHostedService : BackgroundService
         {
             // 后台任务抛异常会带走整个宿主，清理失败只记日志，等下一轮
             this.logger.LogError(ex, "历史 RawData 清理失败，将在下一轮重试");
-            return false;
+            return (MaintenanceOutcomes.Failed, ex.Message, true, null);
         }
+    }
+
+    /// <summary>
+    /// 把清理结果摊成 <c>/status</c> 里的计数字典.
+    /// </summary>
+    /// <param name="result">清理结果.</param>
+    /// <returns>计数（字段名与日志一致，便于对照）.</returns>
+    /// <remarks>
+    /// dry-run 下 <c>cleared</c> 恒为 0，要看"预计清掉多少"读 <c>selected</c>；
+    /// 这一点不靠这个字典解释，靠 <c>dryRun</c> 配置本身在 README 里说清楚。
+    /// </remarks>
+    private static IReadOnlyDictionary<string, long> Counters(RawDataCleanupResult result)
+    {
+        return new Dictionary<string, long>(StringComparer.Ordinal)
+        {
+            ["scanned"] = result.Scanned,
+            ["eligible"] = result.Eligible,
+            ["selected"] = result.Selected,
+            ["cleared"] = result.Cleared,
+            ["failures"] = result.Failures,
+            ["remaining"] = result.Remaining,
+            ["estimatedBytesFreed"] = result.EstimatedBytesFreed,
+            ["elapsedMs"] = result.ElapsedMilliseconds,
+        };
     }
 
     /// <summary>

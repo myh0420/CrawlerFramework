@@ -74,6 +74,10 @@ internal class Program
         builder.Services.AddHostedService(sp => sp.GetRequiredService<CrawlerEventBroadcaster>());
         builder.Services.AddSingleton<CapabilityProbe>();
 
+        // 维护任务（RawData 清理 / blob 回收 / 索引裁剪）的运行状态：
+        // 后台服务写、/status 读，放在单例里而不是让它们各写各的静态字段
+        builder.Services.AddSingleton<CrawlerFramework.CrawlerCore.Maintenance.MaintenanceStatusRegistry>();
+
         var app = builder.Build();
 
         // 启动体检：缺组件只报警不拦启动，但要把“装什么”说清楚，别让能力静默降级。
