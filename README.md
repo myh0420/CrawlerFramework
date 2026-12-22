@@ -1153,6 +1153,14 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 
 看到这条警告不用慌，但确实该把那行删掉——配置里留着 `null` 通常说明"想关掉某个值"却没找到正确写法。
 
+**同一条 `null` 在另一条读配置的路上，后果不一样（已修）。** 进程里有两条读 appsettings 的路：`IConfiguration`（binder，上面这套）和 `IConfigService`（`System.Text.Json` 反序列化成 `AppCrawlerConfig`，`/api/config` 与 `GET/POST /api/config*` 用的就是它）。第二条路上，`int` / `bool` 属性的 `null` 会抛 `JsonException`，而 `LoadConfigAsync` 的 catch 把它当成"整个文件坏了"→ **返回默认配置**：服务照常起来，但你写的所有值一起变成默认值，日志里只有一行 `Failed to load config`。现在读之前会先摘掉 `null` 属性（`JsonNullTolerance`，`""` / `0` / `false` 保留，数组里的 `null` 元素不动），并在日志里点名路径：
+
+```text
+[Warning] ... 配置 appsettings.json 里 1 个键为 null，按“未配置”处理（走默认值）：$.crawlerConfig.Storage.apiIndexRetention.maxEntries
+```
+
+顺带修掉一个有段时间的坑：`ConfigServiceFactory` 建 `JsonConfigService` 时没把"启动时已经读好的那份配置"和 `configPath` 传下去，新实例停在默认值上——**`/api/config` 曾经永远显示默认值**，跟你文件里写什么都没关系。现在两边一致：文件里 `enabled: true`、`retentionDays: 7`，`/api/config` 就是 `true` / `7`。
+
 另外：整个索引的裁剪是一次性的内存峰值操作——10 万条裁剪时进程内存会从 235MB 冲到 382MB（`ToList` + 序列化缓冲），不要在内存本来就紧的机器上把上限调到几十万。
 
 存储连接在 Monitor **启动时**就会初始化一次（SQLite 的连接是懒打开的，之前只有 `/health` 会触发初始化，导致重启后第一个打统计/索引端点的请求拿到 `The connection is not open`）。`/health` 仍然每次幂等初始化一次，失败只记日志、不拦启动。

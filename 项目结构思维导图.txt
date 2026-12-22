@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 362 个测试
+    ├── CrawlerCore.Tests                     # 372 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -511,3 +511,12 @@ CrawlerMonitor
    - 实测: maxEntries=null + enabled=true → /health 200，警告点名 maxEntries，日志"接口索引自动清理已启用：保留 30 天、上限 50000 条"（走文件后端默认 5 万，不是 0）；/status maintenance.apiIndexRetention = ok；maxRecords=null + 4 条 10 天前记录 → scanned 4 / eligible 4 / selected 4 / cleared 4，RawData 清空而 Html / Title 仍在
    - 未覆盖: MonitorController 那个回显点需 confirmToken 两步流程，只有单测；整节全空未起服务验证；JsonConfigService（不走 binder）对 null 的行为仍未验
    - 单测: 11 例（裸绑确实会抛 / 空串 / 纯空白 / 真 null / 兄弟键不被重置 / 非法值仍抛 / 整节缺失返回 null / 无空值与原生一致 / 警告点名到键 / 层级节点不进警告 / 全空回全默认），总数 362
+25. **JSON 配置里的 null 不再把整份配置换成默认值（另一条读配置的路）**
+   - 问题: 进程里有两条读 appsettings 的路——IConfiguration+binder（15.37 修）和 IConfigService+System.Text.Json（/api/config、配置页）。后者对 int/bool 属性的 null 抛 JsonException，被 LoadConfigAsync 的 catch 当成"文件坏了"→ CreateDefaultConfig()，用户写的一切一起变默认值，只留一行 Error
+   - 修前探针（5 形态）: int-null 抛 / bool-null 抛 / object-null 不抛但属性变 null 引用（后面谁碰谁 NRE）/ array-null 同上 / "abc" 仍抛 / 摘 null 后 maxEntries=100000 且 enabled=True days=7 type=FileSystem 兄弟值都在
+   - 文件: CrawlerCore/Configuration/JsonNullTolerance.cs（JsonNode 递归摘 null 属性，回报 $.a.b.c 路径；无 null 时原样返回不重新序列化）；JsonConfigService 与 ConsulConfigService 都接上并 LogWarning
+   - 边界: "" / 0 / false 保留（有人特意写的）；数组里的 null 元素不动（摘元素会改下标语义）；"abc" 仍抛 → 仍退回默认
+   - 顺带发现（同轮修掉）: ConfigServiceFactory 建 JsonConfigService 时既丢了启动时读好的 localConfig，也丢了 configPath → IConfigService.GetCurrentConfig() 整进程返回默认值，/api/config 页曾经永远显示默认值。修法：构造函数加 initialConfig，工厂把配置与路径一起传下去
+   - 实测: 文件 enabled=true / retentionDays=7 / initialDelayMinutes=0 / maxEntries=null → 修前 /api/config = {false, 30, 100000, 5}；修后 = {true, 7, 100000, 0}，warning 点名 $.crawlerConfig.Storage.apiIndexRetention.maxEntries，无 Error，/health 200，maintenance.apiIndexRetention=ok
+   - 未覆盖: Consul 路径只有代码 + helper 单测（本机无 Consul 夹具）；数组 null 元素刻意不管；POST /api/config 与 reset 未回归
+   - 单测: 10 例（只摘 null / 报路径 / 无 null 原样返回 / 数组不动 / 非法 JSON 抛 / 完整 LoadConfig 保兄弟值 / 整节 null 回默认实例 / "abc" 仍退回默认 + 工厂不丢配置 / 不丢路径），总数 372
