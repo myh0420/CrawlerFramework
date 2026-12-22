@@ -82,14 +82,24 @@ public sealed class RawDataCleanupHostedService : BackgroundService
         var options = this.ReadOptions();
         if (!options.Enabled)
         {
-            this.logger.LogInformation(
-                "历史 RawData 自动清理未开启（{Section}:Enabled=false），如需启用请显式配置",
+            // 配置里 RetentionDays/MaxRecords 有值，但开关关着时这两个数一个都不参与计算：
+            // 把这句话同时写进日志和 /status 的 note，避免"看着在清、其实没清"
+            var disabledNote = MaintenanceNotes.Describe(options);
+            this.logger.LogWarning(
+                "历史 RawData 自动清理未启用：{Note}；如需启用请显式配置（{Section}:Enabled=true）",
+                disabledNote,
                 ConfigSectionPath);
-            this.statusRegistry.Configure(MaintenanceStatusRegistry.RawDataCleanup, enabled: false);
+            this.statusRegistry.Configure(
+                MaintenanceStatusRegistry.RawDataCleanup,
+                enabled: false,
+                note: disabledNote);
             return;
         }
 
-        this.statusRegistry.Configure(MaintenanceStatusRegistry.RawDataCleanup, enabled: true);
+        this.statusRegistry.Configure(
+            MaintenanceStatusRegistry.RawDataCleanup,
+            enabled: true,
+            note: MaintenanceNotes.Describe(options));
 
         this.logger.LogInformation(
             "历史 RawData 自动清理已启用：保留 {Days} 天、单轮上限 {Max} 条、间隔 {Hours}h、首轮延迟 {Delay}min、dryRun={DryRun}",
@@ -113,8 +123,12 @@ public sealed class RawDataCleanupHostedService : BackgroundService
             options = this.ReadOptions();
             if (!options.Enabled)
             {
-                this.logger.LogInformation("历史 RawData 自动清理已关闭，后台循环退出");
-                this.statusRegistry.Configure(MaintenanceStatusRegistry.RawDataCleanup, enabled: false);
+                var closedNote = MaintenanceNotes.Describe(options);
+                this.logger.LogWarning("历史 RawData 自动清理已关闭，后台循环退出：{Note}", closedNote);
+                this.statusRegistry.Configure(
+                    MaintenanceStatusRegistry.RawDataCleanup,
+                    enabled: false,
+                    note: closedNote);
                 return;
             }
 

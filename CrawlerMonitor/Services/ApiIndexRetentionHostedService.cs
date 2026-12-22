@@ -91,14 +91,14 @@ public sealed class ApiIndexRetentionHostedService : BackgroundService
             this.statusRegistry.Configure(
                 MaintenanceStatusRegistry.ApiIndexRetention,
                 enabled: false,
-                note: RetentionNotes.Describe(options));
+                note: MaintenanceNotes.Describe(options));
             return;
         }
 
         this.statusRegistry.Configure(
             MaintenanceStatusRegistry.ApiIndexRetention,
             enabled: true,
-            note: RetentionNotes.Describe(options));
+            note: MaintenanceNotes.Describe(options));
 
         this.logger.LogInformation(
             "接口索引自动清理已启用：保留 {Days} 天、上限 {Max} 条、间隔 {Hours}h、首轮延迟 {Delay}min、dryRun={DryRun}",
@@ -126,7 +126,7 @@ public sealed class ApiIndexRetentionHostedService : BackgroundService
                 this.statusRegistry.Configure(
                     MaintenanceStatusRegistry.ApiIndexRetention,
                     enabled: false,
-                    note: RetentionNotes.Describe(options));
+                    note: MaintenanceNotes.Describe(options));
                 return;
             }
 

@@ -78,15 +78,25 @@ public sealed class BlobGcHostedService : BackgroundService
         var options = this.ReadOptions();
         if (!options.Enabled)
         {
-            this.logger.LogInformation(
-                "内容块自动回收未开启（{Section}:Enabled=false），如需启用请显式配置；当前 blobs 目录：{Dir}",
+            // 关闭态：dryRun / allowEmptyReferenceSet / allowUntil 全都是摆设，
+            // 一句话说清"这次配置不会发生什么"，同时进日志与 /status 的 note
+            var disabledNote = MaintenanceNotes.Describe(options, DateTimeOffset.UtcNow);
+            this.logger.LogWarning(
+                "内容块自动回收未启用：{Note}；如需启用请显式配置（{Section}:Enabled=true）；当前 blobs 目录：{Dir}",
+                disabledNote,
                 ConfigSectionPath,
                 this.blobStore.RootDirectory);
-            this.statusRegistry.Configure(MaintenanceStatusRegistry.BlobGc, enabled: false);
+            this.statusRegistry.Configure(
+                MaintenanceStatusRegistry.BlobGc,
+                enabled: false,
+                note: disabledNote);
             return;
         }
 
-        this.statusRegistry.Configure(MaintenanceStatusRegistry.BlobGc, enabled: true);
+        this.statusRegistry.Configure(
+            MaintenanceStatusRegistry.BlobGc,
+            enabled: true,
+            note: MaintenanceNotes.Describe(options, DateTimeOffset.UtcNow));
 
         this.logger.LogInformation(
             "内容块自动回收已启用：间隔 {Hours}h，首轮延迟 {Delay}min，dryRun={DryRun}，blobs 目录：{Dir}",
@@ -109,8 +119,12 @@ public sealed class BlobGcHostedService : BackgroundService
             options = this.ReadOptions();
             if (!options.Enabled)
             {
-                this.logger.LogInformation("内容块自动回收已关闭，后台循环退出");
-                this.statusRegistry.Configure(MaintenanceStatusRegistry.BlobGc, enabled: false);
+                var closedNote = MaintenanceNotes.Describe(options, DateTimeOffset.UtcNow);
+                this.logger.LogWarning("内容块自动回收已关闭，后台循环退出：{Note}", closedNote);
+                this.statusRegistry.Configure(
+                    MaintenanceStatusRegistry.BlobGc,
+                    enabled: false,
+                    note: closedNote);
                 return;
             }
 
