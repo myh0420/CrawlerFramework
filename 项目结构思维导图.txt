@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 422 个测试
+    ├── CrawlerCore.Tests                     # 426 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -583,3 +583,10 @@ CrawlerMonitor
    - 实测（失败态，端口改 3398）: 1.41s 可连；3.53s /health 503 status=unhealthy state=Failed error=Unable to connect to any of the specified MySQL hosts.；/ready 持续 503；进程仍存活
    - 边界: 只改启动顺序与探针语义，不改建表逻辑、不变快；初始化完成后 /health 才可能报 healthy（修前那句 healthy 出现在端口可用前，等于撒谎）；要重试初始化仍走 /api/monitor/control/start 的幂等路径
    - 单测: 7 例（Pending 不自称 ready / MarkStarted 记名 / MarkReady 清错误 / MarkFailed 带原因 / 失败后迟到的 Ready 不覆盖 / 重复 MarkStarted 不重置计时 / 快照是值拷贝），总数 422
+34. **recordsScanned=-1 明示为"后端不报告"（不是扫了 0 条）**
+   - 问题: SQL 后端用一条 SELECT DISTINCT 取全集，拿不到"逐条读了多少条记录"，统一写 -1；控制台命令会翻译成"后端不报告"，HTTP 响应却只给裸 -1，而它紧挨着 referenceSetComplete（决定要不要拒绝删孤儿块），读成"一条都没扫到"会得出相反结论："库是空的、可以删干净"
+   - 文件: CrawlerCore/Services/ReferenceScanReporting.cs（新增，IsReported / Describe / DescribeForLog）、CrawlerMonitor/Controllers/MonitorController.cs（blobs 段两条出口：成功与 UntrustedReferenceSetException）、CrawlerMonitor/Services/BlobGcHostedService.cs（日志改"引用集扫描 {Scanned}"，-1 打"不报告"）、CrawlerCore.Tests/Services/ReferenceScanReportingTests.cs
+   - 口径: 只有负数算"不报告"，0 是合法值（确实一条都没有）；数值本身不改（-1 保留，脚本不受影响），只加 recordsScannedReported / recordsScannedNote；完整性仍看 referenceSetComplete / recordsUnreadable
+   - 实测: FileSystem（空库）recordsScanned=0 reported=true note=null；SQLite recordsScanned=-1 reported=false，note 点名"不是扫了 0 条、看 referenceSetComplete"
+   - 顺带清账: 安全增强总结第 21 节"ConfigValidator 对 proxy:null 会 NRE"这条待办早已由 ConfigSectionNormalizer 修掉（控制器 98 行 + 校验器 36 行），本轮实测 proxy:null / storage:null / crawlerConfig:null 均 200 且回显 normalizedSections，maxConcurrentTasks=0 仍 400
+   - 单测: 4 例（负数不报告 / 0 算已报告 / 正数无 note / 文案指向完整性字段），总数 426
