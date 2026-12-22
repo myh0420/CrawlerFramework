@@ -235,6 +235,11 @@
             </div>
         </div>
 
+        <!-- 存储未就绪提示：由 refreshServerStatus 依 503 的 storageState / Retry-After 控制 -->
+        <div class="card" id="storageHintCard" style="display: none; border-left: 4px solid #faad14;">
+            <div id="storageHint" style="font-size: 13px; line-height: 1.6; color: #ad6800;"></div>
+        </div>
+
         <!-- 进度条 -->
         <div class="card">
             <h2>Progress</h2>
@@ -439,16 +444,29 @@
         async function refreshServerStatus() {
             try {
                 const response = await fetch('/api/Monitor/statistics');
+                // 存储初始化中/失败：服务端答 503 + Retry-After。别让面板一直显示上一次的旧数字，
+                // 也别把它当成"服务异常"——这是"数据还没算好"，5 秒后本来就会重试。
+                if (response.status === 503) {
+                    const body = await response.json().catch(() => ({}));
+                    showStorageHint(body);
+                    return;
+                }
                 if (!response.ok) return;
                 const data = await response.json();
+                clearStorageHint();
 
-                document.getElementById('totalUrls').textContent = data.TotalUrls ?? 0;
-                document.getElementById('memoryUsage').textContent = Math.round(data.Memory?.Used ?? 0);
+                // MVC 默认输出 camelCase（/status 实测是 totalProcessed 这种），这里两种写法都认，
+                // 免得旧代码按 PascalCase 读到 undefined 后把卡片写成 0。
+                const totalUrls = data.totalUrls ?? data.TotalUrls ?? 0;
+                const usedMemory = data.memory?.used ?? data.Memory?.Used ?? 0;
+
+                document.getElementById('totalUrls').textContent = totalUrls;
+                document.getElementById('memoryUsage').textContent = Math.round(usedMemory);
 
                 const now = new Date().toLocaleTimeString();
                 statsData.timestamps.push(now);
-                statsData.memory.push(data.Memory?.Used ?? 0);
-                statsData.urls.push(data.TotalUrls ?? 0);
+                statsData.memory.push(usedMemory);
+                statsData.urls.push(totalUrls);
 
                 if (statsData.timestamps.length > 20) {
                     statsData.timestamps.shift();
@@ -462,6 +480,35 @@
             } catch (error) {
                 console.error('Failed to refresh server status:', error);
             }
+        }
+
+        function showStorageHint(body) {
+            const card = document.getElementById('storageHintCard');
+            const hint = document.getElementById('storageHint');
+            if (!card || !hint) return;
+
+            const state = body?.storageState;
+            const wait = body?.retryAfterSeconds || 5;
+            const seconds = Number(body?.storageInitSeconds || 0).toFixed(1);
+
+            if (state === 'Failed') {
+                card.style.borderLeftColor = '#ff4d4f';
+                hint.style.color = '#a8071a';
+                hint.textContent = `存储不可用：${body?.error || '初始化失败'}——重启前重试不会恢复，详见 /health 的 storageError。`;
+            } else {
+                card.style.borderLeftColor = '#faad14';
+                hint.style.color = '#ad6800';
+                hint.textContent = `存储正在初始化（已 ${seconds}s），面板数据暂时不可用；${wait} 秒后自动重试，进度见 /ready。`;
+            }
+
+            card.style.display = 'block';
+            document.getElementById('totalUrls').textContent = '—';
+            document.getElementById('memoryUsage').textContent = '—';
+        }
+
+        function clearStorageHint() {
+            const card = document.getElementById('storageHintCard');
+            if (card) card.style.display = 'none';
         }
 
         function updateCurrentStatus(data) {

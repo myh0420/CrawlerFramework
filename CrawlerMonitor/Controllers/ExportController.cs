@@ -9,8 +9,10 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
     using System.Threading.Tasks;
     using CrawlerFramework.CrawlerCore;
     using CrawlerFramework.CrawlerCore.Export;
+    using CrawlerFramework.CrawlerCore.Services;
     using CrawlerFramework.CrawlerEntity.Models;
     using CrawlerFramework.CrawlerInterFaces.Interfaces;
+    using CrawlerFramework.CrawlerMonitor.Services;
     using Microsoft.AspNetCore.Mvc;
 
     /// <summary>
@@ -36,16 +38,23 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
         private readonly DataExportService exportService;
 
         /// <summary>
+        /// 存储初始化状态（未注册时为 null，视为"已就绪"，保持旧行为）.
+        /// </summary>
+        private readonly StorageStartupState? storageStartup;
+
+        /// <summary>
         /// 初始化 <see cref="ExportController"/> 类的新实例.
         /// </summary>
         /// <param name="crawlerEngine">爬虫引擎.</param>
         /// <param name="storageProvider">存储提供程序.</param>
         /// <param name="exportService">数据导出服务.</param>
-        public ExportController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider, DataExportService exportService)
+        /// <param name="storageStartup">存储初始化状态.</param>
+        public ExportController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider, DataExportService exportService, StorageStartupState? storageStartup = null)
         {
             this.crawlerEngine = crawlerEngine ?? throw new ArgumentNullException(nameof(crawlerEngine), "爬虫引擎参数不能为空");
             this.storageProvider = storageProvider ?? throw new ArgumentNullException(nameof(storageProvider), "存储提供程序参数不能为空");
             this.exportService = exportService ?? throw new ArgumentNullException(nameof(exportService), "数据导出服务参数不能为空");
+            this.storageStartup = storageStartup;
         }
 
         /// <summary>
@@ -93,6 +102,13 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
 
             try
             {
+                // 导出同样要读存储：初始化窗口里别去排队等锁，直接答 503 + Retry-After
+                var notReady = StorageGateResponse.Create(this, this.storageStartup);
+                if (notReady != null)
+                {
+                    return notReady;
+                }
+
                 limit = Math.Clamp(limit, 1, 100000);
 
                 // domain 为空就一直导出最近记录；以前这里是 500

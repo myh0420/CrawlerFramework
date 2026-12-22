@@ -1101,24 +1101,5 @@ public class MonitorController : ControllerBase
     /// 存储未就绪时的统一出口：503 + Retry-After，不去排队等初始化持有的锁.
     /// </summary>
     /// <returns>未就绪时返回 503 结果；就绪时返回 null，调用方继续走原逻辑.</returns>
-    private IActionResult? StorageNotReady()
-    {
-        var decision = StorageReadinessGate.Evaluate(this.storageStartup);
-        if (decision.Allow)
-        {
-            return null;
-        }
-
-        // 让"5 秒后再来"变成协议层可机读的信息，而不是只写在正文里等人去解析
-        this.Response.Headers.RetryAfter = decision.RetryAfterSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        return this.StatusCode(503, new
-        {
-            error = decision.Message,
-            storageReady = false,
-            storageState = decision.State,
-            storageInitSeconds = decision.InitSeconds,
-            retryAfterSeconds = decision.RetryAfterSeconds,
-            hint = "读端点在存储初始化期间直接答 503，不再排队等初始化锁；/status、/health、/ready 随时可答。",
-        });
-    }
+    private IActionResult? StorageNotReady() => StorageGateResponse.Create(this, this.storageStartup);
 }
