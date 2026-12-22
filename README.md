@@ -1142,7 +1142,16 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 
 不写 `maxEntries` 就是用后端默认值；要显式控制就自己补上。手动裁剪与定时清理共用同一套默认值（`/api-responses/prune` 不传 `max` 时也按配置走，不会再默认成"不限"）。
 
-**注意：用"不写这个键"来表达默认值，不要写成 `"maxEntries": null`。** 它是 `int`，JSON 的 `null` 经配置提供程序会变成空字符串，绑定抛 `InvalidOperationException`，**整个 Monitor 直接启动失败**（`Hosting failed to start`），不是"回退到默认值"。这是已知的坑，还没修。
+**`"maxEntries": null` 和"不写这个键"现在等价**（曾经不是）。它是 `int`，JSON 的 `null` 经配置提供程序会变成空字符串，`ConfigurationBinder` 拿空串去转 `int` 会抛 `InvalidOperationException`，**整个 Monitor 直接启动失败**（`Hosting failed to start`）——这条在 2026-12 修掉了：四个绑定点（apiIndexRetention / blobGc / rawDataCleanup / 清理端点的定时窗口回显）统一走 `TolerantConfigurationBinding.GetTolerant<T>()`，`null` / 空串 / 纯空白都按"未配置"处理并走默认值，同时在日志里点名是哪个键。
+
+口径划得很窄，**只有空值被放过**：写成 `"maxEntries": "abc"` 这种非空非法值照样抛异常、照样启动失败——那是写错了，早失败好过静默用默认值。空值也只影响它自己，同级其它键照常绑定（不会因为一个手抖把整节丢回默认）。
+
+```text
+[Warning] ... 配置 crawlerConfig:Storage:ApiIndexRetention 里 1 个键的值为 null 或空串，
+按“未配置”处理（走默认值）：maxEntries。这不是报错，但说明配置文件里有该删没删的行
+```
+
+看到这条警告不用慌，但确实该把那行删掉——配置里留着 `null` 通常说明"想关掉某个值"却没找到正确写法。
 
 另外：整个索引的裁剪是一次性的内存峰值操作——10 万条裁剪时进程内存会从 235MB 冲到 382MB（`ToList` + 序列化缓冲），不要在内存本来就紧的机器上把上限调到几十万。
 

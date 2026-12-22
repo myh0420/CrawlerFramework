@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 351 个测试
+    ├── CrawlerCore.Tests                     # 362 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -498,5 +498,16 @@ CrawlerMonitor
    - 坑: Invoke-RestMethod 会把 ISO 串自动转 DateTime，ConvertTo-Json 再吐回来变成 +08:00，看着像服务端按本地时区输出；核对要用 Invoke-WebRequest 取原始 Content
    - 未覆盖: skipped（需爬虫运行中且到窗口）、failed/unsupported（需制造异常 / MongoDB 夹具），写入路径与已验路径共用同一组分支
    - 顺带核掉: CrawlerFramework.dgml 的 10 处 D:\Work 绝对路径不在仓库里（.gitignore:7 忽略 *.dgml，6879f50 已移出跟踪），无需清洗
-   - 顺带发现（未修）: 配置写 "maxEntries": null 会让整个 Monitor 启动失败（int 绑定空字符串），不是回退默认值
+   - 顺带发现（已在功能点 24 修掉）: 配置写 "maxEntries": null 会让整个 Monitor 启动失败（int 绑定空字符串），不是回退默认值
    - 单测: 8 例（未登记空状态 / 不支持清旧运行信息 / 运行中关掉保留上次清 nextRunAt / skipped 不改 enabled / counters 与 nextRunAt / failed 与 blocked 不混 / 快照隔离 / 多任务互不影响），总数 351
+24. **配置里的显式 null 不再打死宿主（容错绑定）**
+   - 问题: "maxEntries": null 本意是"用默认值"，实际让整个 Monitor 起不来（Hosting failed to start）——JSON null 被折叠成空串，ConfigurationBinder 拿空串转 int 抛 InvalidOperationException
+   - 修前证据: Failed to convert configuration value at 'crawlerConfig:Storage:ApiIndexRetention:MaxEntries' to type 'System.Int32' → ArgumentException:  is not a valid value for Int32（前面那个空格说明是空串，不是键缺失）→ ApiIndexRetentionConfigReader.Read line 44
+   - 文件: CrawlerCore/Configuration/TolerantConfigurationBinding.cs（GetTolerant<T>：AsEnumerable(makePathsRelative) → 摘空值叶子键 → ConfigurationBuilder + AddInMemoryCollection 重组 → Get<T>）
+   - 口径: 只放过空值（null / 空串 / 纯空白），"abc" 这种非空非法值仍抛（早失败优于静默用默认值）；只摘空的那一个键，同级 enabled / retentionDays / dryRun 照常绑定
+   - 细节: 层级节点的 Value 天生为 null，先算出节点集合排除掉，否则警告里全是层级名；无空值时直接走原生 Get<T>()（行为一致）；全空时 binder 对空树返回 null，补 ?? new T()（约束收成 class, new()）
+   - 四绑定点: ApiIndexRetentionConfigReader.Read（+可选 logger）、BlobGcHostedService.ReadOptions、RawDataCleanupHostedService.ReadOptions、MonitorController 的 maintenance/cleanup 定时窗口回显
+   - 依赖: CrawlerCore 显式引用 Microsoft.Extensions.Configuration.Binder 9.0.10（原先只有传递依赖）
+   - 实测: maxEntries=null + enabled=true → /health 200，警告点名 maxEntries，日志"接口索引自动清理已启用：保留 30 天、上限 50000 条"（走文件后端默认 5 万，不是 0）；/status maintenance.apiIndexRetention = ok；maxRecords=null + 4 条 10 天前记录 → scanned 4 / eligible 4 / selected 4 / cleared 4，RawData 清空而 Html / Title 仍在
+   - 未覆盖: MonitorController 那个回显点需 confirmToken 两步流程，只有单测；整节全空未起服务验证；JsonConfigService（不走 binder）对 null 的行为仍未验
+   - 单测: 11 例（裸绑确实会抛 / 空串 / 纯空白 / 真 null / 兄弟键不被重置 / 非法值仍抛 / 整节缺失返回 null / 无空值与原生一致 / 警告点名到键 / 层级节点不进警告 / 全空回全默认），总数 362
