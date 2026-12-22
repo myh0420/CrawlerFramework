@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 426 个测试
+    ├── CrawlerCore.Tests                     # 433 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -596,3 +596,10 @@ CrawlerMonitor
    - 口径: totalProcessed=null 表示"还没算"，0 表示"真的没有记录"，绝不用 0 顶替；未注册 StorageStartupState 时（Console/单测场景）视为已就绪，保持旧行为；只改 /status，其余查存储端点继续等锁（它们要的就是数据）
    - 实测（MySQL 冷启动、5374）: 初始化中 /status 315ms 返回 {"totalProcessed":null,"storageReady":false,"storageState":"Initializing","storageInitSeconds":0.416}；同时段 /statistics 13.78s 返回 200 totalUrls=0；就绪后 /status 200 totalProcessed=0 storageReady=true storageState=Ready（/ready elapsedSeconds=14.346）
    - 边界: storageState 是进程内状态、重启归零；Failed 时 /status 仍 200（能答），错误原因看 /health 的 storageError；无新增单测（控制器内三行分支，验证靠冷启动对照），总数仍 426
+36. **读端点在初始化窗口快答 503 + Retry-After**
+   - 问题: 15.48 只修了 /status，其余读端点仍排队等初始化锁（实测 13.78s），按 5s 超时的面板一律误判"服务异常"
+   - 文件: CrawlerCore/Services/StorageReadinessGate.cs（新，纯函数判定，无 IO）+ MonitorController.StorageNotReady()（503 + Retry-After 头 + 机读 body）+ CrawlerCore.Tests/Services/StorageReadinessGateTests.cs（7 例）
+   - 规则: null（未注册）与 Ready 放行；Pending/Initializing → 5s；Failed 终态 → 60s。storageState 直接用 Phase 名，与 /status 一致（不复用 /health 的 starting/unhealthy）
+   - 覆盖 7 个读端点: statistics、urls、urls/{url}、api-responses、errors/statistics、errors/distribution、errors/recent；写/维护端点不加（要存储才能干活，人手动触发时重试）
+   - 实测（MySQL 冷启动、5382）: T_LISTEN=3.48s；初始化 0.18s /statistics 503 Retry-After=5 storageState=Initializing；0.62s /errors/recent 503；/status 200 totalProcessed=null；ready 28.573s 后 /statistics 200。失败态（3399 无实例）: /statistics 503 Retry-After=60 storageState=Failed，/status 200，进程存活
+   - 口径: 新进程首个请求 ~800ms 是 JIT/装配预热、不是等锁（后续 7~22ms）；单测 426 → 433

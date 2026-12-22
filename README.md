@@ -1114,6 +1114,8 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `GET /api/Monitor/api-responses?q=&host=&limit=` | 检索已捕获接口（`q` 匹配接口地址、页面地址与响应体摘要） |
 | `GET/POST /api/config`、`POST /api/config/reset\|reload\|validate` | 配置读写 |
 
+> 存储未就绪时，上表中 7 个**读**端点（`statistics`、`urls`、`urls/{url}`、`api-responses`、`errors/statistics`、`errors/distribution`、`errors/recent`）不再排队等锁，而是立刻返回 `503` + `Retry-After`（初始化中 `5`，失败态 `60`），body 带 `storageReady:false` / `storageState` / `storageInitSeconds` / `retryAfterSeconds`。`/status` 则返回 `200` + `totalProcessed:null`。详见 8.4「存储初始化不再挡住 HTTP 监听」。
+
 错误分类口径统一在 `ErrorClassifier`：状态码 `0` → `Network`，`403/429` → `AntiBot`，`408/504` → `Timeout`，其余 `>=400` → `Http`，有错误消息 → `Parse`，都不是 → `Unknown`。MySQL/SQLite 用 `COUNT(*)` + `GROUP BY StatusCode` 下推聚合，Mongo 用聚合管道，文件后端遍历结果 JSON 现算。
 
 #### 维护任务状态：`/status` 的 `maintenance` 段
@@ -1298,14 +1300,23 @@ curl -s http://127.0.0.1:5370/ready
 
 初始化**失败**时进程不退出（退出只会让编排层陷入"重启也建不完表"的循环）：`/health` 立刻转 503 `status=unhealthy`、`storageError` 带原因，`/ready` 持续 503。实测把端口改成 3398（无实例）：1.4s 端口可连，3.5s `/health` 503 `Failed`、`error=Unable to connect to any of the specified MySQL hosts.`，进程仍在。
 
-初始化窗口里**只有 `/status` 会先答"未就绪"**，其余查存储的端点仍会等锁。同一时段的对照实测很直观：
+初始化窗口里**读端点不会去排队等锁**：`/status` 先答"未就绪"（`totalProcessed: null`），其余 7 个读端点直接答 `503` + `Retry-After`。修前的对照实测很直观：
 
-| 请求（同一秒，MySQL 冷启动中） | 耗时 | 响应 |
+| 请求（MySQL 冷启动中） | 修前 | 修后 |
 |---|---|---|
-| `GET /api/Monitor/status` | **315ms** | `totalProcessed: null`、`storageReady: false`、`storageState: "Initializing"` |
-| `GET /api/Monitor/statistics` | **13.78s** | 等初始化跑完才返回 `200`（`totalUrls: 0`） |
+| `GET /api/Monitor/status` | 排队等 COUNT | **315ms** 返回 `totalProcessed: null`、`storageReady: false` |
+| `GET /api/Monitor/statistics` | **13.78s** 才返回 `200`（`totalUrls: 0`） | **503**，`Retry-After: 5`，body 带 `storageState` / `storageInitSeconds` |
 
-`/statistics` 这类"就是来查数据"的端点等锁是合理的（它没有别的答案），但仪表盘/告警轮询几乎都打 `/status`，让它在建表期间挂在 COUNT 上就会变成"服务异常"的假警报。就绪后 `/status` 恢复查 COUNT：`totalProcessed: 0`、`storageReady: true`。
+被拦的读端点（初始化中 / 失败态都答 503）：
+
+| 端点 | 初始化中 | 失败态 |
+|---|---|---|
+| `/api/Monitor/statistics`、`/urls`、`/urls/{url}` | `503` + `Retry-After: 5` | `503` + `Retry-After: 60` |
+| `/api/Monitor/api-responses`、`/errors/statistics`、`/errors/distribution`、`/errors/recent` | 同上 | 同上 |
+
+重试间隔分两档是有意的：`Initializing` 是"等 5 秒多半就好了"，`Failed` 是终态——秒级重试只会朝一个不会好的端点连刷，所以给 60 秒并让正文直接说"详见 `/health` 的 `storageError`"。`storageState` 沿用 `Pending` / `Initializing` / `Failed` 这套字面量，跟 `/status` 完全一致（不复用 `/health` 的 `starting` / `unhealthy`，否则同一个字段名要维护两套映射）。写/维护端点（`/control/*`、`/raw-data/cleanup`、`/api-responses/prune`、`/maintenance/cleanup`）不加这层：它们本来就要存储，手动触发时重试即可。
+
+`/statistics` 这类"就是来查数据"的端点以前只能等锁（它没有别的答案），但等 13 秒的代价是面板误报；现在有了明确的"现在不能答"，调用方按 `Retry-After` 重试即可。就绪后一切照旧：`/status` 返回 `totalProcessed: 0`、`storageReady: true`，`/statistics` 返回 `200`。
 
 ### 8.5 SignalR 事件
 
