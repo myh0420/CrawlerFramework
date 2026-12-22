@@ -109,6 +109,26 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
                 });
             }
 
+            // ConfigCenter 决定"配置从哪里读"，只在启动时由 ConfigServiceFactory 选定，写不进去也不会热更新。
+            // 静默忽略比报错更糟：接口回 success，用户以为改了。这里明确拒绝并点名差异。
+            var configCenterChanges = ConfigCenterChangeDetector.DescribeChanges(
+                this.configService.GetCurrentConfig().ConfigCenter,
+                config.ConfigCenter);
+            if (configCenterChanges.Count > 0)
+            {
+                return this.BadRequest(new
+                {
+                    success = false,
+                    errors = new[]
+                    {
+                        "ConfigCenter cannot be changed through this endpoint: it is read once at startup "
+                        + "(it decides where configuration comes from) and is never hot-reloaded. "
+                        + "Edit appsettings.json and restart the process instead.",
+                    },
+                    configCenterChanges,
+                });
+            }
+
             try
             {
                 await this.configService.SaveConfigAsync(config);
