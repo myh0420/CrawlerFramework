@@ -1103,7 +1103,7 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `GET /api/Monitor/errors/statistics` | 错误总数与分类计数、错误率 |
 | `GET /api/Monitor/errors/distribution` | 按错误类型聚合的分布与占比 |
 | `GET /api/Monitor/errors/recent?count=20` | 最近失败记录（`onlyFailures` 下推到查询，不在内存里筛） |
-| `POST /api/Export/urls?format=csv&domain=&limit=1000` | 导出 json/csv/xlsx；`domain` 留空导出最近记录；临时目录用完即删 |
+| `POST /api/Export/urls?format=csv&domain=&limit=1000` | 导出 json/csv/xlsx；`domain` 留空导出最近记录；临时目录用完即删；存储未就绪时直接 `503` + `Retry-After`（见上） |
 | `POST /api/Monitor/control/start\|stop` | 启动/停止 |
 | `POST /api/Monitor/control/add-seeds` | 追加种子 URL |
 | `POST /api/Monitor/maintenance/cleanup?target=all&days=30&max=5000&dryRun=true` | 合并运维入口：`target=rawdata\|blobs\|all`（默认 `all`），一次调用完成历史 RawData 清理与孤儿 blob 回收，返回按 `rawData` / `blobs` 分节；`rawData.affectedUrls` 回显本次动到的地址（最多 20 条，截断时 `affectedUrlsTruncated=true`），`rawData.remaining` 回显被 `max` 截断后还剩多少条（`> 0` 说明保留策略尚未落地）；`dryRun` 默认 `true`；爬虫运行中 `409`；引用集为空或残缺时默认拒绝，`blobs` 段回显 `reason` / `recordsScanned`（`-1` = 该后端不报告，不是 0 条）/ `recordsScannedReported` / `recordsScannedNote` / `recordsUnreadable`；"不可信也照删"需两步确认（先取 428 的 `confirmToken`，再带回来执行） |
@@ -1114,7 +1114,7 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `GET /api/Monitor/api-responses?q=&host=&limit=` | 检索已捕获接口（`q` 匹配接口地址、页面地址与响应体摘要） |
 | `GET/POST /api/config`、`POST /api/config/reset\|reload\|validate` | 配置读写 |
 
-> 存储未就绪时，上表中 7 个**读**端点（`statistics`、`urls`、`urls/{url}`、`api-responses`、`errors/statistics`、`errors/distribution`、`errors/recent`）不再排队等锁，而是立刻返回 `503` + `Retry-After`（初始化中 `5`，失败态 `60`），body 带 `storageReady:false` / `storageState` / `storageInitSeconds` / `retryAfterSeconds`。`/status` 则返回 `200` + `totalProcessed:null`。详见 8.4「存储初始化不再挡住 HTTP 监听」。
+> 存储未就绪时，上表中 8 个**读**端点（`statistics`、`urls`、`urls/{url}`、`api-responses`、`errors/statistics`、`errors/distribution`、`errors/recent`、`POST /api/Export/urls`）不再排队等锁，而是立刻返回 `503` + `Retry-After`（初始化中 `5`，失败态 `60`），body 带 `storageReady:false` / `storageState` / `storageInitSeconds` / `retryAfterSeconds`。`/status` 则返回 `200` + `totalProcessed:null`。详见 8.4「存储初始化不再挡住 HTTP 监听」。
 
 错误分类口径统一在 `ErrorClassifier`：状态码 `0` → `Network`，`403/429` → `AntiBot`，`408/504` → `Timeout`，其余 `>=400` → `Http`，有错误消息 → `Parse`，都不是 → `Unknown`。MySQL/SQLite 用 `COUNT(*)` + `GROUP BY StatusCode` 下推聚合，Mongo 用聚合管道，文件后端遍历结果 JSON 现算。
 
@@ -1300,7 +1300,7 @@ curl -s http://127.0.0.1:5370/ready
 
 初始化**失败**时进程不退出（退出只会让编排层陷入"重启也建不完表"的循环）：`/health` 立刻转 503 `status=unhealthy`、`storageError` 带原因，`/ready` 持续 503。实测把端口改成 3398（无实例）：1.4s 端口可连，3.5s `/health` 503 `Failed`、`error=Unable to connect to any of the specified MySQL hosts.`，进程仍在。
 
-初始化窗口里**读端点不会去排队等锁**：`/status` 先答"未就绪"（`totalProcessed: null`），其余 7 个读端点直接答 `503` + `Retry-After`。修前的对照实测很直观：
+初始化窗口里**读端点不会去排队等锁**：`/status` 先答"未就绪"（`totalProcessed: null`），其余 8 个读端点直接答 `503` + `Retry-After`。修前的对照实测很直观：
 
 | 请求（MySQL 冷启动中） | 修前 | 修后 |
 |---|---|---|
@@ -1313,8 +1313,13 @@ curl -s http://127.0.0.1:5370/ready
 |---|---|---|
 | `/api/Monitor/statistics`、`/urls`、`/urls/{url}` | `503` + `Retry-After: 5` | `503` + `Retry-After: 60` |
 | `/api/Monitor/api-responses`、`/errors/statistics`、`/errors/distribution`、`/errors/recent` | 同上 | 同上 |
+| `POST /api/Export/urls?format=&domain=&limit=` | 同上（且**不会先建临时目录**） | 同上 |
 
 重试间隔分两档是有意的：`Initializing` 是"等 5 秒多半就好了"，`Failed` 是终态——秒级重试只会朝一个不会好的端点连刷，所以给 60 秒并让正文直接说"详见 `/health` 的 `storageError`"。`storageState` 沿用 `Pending` / `Initializing` / `Failed` 这套字面量，跟 `/status` 完全一致（不复用 `/health` 的 `starting` / `unhealthy`，否则同一个字段名要维护两套映射）。写/维护端点（`/control/*`、`/raw-data/cleanup`、`/api-responses/prune`、`/maintenance/cleanup`）不加这层：它们本来就要存储，手动触发时重试即可。
+
+`Statistics` 与 `Export` 两个控制器共用 `StorageGateResponse` 生成同一个 503 形态（正文 + `Retry-After`），避免"同一个状态两种说法"。
+
+**仪表盘**（`/` 首页）每 5 秒轮询 `/api/Monitor/statistics`，遇到 `503` 时不再沉默：显示一条提示（初始化中带已耗时与"5 秒后自动重试"，失败态直接说"重启前重试不会恢复，详见 `/health`"），并把 `Total URLs` / `Memory` 显示成 `—` 而不是上一次的旧数字；就绪后下一轮轮询自动隐藏提示并恢复数值。
 
 `/statistics` 这类"就是来查数据"的端点以前只能等锁（它没有别的答案），但等 13 秒的代价是面板误报；现在有了明确的"现在不能答"，调用方按 `Retry-After` 重试即可。就绪后一切照旧：`/status` 返回 `totalProcessed: 0`、`storageReady: true`，`/statistics` 返回 `200`。
 
