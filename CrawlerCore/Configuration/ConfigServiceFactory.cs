@@ -25,8 +25,14 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         /// <param name="loggerFactory">日志工厂实例.</param>
         /// <param name="validator">配置验证器实例（可选）.</param>
         /// <param name="localConfig">本地配置实例（可选）.</param>
+        /// <param name="configPath">配置文件路径（可选，默认 appsettings.json）：必须传给 JsonConfigService，
+        /// 否则它的默认路径是相对当前工作目录的裸文件名，和宿主实际读的那份对不上.</param>
         /// <returns>配置服务实例.</returns>
-        public static IConfigService CreateConfigService(ILoggerFactory loggerFactory, IConfigValidator? validator = null, AppCrawlerConfig? localConfig = null)
+        public static IConfigService CreateConfigService(
+            ILoggerFactory loggerFactory,
+            IConfigValidator? validator = null,
+            AppCrawlerConfig? localConfig = null,
+            string configPath = "appsettings.json")
         {
             var logger = loggerFactory.CreateLogger<JsonConfigService>();
             validator ??= new ConfigValidator();
@@ -38,7 +44,10 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
                 return new ConsulConfigService(loggerFactory.CreateLogger<ConsulConfigService>(), validator, localConfig);
             }
 
-            return new JsonConfigService(logger, validator, null);
+            // 把已经加载好的 localConfig 一起交出去：以前这里是 new JsonConfigService(logger, validator, null)，
+            // 新实例的 currentConfig 停在默认值上，而且默认路径也不对——结果是 IConfigService.GetCurrentConfig()
+            // 整个进程都返回默认配置（/api/config 页看到的就是它），appsettings 里写的值只在 binder 那条路上生效。
+            return new JsonConfigService(logger, validator, null, configPath, localConfig);
         }
     }
 }

@@ -72,7 +72,9 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                 var localConfig = tempConfigService.LoadConfigAsync().GetAwaiter().GetResult();
 
                 // 使用ConfigServiceFactory创建最终的配置服务
-                var configService = ConfigServiceFactory.CreateConfigService(loggerFactory, validator, localConfig);
+                // 必须把 configPath 一起传下去：JsonConfigService 分支以前用的是它自己的默认值
+                // （相对当前目录的 "appsettings.json"），和这里实际读的路径可能不是一个文件
+                var configService = ConfigServiceFactory.CreateConfigService(loggerFactory, validator, localConfig, configPath);
 
                 // 如果是ConsulConfigService，启动监控
                 if (configService is ConsulConfigService consulConfigService)

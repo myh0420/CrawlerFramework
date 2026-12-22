@@ -133,6 +133,18 @@ using Microsoft.Extensions.Logging.Abstractions;
                 }
 
                 var mainConfigJson = System.Text.Encoding.UTF8.GetString(mainConfigResponse.Response.Value);
+
+                // 与本地 JSON 同一套口径：null 属性 = 未配置，别让一个 null 把整份配置打成默认值
+                mainConfigJson = JsonNullTolerance.StripNulls(mainConfigJson, out var nullKeys);
+                if (nullKeys.Count > 0)
+                {
+                    this.logger.LogWarning(
+                        "Consul 配置 {Key} 里 {Count} 个键为 null，按“未配置”处理（走默认值）：{Keys}",
+                        mainConfigKey,
+                        nullKeys.Count,
+                        string.Join("、", nullKeys));
+                }
+
                 var config = JsonSerializer.Deserialize<AppCrawlerConfig>(mainConfigJson, this.deserializerOptions);
 
                 if (config == null)

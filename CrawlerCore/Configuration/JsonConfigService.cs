@@ -77,11 +77,13 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         /// <param name="validator">配置验证器实例（可选）.</param>
         /// <param name="securityService">安全服务实例（可选）.</param>
         /// <param name="defaultConfigPath">默认配置文件路径（可选，默认为appsettings.json）.</param>
+        /// <param name="initialConfig">已经加载好的配置（可选）：宿主启动时会把这份直接当当前配置，避免"文件读了但没用上"。</param>
         public JsonConfigService(
             ILogger<JsonConfigService>? logger,
             IConfigValidator? validator,
             ISecurityService? securityService,
-            string defaultConfigPath = "appsettings.json")
+            string defaultConfigPath = "appsettings.json",
+            AppCrawlerConfig? initialConfig = null)
         {
             this.logger = logger ?? NullLogger<JsonConfigService>.Instance;
             this.validator = validator ?? new ConfigValidator();
@@ -89,6 +91,10 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
             // 未注入安全服务时使用静默日志，避免为空日志工厂付出创建开销
             this.securityService = securityService ?? new AesSecurityService(NullLogger<AesSecurityService>.Instance);
             this.defaultConfigPath = defaultConfigPath;
+
+            // 启动时已经同步读过一份配置的，别让它白读：ConfigServiceFactory 之前建新实例时
+            // 把加载结果丢了，GetCurrentConfig() 于是整进程返回默认值（/api/config 全是默认值）
+            this.currentConfig = initialConfig ?? new AppCrawlerConfig();
         }
 
         /// <summary>
@@ -116,6 +122,20 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
                 }
 
                 var json = await File.ReadAllTextAsync(path);
+
+                // 先把 null 属性摘掉：System.Text.Json 对 int/bool 属性的 null 会抛 JsonException，
+                // 而下面的 catch 会把"一个键写成 null"当成"整个文件坏了"退回默认配置，
+                // 于是用户写的所有值一起丢失（见 JsonNullTolerance 的注释）
+                json = JsonNullTolerance.StripNulls(json, out var nullKeys);
+                if (nullKeys.Count > 0)
+                {
+                    this.logger.LogWarning(
+                        "配置 {Path} 里 {Count} 个键为 null，按“未配置”处理（走默认值）：{Keys}",
+                        path,
+                        nullKeys.Count,
+                        string.Join("、", nullKeys));
+                }
+
                 var config = JsonSerializer.Deserialize<AppCrawlerConfig>(json, this.deserializeOptions);
 
                 if (config == null)
