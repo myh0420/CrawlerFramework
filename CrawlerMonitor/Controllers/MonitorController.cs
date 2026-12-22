@@ -394,12 +394,14 @@ public class MonitorController : ControllerBase
     /// <param name="days">保留天数，按抓取时间；小于 1 时按 30 天.</param>
     /// <param name="max">最多保留条数；为空时取配置值，小于等于 0 表示不限.</param>
     /// <param name="dryRun">是否只统计不删除.</param>
+    /// <param name="confirmToken">dryRun=false 所需的二次确认令牌（先不带它调用一次换取）.</param>
     /// <returns>删除（dryRun 时为预计删除）的条目数；后端不支持时 supported=false.</returns>
     [HttpPost("api-responses/prune")]
     public async Task<IActionResult> PruneApiResponseIndex(
         [FromQuery] int days = 30,
         [FromQuery] int? max = null,
-        [FromQuery] bool dryRun = true)
+        [FromQuery] bool dryRun = true,
+        [FromQuery] string? confirmToken = null)
     {
         try
         {
@@ -419,6 +421,17 @@ public class MonitorController : ControllerBase
             // 与后台定时清理的口径不一致（端点曾经把 max 默认成 0 = 不限）
             var retention = this.ReadApiIndexRetention();
             var effectiveMax = max ?? retention?.MaxEntries ?? 0;
+
+            // 与另外两个入口共用一套确认规则：真删才要令牌，令牌绑定"删多少"
+            var gate = this.EnforceDestructiveConfirmation(
+                dryRun,
+                MaintenanceConfirmScopes.ApiIndexPrune(retentionDays, effectiveMax),
+                confirmToken,
+                "裁剪接口索引会真的删掉条目");
+            if (gate != null)
+            {
+                return gate;
+            }
 
             var removed = await index.PruneApiIndexAsync(
                 new ApiIndexPruneOptions
@@ -457,12 +470,14 @@ public class MonitorController : ControllerBase
     /// <param name="days">保留天数，按处理时间；小于 1 时按 30 天.</param>
     /// <param name="max">单轮最多处理条数；小于等于 0 表示不限.</param>
     /// <param name="dryRun">是否只统计不删除.</param>
+    /// <param name="confirmToken">dryRun=false 所需的二次确认令牌（先不带它调用一次换取）.</param>
     /// <returns>清理统计；后端不支持时 supported=false.</returns>
     [HttpPost("raw-data/cleanup")]
     public async Task<IActionResult> CleanupRawData(
         [FromQuery] int days = 30,
         [FromQuery] int max = 5000,
-        [FromQuery] bool dryRun = true)
+        [FromQuery] bool dryRun = true,
+        [FromQuery] string? confirmToken = null)
     {
         try
         {
@@ -485,6 +500,18 @@ public class MonitorController : ControllerBase
             }
 
             var retentionDays = days < 1 ? 30 : days;
+
+            // 与另外两个入口共用一套确认规则：真删才要令牌，令牌绑定"删多少"
+            var gate = this.EnforceDestructiveConfirmation(
+                dryRun,
+                MaintenanceConfirmScopes.RawDataCleanup(retentionDays, max),
+                confirmToken,
+                "清理历史 RawData 会真的清空原始字节");
+            if (gate != null)
+            {
+                return gate;
+            }
+
             var result = await maintenance.ClearRawDataAsync(
                 new RawDataCleanupOptions
                 {
@@ -572,48 +599,25 @@ public class MonitorController : ControllerBase
             });
         }
 
-        // 越权删除的闸：allowEmptyReferenceSet 只在"真删"时才有意义，且必须两步走
-        if (allowEmptyReferenceSet && !dryRun)
+        // 越权删除的闸：三个入口共用一套规则——dryRun=false 就要令牌，
+        // 令牌绑定"删什么 + 删多少"，改 target 或改 days/max 都得重新换
+        var retentionDays = days < 1 ? 30 : days;
+        var gate = this.EnforceDestructiveConfirmation(
+            dryRun,
+            MaintenanceConfirmScopes.MaintenanceCleanup(
+                normalized,
+                retentionDays,
+                max,
+                runBlobs && allowEmptyReferenceSet),
+            confirmToken,
+            allowEmptyReferenceSet && runBlobs
+                ? "allowEmptyReferenceSet=true 会删掉所有未被引用的内容块"
+                : "维护清理会真的删除数据");
+        if (gate != null)
         {
-            var scope = $"maintenance:cleanup:{normalized}";
-
-            if (this.confirmationStore == null)
-            {
-                return this.StatusCode(500, new
-                {
-                    error = "确认令牌服务未注册，allowEmptyReferenceSet 不可用（改用命令行 blob-gc --force）",
-                });
-            }
-
-            if (string.IsNullOrWhiteSpace(confirmToken))
-            {
-                var issued = this.confirmationStore.Issue(scope);
-                this.logger.LogWarning(
-                    "Maintenance cleanup requested allowEmptyReferenceSet without confirm token (target={Target}); issued one",
-                    normalized);
-
-                return this.StatusCode(428, new
-                {
-                    confirmationRequired = true,
-                    error = "allowEmptyReferenceSet=true 会删掉所有未被引用的内容块，需要二次确认",
-                    confirmToken = issued,
-                    expiresInSeconds = (int)this.confirmationStore.Lifetime.TotalSeconds,
-                    hint = "用同一个 target 再调用一次，带上 confirmToken；令牌一次性有效，换 target 需重新获取",
-                    target = normalized,
-                });
-            }
-
-            if (!this.confirmationStore.TryConsume(confirmToken, scope, out var tokenError))
-            {
-                return this.BadRequest(new
-                {
-                    error = tokenError,
-                    target = normalized,
-                });
-            }
+            return gate;
         }
 
-        var retentionDays = days < 1 ? 30 : days;
         object? rawDataSection = null;
         object? blobsSection = null;
 
@@ -743,6 +747,71 @@ public class MonitorController : ControllerBase
             rawData = rawDataSection,
             blobs = blobsSection,
         });
+    }
+
+    /// <summary>
+    /// 破坏性运维动作的统一确认闸：三个入口（RawData 清理 / 索引裁剪 / 合并清理）共用.
+    /// </summary>
+    /// <remarks>
+    /// <para>规则只有一条：<c>dryRun=false</c> 一律先换令牌再执行。以前只有
+    /// <c>allowEmptyReferenceSet</c> 要令牌，结果是"最危险的开关有闸，普通的真删没有闸"——
+    /// 同一个运维脚本里两个相邻调用，一个要两步、一个一步就删，反而容易让人以为后者也受保护。</para>
+    /// <para>令牌绑定 <paramref name="scope"/>：scope 里编码了"删什么 + 删多少"，
+    /// 换 target / 改 days / 改 max 都会对不上，必须重新换。令牌一次性有效，用错范围也会被销毁。</para>
+    /// </remarks>
+    /// <param name="dryRun">是否只统计不删除；为 true 时直接放行.</param>
+    /// <param name="scope">本次删除的确认范围（见 <see cref="MaintenanceConfirmScopes"/>）.</param>
+    /// <param name="confirmToken">调用方带回的令牌；为空时签发一个并返回 428.</param>
+    /// <param name="danger">这次删除会造成什么后果，写进 428 的 error 让人看清再决定.</param>
+    /// <returns>需要拦截时返回 428 / 400 / 500；放行时返回 null.</returns>
+    private IActionResult? EnforceDestructiveConfirmation(
+        bool dryRun,
+        string scope,
+        string? confirmToken,
+        string danger)
+    {
+        if (dryRun)
+        {
+            return null;
+        }
+
+        if (this.confirmationStore == null)
+        {
+            return this.StatusCode(500, new
+            {
+                error = "确认令牌服务未注册，dryRun=false 不可用（改用命令行入口）",
+                scope,
+            });
+        }
+
+        if (string.IsNullOrWhiteSpace(confirmToken))
+        {
+            var issued = this.confirmationStore.Issue(scope);
+            this.logger.LogWarning(
+                "Destructive maintenance call without confirm token (scope={Scope}); issued one",
+                scope);
+
+            return this.StatusCode(428, new
+            {
+                confirmationRequired = true,
+                error = $"{danger}，需要二次确认",
+                confirmToken = issued,
+                expiresInSeconds = (int)this.confirmationStore.Lifetime.TotalSeconds,
+                scope,
+                hint = "用完全相同的参数再调用一次并带上 confirmToken；令牌一次性有效，参数或 target 变了需重新获取",
+            });
+        }
+
+        if (!this.confirmationStore.TryConsume(confirmToken, scope, out var tokenError))
+        {
+            return this.BadRequest(new
+            {
+                error = tokenError,
+                scope,
+            });
+        }
+
+        return null;
     }
 
     /// <summary>

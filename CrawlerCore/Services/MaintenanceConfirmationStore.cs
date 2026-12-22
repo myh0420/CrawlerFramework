@@ -11,9 +11,10 @@ namespace CrawlerFramework.CrawlerCore.Services
     /// 破坏性运维动作的二次确认令牌：先换令牌，再带令牌执行.
     /// </summary>
     /// <remarks>
-    /// <para>存在的理由：<c>allowEmptyReferenceSet=true</c> 这种"引用集为空也照删"的开关如果只是一个布尔查询参数，
-    /// 它会被写进脚本、被复制粘贴、被前端按钮直接带上，等于没有闸。换成"先发一个短命令牌、执行时必须带回来"之后，
-    /// 至少要求调用方在两件事之间走一趟，且令牌绑定了本次操作范围、只能使用一次。</para>
+    /// <para>存在的理由：<c>dryRun=false</c> 的清理/裁剪（以及 <c>allowEmptyReferenceSet=true</c> 这种
+    /// "引用集为空也照删"的开关）如果只是一个查询参数，它会被写进脚本、被复制粘贴、被前端按钮直接带上，等于没有闸。
+    /// 换成"先发一个短命令牌、执行时必须带回来"之后，至少要求调用方在两件事之间走一趟，
+    /// 且令牌绑定了本次操作范围（对象 + 删除规模）、只能使用一次。</para>
     /// <para>它不防"决心要删的人"：拿到令牌的人本来就能删。它防的是"顺手"/"复制粘贴"/"脚本默认值"这类无意触发。</para>
     /// <para>令牌只存在进程内存里：进程重启即全部失效，多实例之间不共享——这是有意的，重放窗口越短越好。</para>
     /// </remarks>
@@ -112,7 +113,7 @@ namespace CrawlerFramework.CrawlerCore.Services
             if (!string.Equals(entry.Scope, scope, StringComparison.Ordinal))
             {
                 // 令牌已经移除了：范围不符也算作废，避免同一个令牌换范围重试
-                error = "确认令牌与本次操作不匹配：令牌按 target 绑定，换 target 需重新获取";
+                error = "确认令牌与本次操作不匹配：令牌绑定操作对象与删除规模（days / max），改了任一项需重新获取";
                 return false;
             }
 
