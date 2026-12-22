@@ -1170,6 +1170,15 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 
 实测（`Monitor:ApiToken=e2e-token`、`Logging:File` 指向临时目录）：`POST /api/config` 把 `maxConcurrentTasks` 从 10 改成 13 → `200`，写回文件里 token 与 `Logging:File` 字段一个不少、值变成 13、无 `.tmp` 残留；`POST /api/config/reload` 后仍是 13（读的确实是文件）；`POST /api/config/reset` 后回到默认 10，token 与 `Logging:File` 依然在。
 
+**请求体里的整节 `null` 按"未配置 = 默认值"补齐（不会 500 了）。** 配置属性都是"非可空 + 有默认值"，但 `System.Text.Json` 遇到 `"proxy": null` 会**把属性赋成 null**，默认值不生效；修前 `POST /api/config` 因此在 `ConfigValidator` 里 NRE → `500`，日志是 `NullReferenceException ... ConfigValidator.cs:line 93`，用户看不出哪一节写错了。现在：
+
+- `ConfigSectionNormalizer.FillMissingSections` 在校验前把为 `null` 的节补成默认实例，响应里多一个字段说明补了哪些：`{"success":true,...,"normalizedSections":["crawlerConfig.proxy"]}`；
+- 覆盖的节：`crawlerConfig` 与其下 `basic` / `domains` / `performance` / `antiBot`（含 `retryPolicy`、`blockBackoff`）/ `proxy` / `storage`（含 `blobGc`、`apiIndexRetention`、`rawDataCleanup`）/ `monitoring` / `dataProcessing` / `seeds` / `downloads`，以及 `logging`（含 `logLevel`）、`configCenter`（含 `consul`）；
+- 请求体整个为空（字面量 `null`）→ `400 {"success":false,"errors":["Request body is required"]}`；
+- 补齐不等于放水：同一份请求里越界的值照样报错（`400` 带 `errors`）。
+
+注意 `POST /api/config` 的语义是**整份替换**：请求体里没出现的建模键会被默认值覆盖。正确用法是"`GET /api/config` 拿一份 → 改要改的 → `POST` 回去"，不要手写片段。
+
 另外：整个索引的裁剪是一次性的内存峰值操作——10 万条裁剪时进程内存会从 235MB 冲到 382MB（`ToList` + 序列化缓冲），不要在内存本来就紧的机器上把上限调到几十万。
 
 存储连接在 Monitor **启动时**就会初始化一次（SQLite 的连接是懒打开的，之前只有 `/health` 会触发初始化，导致重启后第一个打统计/索引端点的请求拿到 `The connection is not open`）。`/health` 仍然每次幂等初始化一次，失败只记日志、不拦启动。

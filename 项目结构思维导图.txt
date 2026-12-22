@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 381 个测试
+    ├── CrawlerCore.Tests                     # 390 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -530,3 +530,12 @@ CrawlerMonitor
    - 实测（CrawlerMonitor.exe 127.0.0.1:5351，token=e2e-token，Logging:File 指向临时目录）: GET maxConcurrentTasks=10 → POST 改 13 → 200 {"success":true}；写回文件 token=[e2e-token]、logFile.Enabled=True、logFile.Dir 原样保留、maxConcurrentTasks=13，顶层键 Logging,Monitor,crawlerConfig,allowedHosts 四段齐全，crawlerConfig 二级键 13 个无大小写重复，.tmp 残留 False；POST /api/config/reload → 200 且 GET 仍 13（读的是文件不是内存）；POST /api/config/reset → 200，文件与 GET 回默认 10，token 与 Logging:File 仍在；三步后 /health 均 200，日志目录正常产出
    - 边界: ConfigCenter 段不写（合并保留旧值 → 通过 API 改"配置中心怎么连"不生效，有意为之）；ConsulConfigService.SaveConfigAsync 写 Consul KV 不碰文件，无夹具未回归；顺带发现未修——ConfigValidator 在 crawlerConfig.Proxy 为 null 时 NRE（POST 传 "proxy": null → 500 "Object reference not set..."），是"读 / 写 / 校验三条路对 null 态度不一致"的第三个出口
    - 单测: 9 例（保其它段 / 保 Logging:File / reset 保 token / 写出无 null / round-trip / 不留 .tmp / 读不懂的文件拒绝覆盖且内容不变 / 文件不存在时创建且含 allowedHosts / 大小写不产生重复键），总数 381
+27. **整节 null 不再 500（配置对象补齐）**
+   - 问题: 配置属性都是"非可空 + 有默认值"，但 System.Text.Json 遇到请求体显式的 "proxy": null 会把属性赋成 null，默认值不生效；随后 ConfigValidator 的 crawlerConfig.Proxy.Enabled 裸解引用 → NRE
+   - 修前实测（CrawlerMonitor.exe 127.0.0.1:5352，POST /api/config，body 里 proxy=null）: HTTP 500（Production 是通用错误页），服务端日志 "System.NullReferenceException: Object reference not set to an instance of an object. at ConfigValidator.Validate ... ConfigValidator.cs:line 93"；body 为字面量 null 同样是 500
+   - 影响面: 同一写法覆盖 crawlerConfig 本身、Basic / Domains / Performance / AntiBot（含 RetryPolicy、BlockBackoff）/ Proxy / Storage（含 BlobGc、ApiIndexRetention、RawDataCleanup）/ Monitoring / DataProcessing / Seeds / Downloads、Logging.LogLevel、ConfigCenter.Consul
+   - 文件: CrawlerCore/Configuration/ConfigSectionNormalizer.cs（FillMissingSections 就地补 null 节并回报路径）；ConfigValidator.Validate（先判 null 配置，再补齐，补过写 warning）；ConfigController.UpdateConfig（null body → 400，补齐在校验前，响应加 normalizedSections）
+   - 口径: 显式 null = "未配置，用默认值"（同 15.37 / 15.38 / 15.39）；只补整节为 null 的，不动已有值，不替换已有实例（引用不变），幂等，可反复调用
+   - 修后实测（同一份 body）: POST proxy=null → 200 {"success":true,...,"normalizedSections":["crawlerConfig.proxy"]}；GET 里 proxy 回来且 enabled=False、testIntervalMinutes=30，同 body 的 maxConcurrentTasks=11 也生效；写回 appsettings.json 仍是 Logging/Monitor/crawlerConfig/allowedHosts 四段（15.39 未回归）；日志 NRE 0 条；body='null' → 400 {"errors":["Request body is required"]}；/health 200
+   - 边界: HTTP 路径上校验器那条"已按默认值处理"warning 不会出现（控制器先补好，信息走 normalizedSections），它只在别的直接调校验器的路径上出现；只处理整节 null，字段级 null 仍归 15.37/15.38；POST /api/config 语义仍是整份替换，body 里缺的建模键会被默认值覆盖（正确用法是 GET→改→POST）
+   - 单测: 9 例（proxy null 补齐且校验通过 / 根下三节全 null / 七处深处 null 逐条点名 / 完整配置空操作且引用不变 / 幂等 / 传 null 不抛 / Validate(null) 返回错误 / 补齐不放水 / 从 JSON 复现前提），总数 390
