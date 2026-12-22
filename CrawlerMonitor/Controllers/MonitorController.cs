@@ -72,6 +72,11 @@ public class MonitorController : ControllerBase
     private readonly MaintenanceStatusRegistry? maintenanceStatus;
 
     /// <summary>
+    /// 存储初始化状态（未注册时为 null，视为"已就绪"，保持旧行为）.
+    /// </summary>
+    private readonly StorageStartupState? storageStartup;
+
+    /// <summary>
     /// 初始化 <see cref="MonitorController"/> 类的新实例.
     /// </summary>
     /// <param name="crawlerEngine">爬虫引擎.</param>
@@ -83,11 +88,13 @@ public class MonitorController : ControllerBase
     /// <param name="blobGarbageCollector">内容块回收器.</param>
     /// <param name="confirmationStore">二次确认令牌.</param>
     /// <param name="maintenanceStatus">维护任务运行状态.</param>
+    /// <param name="storageStartup">存储初始化状态.</param>
     public MonitorController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider,
         IMetadataStore metadataStore, CapabilityProbe capabilityProbe, ILogger<MonitorController> logger,
         IConfiguration? configuration = null, BlobGarbageCollector? blobGarbageCollector = null,
         MaintenanceConfirmationStore? confirmationStore = null,
-        MaintenanceStatusRegistry? maintenanceStatus = null)
+        MaintenanceStatusRegistry? maintenanceStatus = null,
+        StorageStartupState? storageStartup = null)
     {
         this.crawlerEngine = crawlerEngine ?? throw new ArgumentNullException(nameof(crawlerEngine), "爬虫引擎参数不能为空");
         this.storageProvider = storageProvider ?? throw new ArgumentNullException(nameof(storageProvider), "存储提供程序参数不能为空");
@@ -98,6 +105,7 @@ public class MonitorController : ControllerBase
         this.blobGarbageCollector = blobGarbageCollector;
         this.confirmationStore = confirmationStore;
         this.maintenanceStatus = maintenanceStatus;
+        this.storageStartup = storageStartup;
     }
 
     /// <summary>
@@ -109,10 +117,21 @@ public class MonitorController : ControllerBase
     {
         try
         {
+            // 存储还没就绪时不要去查 COUNT：那条 SQL 会卡在初始化持有的锁上，
+            // 冷启动 MySQL 建表 26s，仪表盘就会挂 26s 超时——看起来像"服务挂了"。
+            // 这里直接答"未就绪"，totalProcessed 给 null（≠ 0：0 是"真的没有记录"）。
+            var startup = this.storageStartup?.Snapshot();
+            var storageReady = startup?.Ready ?? true;
+
             var status = new
             {
                 this.crawlerEngine.IsRunning,
-                TotalProcessed = await this.storageProvider.GetTotalCountAsync(),
+                TotalProcessed = storageReady
+                    ? await this.storageProvider.GetTotalCountAsync()
+                    : (long?)null,
+                StorageReady = storageReady,
+                StorageState = startup?.Phase.ToString(),
+                StorageInitSeconds = startup?.ElapsedSeconds,
                 MemoryUsage = GC.GetTotalMemory(false) / 1024 / 1024,
                 ThreadCount = Process.GetCurrentProcess().Threads.Count,
 
