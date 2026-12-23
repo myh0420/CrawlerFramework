@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 467 个测试
+    ├── CrawlerCore.Tests                     # 484 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -661,3 +661,15 @@ CrawlerMonitor
    - 实测（本地 TcpListener fixture 5399 + 5391，persistCookies:true）: 第一轮 /page1 COOKIE-MISSING → 落盘 metadata/cookies.json；重启 → 快照 cookieCount=1、lastLoadedAtUtc 有值；第二轮 /page2 请求头 sid=from-server → COOKIE-SEEN；DELETE ?host=127.0.0.1 → remainingHosts:0 且文件变 "cookies": []
    - 边界: 文件明文（边界=磁盘权限，未套 AES，因缺稳定密钥来源）；粒度只到 host；seedCookies 不支持逐个指定 path/expires；强杀时最后一次后台落盘可能丢；Playwright 兜底不读这份文件（SPA 登录态仍不通）
    - 计数: 单测 457 → 467（+10 例：多段注入、跨实例恢复、懒加载回归、过期跳过、快照不泄值、关闭时不写文件、按主机/全清、坏 JSON、原子写）
+
+43. **代理真的生效、代理挂了不静默直连、robots 也走代理**
+   - 问题: ProxyManager 四种策略、按代理租客户端、反爬触发切换都在，但入口写死 `AddCrawlerDownloader(useProxies: false)`，且 useProxies=true 时给出的是空地址列表 → crawlerConfig:Proxy 整节"校验器认、能改、回 200、行为不变"
+   - 下发: ProxyOptionsBinder（同 DownloadsOptionsBinder 口径：IConfiguration + 手工解析 + 缺失不覆盖）→ downloader.ApplyProxyOptions(enabled, urls, allowDirectFallback) + manager.Strategy
+   - 四策略: roundRobin（修掉 (index+1)%count 跳过首项）/ random / byLatency（无样本先试，再挑平均最快）/ sticky（钉住一个直到失败或被禁用）
+   - fail-closed: enabled=true 且 GetNextProxy()==null → 不再掉进"无代理"分支走真实 IP，抛 DownloadException「代理已启用但没有可用代理…已拒绝直连」，只打一条 Error
+   - allowDirectFallback: 默认 false；打开才直连并打一条 Warning「真实出口 IP 不再被代理隐藏」
+   - robots: RobotsTxtParser 原本自带 new HttpClient 直连 → 改收 Func<HttpClient>，由 DI 从 ProxyManager 租客户端；租不到且不允许直连则宁可不取 robots。另加 IRobotsPolicySink，StartAsync(config) 把 respectRobotsTxt 同步给下载器（浏览器兜底壳透传），否则请求体说 false、下载器仍抓
+   - 可见性: GET /api/Monitor/proxies（地址/成败/平均延迟/是否禁用，凭据不回显，不查存储不走 503 闸门）、POST /api/Monitor/proxies/test?testUrl=（仅回环，testUrl 刻意无默认值）
+   - 实测（假代理 5401 记 PROXY-HIT / 源站 5399 记 DIRECT-HIT / Monitor 5391）: 改前 origin.log 有 DIRECT-HIT GET /robots.txt；改后同一场景变成 PROXY-HIT 绝对 URI 且 origin.log 为空；停掉代理后源站仍可达但抓取失败、origin.log 仍为空；连续 5 次失败自动禁用后新 URL 得到"没有可用代理…已拒绝直连"并被调度器 2/3 重排
+   - 边界: Playwright 兜底独立网络栈（SPA 出口 IP 不受此配置影响）；仅 HTTP/HTTPS 代理（socks5 解析后 WebProxy 失败）；testIntervalMinutes 仍未接线（只有手动探测，无定时探测/自动复活）
+   - 计数: 单测 467 → 484（+17 例：binder 读取与降级、四策略映射、轮询首项、延迟平均、byLatency、sticky、ReplaceProxies、空列表 fail-closed 且源站 0 请求、allowDirectFallback 直连、配置代理后请求行是绝对 URI、robots 走工厂客户端、工厂异常按无 robots）

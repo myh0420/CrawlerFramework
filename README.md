@@ -1158,6 +1158,50 @@ Invoke-RestMethod -Method Delete 'http://127.0.0.1:5391/api/Monitor/session/cook
 
 > **安全提示**：`cookieFile` 是**明文凭据**，它的安全边界就是所在目录的磁盘权限。别提交进版本库、别放共享目录；只在确实需要跨重启复用时打开 `persistCookies`。
 
+### 7.6 代理：配置怎么才算生效（以及代理挂了会怎样）
+
+先说一个曾经的坑：`AddCrawlerDownloader(useProxies: false)` 把开关写死在代码里，`crawlerConfig:Proxy` 整节只被校验器和配置页认，**实际一个请求都不会走代理**——文件里改了、接口回 200、日志里也没人说"没生效"。现在这节配置由 `ProxyOptionsBinder` 下发，`/api/Monitor/proxies` 可以当场核对：
+
+```json
+"Proxy": {
+  "enabled": true,
+  "proxyUrls": [ "http://127.0.0.1:8080", "http://user:pass@10.0.0.9:3128" ],
+  "rotationStrategy": "roundRobin",
+  "allowDirectFallback": false,
+  "testUrl": "http://127.0.0.1:5399/ping",
+  "testTimeoutSeconds": 8
+}
+```
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `enabled` | `false` | 唯一开关；`proxyUrls` 为空也会被视为"启用但没有代理" |
+| `proxyUrls` | `[]` | `http://host:port` 或 `host:port`，支持 `user:pass@` |
+| `rotationStrategy` | `roundRobin` | 四个值都是真实现：`roundRobin` / `random` / `byLatency`（没样本的先试，再挑实测最快的）/ `sticky`（钉住一个直到它失败或被禁用） |
+| `allowDirectFallback` | **`false`** | 代理全挂时**是否允许直连**。默认拒绝：宁可让这批 URL 失败重试，也别让人以为在走代理、实际把真实出口 IP 交出去 |
+| `testUrl` | `""` | 探测用 URL，空表示不探测。**刻意不给默认值**：默认写 google 在国内永远失败，会把好代理判成坏代理 |
+| `testTimeoutSeconds` | `8` | 单项探测超时 |
+
+行为约定：
+
+- **代理不可用时 fail-closed**：`enabled=true` 且没有可用代理（列表为空，或连续失败 `FailCount>=5 && 成功率<0.2` 被自动禁用）→ 该 URL 直接失败，错误信息写明 `代理已启用但没有可用代理（共 N 个，全部被禁用或列表为空）；已拒绝直连`，调度器按可重试处理；只在第一次打一条 Error，不刷屏。
+- **打开 `allowDirectFallback=true`** 才直连，并且**打一条 Warning** 说明"本次运行的真实出口 IP 不再被代理隐藏"。
+- **robots.txt 也走代理**：`RobotsTxtParser` 以前自带一个裸 `HttpClient`，页面走代理、robots 走直连——域名和真实 IP 就这么漏了。现在它按需从代理池租客户端；代理不可用且不允许直连时**宁可不取 robots**（按"无 robots.txt"处理），也不偷偷直连。
+- **`respectRobotsTxt` 两层同步**：`POST /api/Monitor/control/start` 的请求体与下载器 DI 里的配置是两对象，以前请求体写 `false` 只关掉了引擎那层，下载器照样去抓 `/robots.txt`。现在启动时通过 `IRobotsPolicySink` 把开关同步给下载器（含浏览器兜底这层壳的透传）。
+
+核对与探测：
+
+```powershell
+# 代理池现状：地址、成败计数、平均延迟、是否被禁用
+Invoke-RestMethod http://127.0.0.1:5391/api/Monitor/proxies
+# 逐个探测（不传 testUrl 就用 crawlerConfig:Proxy:testUrl）
+Invoke-RestMethod -Method Post 'http://127.0.0.1:5391/api/Monitor/proxies/test?testUrl=http://127.0.0.1:5399/ping'
+```
+
+判读：`enabled=true / count=0` 或 `available=0` 就是"配了但用不上"，这时抓取会全线失败而不是悄悄直连；`averageLatencyMs` 与 `latencySamples` 是 `byLatency` 的依据。`/proxies/test` 只对回环开放——它会让服务端向任意 URL 发请求（可当探针用），不该开放给远端。
+
+> **边界（别指望它做到的事）**：① Playwright 兜底有独立的网络栈，这份代理配置对它无效（SPA 站点的出口 IP 取决于浏览器，见 7.4）；② 只支持 HTTP/HTTPS 代理，`socks5://` 只是被解析成地址、`WebProxy` 会失败；③ 认证信息只支持 `user:pass@host:port`，且**不会**回显在 `/proxies` 里；④ 不做代理池的外部供应商 API（拉取/续期）集成。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
@@ -1212,6 +1256,8 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `GET /api/Monitor/session/cookies` | 会话 Cookie **元信息**（按主机分组，只回 `name`/`path`/`expiresAtUtc`/`secure`/`httpOnly`/`valueLength`，**不回值**）+ `persistEnabled`/`cookieFile`/`lastSavedAtUtc`/`lastLoadedAtUtc`/`seededCount`；首次访问会触发一次文件加载 |
 | `POST /api/Monitor/session/cookies/save` | 立刻把内存 Cookie 落盘（仅回环） |
 | `DELETE /api/Monitor/session/cookies?host=` | 清空 Cookie（`host` 留空清空全部；仅回环），清完同步写文件 |
+| `GET /api/Monitor/proxies` | 代理池现状：`enabled`/`strategy`/`allowDirectFallback`/`count`/`available`，以及每个代理的成败计数、`successRate`、`averageLatencyMs`、`latencySamples`、`isEnabled`（凭据不回显）。不查存储、不走 503 闸门 |
+| `POST /api/Monitor/proxies/test?testUrl=` | 逐个探测代理（仅回环）；`testUrl` 留空用 `crawlerConfig:Proxy:testUrl`，两者都没有则 400——刻意不内置默认探测地址 |
 | `POST /api/Export/urls?format=csv&domain=&limit=1000` | 导出 json/csv/xlsx；`domain` 留空导出最近记录；临时目录用完即删；存储未就绪时直接 `503` + `Retry-After`（见上） |
 | `POST /api/Monitor/control/start\|stop` | 启动/停止 |
 | `POST /api/Monitor/control/add-seeds` | 追加种子 URL |
