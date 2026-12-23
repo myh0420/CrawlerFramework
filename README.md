@@ -1183,6 +1183,10 @@ Invoke-RestMethod -Method Delete 'http://127.0.0.1:5391/api/Monitor/session/cook
 | `testTimeoutSeconds` | `8` | 单项探测超时 |
 | `testIntervalMinutes` | `30` | 健康巡检间隔（分钟），`<=0` 关闭；巡检规则见 7.7。`0` 是合法写法：手改文件与 `POST /api/config` 都能关掉巡检 |
 | `reviveAfterSuccesses` | `2` | 复活所需的**连续**探测成功轮数（1~5），见 7.7 的迟滞规则 |
+| `supplierUrl` | `""` | 外部供应商列表地址，空表示不用；只允许绝对 http/https，见 7.8 |
+| `supplierApiKeyVariable` | `CRAWLER_PROXY_SUPPLIER_KEY` | **变量名**，不是密钥本身；Key 只从环境变量读、只进 header |
+| `supplierRefreshMinutes` | `0` | 供应商列表刷新间隔（分钟），`0` 关闭；上限 1440 |
+| `supplierTimeoutSeconds` | `15` | 拉取供应商列表的超时（1~120 秒） |
 
 行为约定：
 
@@ -1202,7 +1206,7 @@ Invoke-RestMethod -Method Post 'http://127.0.0.1:5391/api/Monitor/proxies/test?t
 
 判读：`enabled=true / count=0` 或 `available=0` 就是"配了但用不上"，这时抓取会全线失败而不是悄悄直连；`averageLatencyMs` 与 `latencySamples` 是 `byLatency` 的依据。`/proxies/test` 只对回环开放——它会让服务端向任意 URL 发请求（可当探针用），不该开放给远端。
 
-> **边界（别指望它做到的事）**：① Playwright 兜底有独立的网络栈，这份代理配置对它无效（SPA 站点的出口 IP 取决于浏览器，见 7.4）；② 只支持 HTTP/HTTPS 代理，`socks5://` 只是被解析成地址、`WebProxy` 会失败；③ 认证信息只支持 `user:pass@host:port`，且**不会**回显在 `/proxies` 里；④ 不做代理池的外部供应商 API（拉取/续期）集成。
+> **边界（别指望它做到的事）**：① Playwright 兜底有独立的网络栈，这份代理配置对它无效（SPA 站点的出口 IP 取决于浏览器，见 7.4）；② 只支持 HTTP/HTTPS 代理，`socks5://` 只是被解析成地址、`WebProxy` 会失败；③ 认证信息只支持 `user:pass@host:port`，且**不会**回显在 `/proxies` 里；④ 供应商列表**不解析到期时间字段**（各家字段名不统一，猜错比不做更危险），改用定期重拉 + 差集续期，见 7.8。
 
 ### 7.7 代理健康巡检：它自己会动吗
 
@@ -1248,6 +1252,112 @@ Disabled proxy due to poor performance: http://127.0.0.1:5401
 > **边界**：① 迟滞只抑制抖动，不解决"代理本来就烂"：门槛封顶 5，能连续成功 5 轮的坏代理仍会回池；② `reviveCount` 只存内存，重启后门槛回到 `reviveAfterSuccesses`；③ 探测本身就是一次真实出站请求，`testUrl` 别指向有配额或计费的接口；④ 巡检与抓取并发，探测流量也算该代理的出口流量；⑤ 默认配置（`enabled=false` 或 `testUrl=""`）下巡检**不跑**，这不是 bug，`skipReason` 会说明原因；⑥ 迟滞让"坏掉→回池"的最短时间是 `testIntervalMinutes × reviveAfterSuccesses`（间隔 30 分钟时要 1 小时）。
 
 <!-- 7.7 之后，若改了 `ProxyRotationStrategy` 的 JSON 形态，注意 `LenientEnumJsonConverter`：这个枚举必须同时接受字符串名与数字，否则整份 appsettings 反序列化失败、`GET /api/config` 会退回默认值（看起来像代理没配）。 -->
+
+### 7.8 代理供应商续期：池子从哪来、什么时候变
+
+`proxyUrls` 是静态数组，但真实代理是租的：供应商给一个列表地址，代理会过期、会轮换。手工粘贴两百条，等于每天做一次人工运维。
+
+开法：
+
+```json
+"Proxy": {
+  "enabled": true,
+  "proxyUrls": [ "http://static-fallback:7200" ],
+  "supplierUrl": "https://provider.example.com/api/proxies?plan=pro",
+  "supplierApiKeyVariable": "CRAWLER_PROXY_SUPPLIER_KEY",
+  "supplierRefreshMinutes": 30,
+  "supplierTimeoutSeconds": 15
+}
+```
+
+```powershell
+# Key 只从环境变量读，不进配置文件
+$env:CRAWLER_PROXY_SUPPLIER_KEY = 'your-key'
+```
+
+**三条硬边界**（这三条比"能拉取"重要得多）：
+
+1. **拉取失败绝不动池子**——异常、超时、非 2xx、解析失败，全部只写 `lastError`；
+2. **返回 0 条视为失败**——配额耗尽、鉴权失败、格式改了都可能返回空列表，清池等于自毁；
+3. **不覆盖静态 `proxyUrls`**——供应商只维护"供应商那部分"，静态项是兜底。
+
+**续期不是重置**：供应商每次返回整份列表，若直接 `ReplaceProxies`，`failCount`/`successCount`/禁用状态会被整体清空，上一轮刚被判坏的代理立刻满血复活（7.7 的巡检与复活迟滞全部白做）。实现上是差集：保留仍在列表里的实例（状态一并保留）→ 移除消失的 → 补上新出现的。
+
+**安全**：`supplierUrl` 是外部 URL 注入点，只允许绝对 http/https；拉取请求**强制直连**（`UseProxy=false`），否则会被池子里的坏代理劫持；Key 同时发 `Authorization: Bearer` 与 `X-Api-Key`，**绝不进 URL**（URL 会进日志、进报文、被 `Referer` 带走）。
+
+**支持的列表格式**（这是假设，不是标准）：JSON 数组、JSON 信封（`proxies`/`data`/`list`/`items`/`result`，最多钻 3 层）、或纯文本行（跳过空行与 `#`，取第一个空格/制表/逗号/分号/竖线/`#` 之前的内容）；字段名认 `proxy`/`address`/`server`/`url`/`host`/`ip`，`host`/`ip` 会自动拼 `port`。单次最多 500 条、响应体最多 256 KiB。
+
+核对：
+
+```powershell
+# proxy.supplier 段：enabled/url（query 已掩掉）/runCount/successCount/failureCount
+#                  lastFetchedCount/lastError/skipReason/applied{added,removed,kept,total}
+(Invoke-RestMethod http://127.0.0.1:5391/api/Monitor/proxies).supplier
+```
+
+`applied.kept > 0` 说明老代理被复用而不是重建；`apiKeyVariableEmpty=true` 说明环境变量没读到（部分供应商列表公开，此时仍能拉，但鉴权类的会失败）。刷新由独立的后台服务驱动（不与 7.7 的巡检共用循环，否则会被 30 分钟的巡检间隔拖死），**启动即拉一次**，未启用时 1 分钟兜底轮询配置。
+
+> **边界**：① 不解析"到期时间"字段——各家字段名不统一，猜错比不做更危险，用定期重拉 + 差集续期达到同样效果；② 带表头的 CSV 或需要分页游标的供应商要改 `ParseEntries`；③ 供应商移除的代理若正被粘性会话使用，粘性游标会被清掉；④ 拉取与抓取共用网络，`supplierTimeoutSeconds` 别设太大。
+
+### 7.9 选择器命中率：它到底有没有解析对
+
+`SelectorExtraction` 有三层定位（`exact` → `lastGood` 复用上次路径 → `adaptive` 指纹重定位），但结论以前只写在单条明细的 `price__match` 字段和 Debug 日志里。于是一个**已经半年没精确命中、全靠指纹续命**的站点，看起来"抓得好好的"。
+
+开统计不需要额外开关：只要 `Parsing:SelectorExtraction:enabled=true` 且有 `rules`，每次解析都会按 `(域名, 规则)` 记一次。
+
+```powershell
+Invoke-RestMethod 'http://127.0.0.1:5391/api/Monitor/diagnostics/selectors?top=20'
+```
+
+```json
+{
+  "enabled": true, "attempts": 3, "exact": 1, "lastGood": 0, "adaptive": 1,
+  "misses": 1, "errors": 0,
+  "hitRate": 0.6667, "exactRate": 0.3333, "adaptiveRescueRate": 0.3333,
+  "ruleCount": 1, "ruleHostCount": 1, "droppedEntries": 0,
+  "rules": [{ "host": "127.0.0.1", "rule": "price", "attempts": 3, "exact": 1,
+              "lastGood": 0, "adaptive": 1, "misses": 1, "errors": 0,
+              "hitRate": 0.6667, "adaptiveRescueRate": 0.3333,
+              "lastUrl": "http://127.0.0.1:5411/gone.html" }],
+  "hint": "自适应救回率偏高：站点结构已经变了，靠指纹在续命，建议按 rules 明细去改 XPath"
+}
+```
+
+判读：
+
+| 指标 | 含义 | 该做什么 |
+| --- | --- | --- |
+| `exactRate` 高 | XPath 仍然准确 | 不用动 |
+| `adaptiveRescueRate >= 0.3` | 三成以上靠自愈 | 按 `rules` 明细去改 XPath（`hint` 会自己切到这句） |
+| `misses` 增长 | 已经取不到 | 改版了，且指纹也没救回来 |
+| `errors` 增长 | 抛异常 | 看日志里的 `字段 {Rule} 抽取失败`，是代码/数据问题 |
+
+口径是"规则 × 文档尝试次数"，不是页面数（一页 3 条规则就是 3 次）；`lastGood` 与 `adaptive` 都算救回但成本不同，接口同时给了两个原始计数。`POST /api/Monitor/diagnostics/selectors/reset`（仅回环）改完 XPath 后清零重测。
+
+> **边界**：① 默认关闭时不产生任何样本（`enabled` 会是 `true` 但 `attempts=0`，`hint` 提示去开）；② 只统计 XPath 规则，CSS 选择器与智能抽取不进；③ 内存态、重启归零，`reset` 是全局的不能按域名清。
+
+### 7.10 薄正文诊断：`minContentLength` 终于有人读了
+
+`minContentLength` 以前只有配置类、校验器和映射三处引用，**没有任何代码读它判断内容**——配了、校验了、能改，运行时不生效。现在解析成功后按阈值判一次：正文短于阈值就打标 `thinContent=true` + `contentChars=N`，并按域名计数。
+
+```powershell
+Invoke-RestMethod 'http://127.0.0.1:5391/api/Monitor/diagnostics/thin?top=20'
+```
+
+```json
+{ "enabled": true, "minContentLength": 100, "total": 1, "hostCount": 1,
+  "droppedHosts": 0, "minContentChars": 1,
+  "hosts": [{ "host": "127.0.0.1", "count": 1,
+              "lastUrl": "http://127.0.0.1:5413/short.html",
+              "lastContentChars": 1, "lastThreshold": 100 }],
+  "hint": "某个域名长期占多数 = 该站本来就这么薄（列表型站点，别动全局阈值）；只有个别页短 = 页面本身异常" }
+```
+
+判读：**某个域名长期占多数** → 该站本来就这么薄（列表页、登录墙），别动全局阈值；**只有个别页短** → 页面本身异常（改版、半渲染、错误页）。它与 `/diagnostics/shell` 的分工是：壳页看**下载侧可见文字**（该不该去渲染），薄正文看**解析侧正文**（够不够像一篇文章）；列表页和登录墙的 HTML 并不空，所以只会出现在后者。
+
+长度按**非空白字符**计（满页缩进不能把短页面撑过阈值）；阈值 `0` 或读不到配置 = **不判**（刻意不给 100 的默认兜底，免得所有站点突然开始刷标记）；命中只打 Debug 日志。`POST /api/Monitor/diagnostics/thin/reset`（仅回环）改完阈值后清零重测。
+
+> **边界**：① 只在解析成功后判，下载失败或不经高级解析器的内容类型不记；② 只统计"短于阈值"，不统计长正文分布（回答不了"这个站平均多长"）；③ 内存态、重启归零，每域名上限 200；④ 诊断只帮忙定位，**不改阈值、不做按站点覆盖**。
 
 ## 8. Web监控界面
 
@@ -1300,10 +1410,14 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `GET /api/Monitor/errors/recent?count=20` | 最近失败记录（`onlyFailures` 下推到查询，不在内存里筛） |
 | `GET /api/Monitor/diagnostics/shell?top=20` | 壳页**按域名**诊断：`total` / `hostCount` / `droppedHosts` / `hosts[{host,count,lastUrl,lastVisibleTextChars,lastHtmlChars,lastSeenAtUtc}]`；进程内计数、重启归零，只记"判了该渲染但没拿到渲染结果"的页面；**不查存储、不受存储就绪闸门影响**（建表期间照样可用）。用来判断 `minVisibleTextLength` 该不该调、往哪调 |
 | `POST /api/Monitor/diagnostics/shell/reset` | 清零壳页诊断计数（仅回环），改完阈值后重新观测 |
+| `GET /api/Monitor/diagnostics/selectors?top=20` | 选择器**按 (域名, 规则)** 的命中统计：`attempts`/`exact`/`lastGood`/`adaptive`/`misses`/`errors`/`hitRate`/`exactRate`/`adaptiveRescueRate`/`ruleCount`/`ruleHostCount`/`droppedEntries`/`rules[]`（含 `lastUrl`/`lastSeenAtUtc`）+ `hint`；进程内计数、重启归零，见 7.9。不查存储、不走 503 闸门 |
+| `POST /api/Monitor/diagnostics/selectors/reset` | 清零选择器命中统计（仅回环），改完 XPath 后重新观测 |
+| `GET /api/Monitor/diagnostics/thin?top=20` | 薄正文**按域名**诊断：`minContentLength`/`total`/`hostCount`/`droppedHosts`/`minContentChars`/`hosts[{host,count,lastUrl,lastContentChars,lastThreshold,lastSeenAtUtc}]` + `hint`；只记解析后正文短于阈值的页面，见 7.10。不查存储、不走 503 闸门 |
+| `POST /api/Monitor/diagnostics/thin/reset` | 清零薄正文诊断计数（仅回环），改完阈值后重新观测 |
 | `GET /api/Monitor/session/cookies` | 会话 Cookie **元信息**（按主机分组，只回 `name`/`path`/`expiresAtUtc`/`secure`/`httpOnly`/`valueLength`，**不回值**）+ `persistEnabled`/`cookieFile`/`lastSavedAtUtc`/`lastLoadedAtUtc`/`seededCount`；首次访问会触发一次文件加载 |
 | `POST /api/Monitor/session/cookies/save` | 立刻把内存 Cookie 落盘（仅回环） |
 | `DELETE /api/Monitor/session/cookies?host=` | 清空 Cookie（`host` 留空清空全部；仅回环），清完同步写文件 |
-| `GET /api/Monitor/proxies` | 代理池现状：`enabled`/`strategy`/`allowDirectFallback`/`count`/`available`，以及每个代理的成败计数、`successRate`、`averageLatencyMs`、`latencySamples`、`isEnabled`、探测状态（`lastProbeAt`/`lastProbeSuccess`/`probeFailCount`/`reviveCount`/`lastProbeError`）与迟滞进度（`probeSuccessStreak`/`reviveRequiredSuccesses`），以及 `health` 巡检段（含 `reviveAfterSuccesses`、`lastReport.pendingRevive`；凭据不回显）。不查存储、不走 503 闸门 |
+| `GET /api/Monitor/proxies` | 代理池现状：`enabled`/`strategy`/`allowDirectFallback`/`count`/`available`，以及每个代理的成败计数、`successRate`、`averageLatencyMs`、`latencySamples`、`isEnabled`、探测状态（`lastProbeAt`/`lastProbeSuccess`/`probeFailCount`/`reviveCount`/`lastProbeError`）与迟滞进度（`probeSuccessStreak`/`reviveRequiredSuccesses`），以及 `health` 巡检段（含 `reviveAfterSuccesses`、`lastReport.pendingRevive`；凭据不回显）与 `supplier` 供应商段（`enabled`/`url`（query 已掩）/`apiKeyVariable`/`apiKeyVariableEmpty`/`runCount`/`successCount`/`failureCount`/`lastFetchedCount`/`lastError`/`skipReason`/`applied{added,removed,kept,total}`）。不查存储、不走 503 闸门 |
 | `POST /api/Monitor/proxies/test?testUrl=` | 逐个探测代理（仅回环）；`testUrl` 留空用 `crawlerConfig:Proxy:testUrl`，两者都没有则 400——刻意不内置默认探测地址。返回 `probes[]`（每项含 `successStreak`/`requiredSuccesses`）与 `revived`；连续成功达到门槛才复活已禁用代理，**不会**改变 `successCount`/`failCount` |
 | `POST /api/Export/urls?format=csv&domain=&limit=1000` | 导出 json/csv/xlsx；`domain` 留空导出最近记录；临时目录用完即删；存储未就绪时直接 `503` + `Retry-After`（见上） |
 | `POST /api/Monitor/control/start\|stop` | 启动/停止 |
@@ -1318,7 +1432,7 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 
 > 存储未就绪时，上表中 8 个**读**端点（`statistics`、`urls`、`urls/{url}`、`api-responses`、`errors/statistics`、`errors/distribution`、`errors/recent`、`POST /api/Export/urls`）不再排队等锁，而是立刻返回 `503` + `Retry-After`（初始化中 `5`，失败态 `60`），body 带 `storageReady:false` / `storageState` / `storageInitSeconds` / `retryAfterSeconds`。`/status` 则返回 `200` + `totalProcessed:null`。详见 8.4「存储初始化不再挡住 HTTP 监听」。
 >
-> `diagnostics/shell` 不在这一组里：它的数据全在内存，存储还在建表时它就该能答（那一刻恰恰最需要知道"这个站是不是壳"）。
+> `diagnostics/shell`、`diagnostics/selectors`、`diagnostics/thin` 不在这一组里：它们的数据全在内存，存储还在建表时就该能答（那一刻恰恰最需要知道"这个站是不是壳、选择器是不是已经失效"）。
 
 错误分类口径统一在 `ErrorClassifier`：状态码 `0` → `Network`，`403/429` → `AntiBot`，`408/504` → `Timeout`，其余 `>=400` → `Http`，有错误消息 → `Parse`，都不是 → `Unknown`。MySQL/SQLite 用 `COUNT(*)` + `GROUP BY StatusCode` 下推聚合，Mongo 用聚合管道，文件后端遍历结果 JSON 现算。
 

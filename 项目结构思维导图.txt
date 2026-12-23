@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 529 个测试
+    ├── CrawlerCore.Tests                     # 561 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -698,3 +698,35 @@ CrawlerMonitor
    - 测试坑: 把探测目标换成关掉的端口制造不出探测失败（代理活着就回 200）→ 新增 SwitchableTcpProxy（Up=false 读完请求头即断开）
    - 边界: 门槛封顶 5，能连续成功 5 轮的坏代理仍会回池；ReviveCount 只在内存（重启回到基础值）；POST /proxies/test 与巡检同路径，手工连点也推进连胜；最短回池时间 = testIntervalMinutes × 门槛
    - 计数: 单测 510 → 529（+19 例：1 轮不复活/2 轮复活、失败打断连胜、禁用清零历史连胜、门槛 [1,2,3,4,5,5] 实测每轮成功次数、手工禁用清零、binder 七种取值、ApplyToManager 同步门槛、校验器 0 合法/负数报错/门槛越界）
+46. **选择器命中率统计：按 (域名, 规则) 把 exact/lastGood/adaptive/miss 变成数字**
+   - 问题: SelectorExtractor 早有三层定位，但结论只写单条明细的 price__match 和 Debug 日志 → "XPath 半年没精确命中、全靠指纹续命"的站点看起来抓得好好的
+   - 实现: 新增 CrawlerEntity/Diagnostics/SelectorHitDiagnostics.cs（MaxEntries=500，ConcurrentDictionary 按 host+rule 聚合，OrdinalIgnoreCase；空规则拒绝、空 host 归 (unknown)；超限计 DroppedEntries 但已有组合继续累加；分母 0 给 0 不给 NaN）
+   - 接线: SelectorExtractor 第 4 可选构造参 diagnostics（exact/lastGood/adaptive/miss 一处记一次，catch 记 Error）；AdvancedParser 第 6 可选参，仅在 enabled && rules>0 && fingerprintStore!=null 时构造；DI TryAddSingleton + 工厂注入
+   - 指标: hitRate=(exact+lastGood+adaptive)/attempts、exactRate=exact/attempts、adaptiveRescueRate=(lastGood+adaptive)/attempts
+   - 端点: GET /api/Monitor/diagnostics/selectors?top=20（带 hint：无样本→提示选择器默认关；rescueRate>=0.3→"按 rules 明细去改 XPath"；否则正常）、POST .../selectors/reset（LoopbackOnly）
+   - 实测（本地 5411 三页：/exact.html 原样、/moved.html 换 class+多一层、/gone.html 全改版，单规则 price）: attempts=3 exact=1 adaptive=1 misses=1 hitRate=0.6667 adaptiveRescueRate=0.3333，hint 自动切到"救回率偏高…建议改 XPath"；reset 后归零、hint 回到"暂无样本"
+   - 边界: 未开选择器抽取无样本；口径是"规则×文档"不是页面数；lastGood 与 adaptive 成本不同但都算救回；内存态重启归零，reset 全局
+   - 计数: 单测 529 → 538（+9 例：聚合与三比率、排序、空样本非 NaN、空规则、null host、超限、Reset、top<=0；外加 SelectorExtractor 端到端 Exact=1/Miss=1）
+47. **代理池外部供应商：拉取 + 差集续期 + 失败绝不动池子**
+   - 问题: proxyUrls 是静态数组，真实代理是租的（会过期、会轮换），手工粘贴等于每天一次人工运维
+   - 配置: supplierUrl（空=不用，只允许绝对 http/https）、supplierApiKeyVariable（默认 CRAWLER_PROXY_SUPPLIER_KEY，只放变量名）、supplierRefreshMinutes（0=关闭，上限 1440）、supplierTimeoutSeconds（15，1~120）
+   - 三条硬边界: 拉取失败/异常/非 2xx 绝不动池子；返回 0 条视为失败（清池=自毁）；不覆盖配置里的静态 proxyUrls
+   - 续期语义: ApplySupplierProxies 差集（保留仍在列表的实例→移除消失的→补新增），不是 ReplaceProxies（那会清 failCount/successCount/禁用状态，让 45 的迟滞白做）；SyncProxies 按期望顺序重排、粘性游标失效
+   - 安全: SupplierClient 只认 http/https、显式 UseProxy=false/Proxy=null 强制直连（否则拉取被池子里的坏代理劫持）、Key 只从环境变量读且只进 header（Authorization: Bearer + X-Api-Key，绝不进 URL）、MaskedSupplierUrl 掩掉 query/fragment、MaxBodyChars=262144、MaxEntries=500
+   - 解析: JSON 数组/信封（proxies|data|list|items|result，depth<=3）/纯文本行；字段 proxy|address|server|url|host|ip（host/ip 自动拼 port）；统一 NormalizeProxyAddress 去重并统计 Rejected
+   - 接线: ProxyPoolRefresher（Configure 幂等、SkipReason 区分未配地址/间隔为 0、RunCount/SuccessCount/FailureCount/LastApplied）；ProxySupplierHostedService 独立 BackgroundService（不与 30 分钟巡检共用循环）；ApplyToManager 期望集合 = 配置地址 ∪ 供应商地址
+   - 校验: SupplierRefreshMinutes<0、SupplierTimeoutSeconds 1~120、SupplierUrl 非空必须绝对 http/https；/proxies 增 supplier 段（含 apiKeyVariableEmpty，只看变量名不看值）
+   - 实测（5412 假供应商 / 5391 Monitor / 静态 static.test:7200）: 首轮 applied{added:3,kept:1,total:4}、供应商收到 Bearer + X-Api-Key；换成 9104/9105 后 applied{add:1,rem:1,kept:2}、池子=static+9104+9105；kill 供应商 → failure=1、lastError=积极拒绝、池子仍 3 项；t=10/20/30/40s 供应商项始终在（不被 ApplyToManager 清）；validate 三例均 isValid:false
+   - 踩坑: 代码首次插入落到 ProxyServer 类里（锚点误命中 Address 注释）；Assert.Equal 与 xUnit span 重载二义 CS0121；CollectJson 里 var text 重名 CS0136；JSON 漏 host 字段只出 2 条；**把 GET /api/config 的 crawlerConfig 子对象直接 POST /api/config 会整份配置被默认值覆盖**
+   - 边界: 不解析到期时间字段（改用定期重拉+差集）；CSV 带表头/分页游标需改 ParseEntries；间隔最小单位分钟、启动即拉一次；失败只留最近一次错误
+   - 计数: 单测 538 → 554（+16 例：文本行/JSON 数组/信封/空输入、非 http 失败、HTTP 401、Key 只走 header、500 不动池、空列表不清池、轮换差集保计数、静态共存、间隔 0 跳过、环境变量 Key、SyncProxies 保序、解析不出丢弃）
+48. **minContentLength 薄正文诊断：先让阈值真的被读，再按域名统计**
+   - 侦查: 改动前 minContentLength 只有配置类/校验器/映射三处引用，**没有任何代码读它判断内容**（与 15.56 的 useProxies 同类"隐性空配置"）
+   - 接线: AdvancedParser 第 7/8 可选参 minContentLength/thinContentDiagnostics，在 result.IsSuccess=true 之前 RecordThinContent；阈值<=0 或未注册跳过（刻意不给 100 默认兜底）；TextContent==null 不适用；长度按**非空白字符**计；命中打标 thinContent=true + contentChars=N，只打 Debug
+   - 分工: /diagnostics/shell 看下载侧可见文字（该不该渲染），/diagnostics/thin 看解析侧正文（够不够像文章）——列表页/登录墙/错误页属后者
+   - 新增: CrawlerEntity/Diagnostics/ThinContentDiagnostics.cs（MaxHosts=200，按 host 聚合，超限丢弃新域名但已收录继续累加；Snapshot 给 Total/HostCount/DroppedHosts/MinContentChars/Hosts）
+   - 端点: GET /api/Monitor/diagnostics/thin?top=20（hint 三支：阈值未配/无样本/按域名分布解读）、POST .../thin/reset（LoopbackOnly）；DI 从 crawlerConfig:DataProcessing:minContentLength 读取
+   - 实测（5413 源站 / minContentLength=100）: 爬前 total=0、minContentLength=100；爬 long.html(202 字)+short.html(1 字) 后 total=1、host=127.0.0.1、lastContentChars=1、hint 切到"个别页短=页面本身异常"；同批明细里长页未打标、短页 extractedData{thinContent:true,contentChars:1}；reset 后 total=0
+   - 测试坑: HTML 的 TextContent 已被 ExtractTextContent 压掉空白，造不出"空白很多"的样本（断言 5 实得 3）→ 改用 ContentType=text/plain 原文直通验证非空白口径
+   - 边界: 只在解析成功后判；只统计短于阈值、不给长文分布；内存态重启归零、每域名上限 200；只帮忙定位不改阈值、不做按站点覆盖
+   - 计数: 单测 554 → 561（+7 例：按域名聚合降序、非法 URL、超 MaxHosts 累加、Reset、阈值 0 不记、短正文打标、长正文不记）
