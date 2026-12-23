@@ -83,6 +83,26 @@ public class MonitorController : ControllerBase
     private readonly ShellPageDiagnostics? shellDiagnostics;
 
     /// <summary>
+    /// 字段选择器命中率统计（未注册时为 null，此时 /diagnostics/selectors 回 enabled=false）.
+    /// </summary>
+    private readonly CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitDiagnostics? selectorDiagnostics;
+
+    /// <summary>
+    /// 代理供应商续期器（未注册时为 null，此时 /proxies 的 supplier 段为 null）.
+    /// </summary>
+    private readonly CrawlerFramework.CrawlerDownloader.Services.ProxyPoolRefresher? proxyPoolRefresher;
+
+    /// <summary>
+    /// 薄正文按域名的诊断（未注册时为 null，此时 /diagnostics/thin 回 enabled=false）.
+    /// </summary>
+    private readonly ThinContentDiagnostics? thinContentDiagnostics;
+
+    /// <summary>
+    /// 当前生效的正文最小长度阈值（0 = 不判），只用于把"诊断为什么是空的"说清楚.
+    /// </summary>
+    private readonly int minContentLength;
+
+    /// <summary>
     /// 反爬规避服务（用来读/存会话 Cookie；未注册时为 null）.
     /// </summary>
     private readonly IAntiBotEvasionService? antiBotEvasionService;
@@ -114,6 +134,9 @@ public class MonitorController : ControllerBase
     /// <param name="antiBotEvasionService">反爬规避服务（会话 Cookie）.</param>
     /// <param name="proxyManager">代理管理器.</param>
     /// <param name="proxyHealthMonitor">代理健康巡检.</param>
+    /// <param name="selectorDiagnostics">字段选择器命中率统计.</param>
+    /// <param name="proxyPoolRefresher">代理供应商续期器.</param>
+    /// <param name="thinContentDiagnostics">薄正文按域名诊断.</param>
     public MonitorController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider,
         IMetadataStore metadataStore, CapabilityProbe capabilityProbe, ILogger<MonitorController> logger,
         IConfiguration? configuration = null, BlobGarbageCollector? blobGarbageCollector = null,
@@ -123,7 +146,10 @@ public class MonitorController : ControllerBase
         ShellPageDiagnostics? shellDiagnostics = null,
         IAntiBotEvasionService? antiBotEvasionService = null,
         CrawlerFramework.CrawlerDownloader.Services.ProxyManager? proxyManager = null,
-        CrawlerFramework.CrawlerDownloader.Services.ProxyHealthMonitor? proxyHealthMonitor = null)
+        CrawlerFramework.CrawlerDownloader.Services.ProxyHealthMonitor? proxyHealthMonitor = null,
+        CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitDiagnostics? selectorDiagnostics = null,
+        CrawlerFramework.CrawlerDownloader.Services.ProxyPoolRefresher? proxyPoolRefresher = null,
+        ThinContentDiagnostics? thinContentDiagnostics = null)
     {
         this.crawlerEngine = crawlerEngine ?? throw new ArgumentNullException(nameof(crawlerEngine), "爬虫引擎参数不能为空");
         this.storageProvider = storageProvider ?? throw new ArgumentNullException(nameof(storageProvider), "存储提供程序参数不能为空");
@@ -139,6 +165,10 @@ public class MonitorController : ControllerBase
         this.antiBotEvasionService = antiBotEvasionService;
         this.proxyManager = proxyManager;
         this.proxyHealthMonitor = proxyHealthMonitor;
+        this.selectorDiagnostics = selectorDiagnostics;
+        this.proxyPoolRefresher = proxyPoolRefresher;
+        this.thinContentDiagnostics = thinContentDiagnostics;
+        this.minContentLength = ReadMinContentLength(configuration);
     }
 
     /// <summary>
@@ -1039,6 +1069,126 @@ public class MonitorController : ControllerBase
     }
 
     /// <summary>
+    /// 获取字段选择器的命中率诊断（进程内计数，重启归零）.
+    /// </summary>
+    /// <param name="top">最多返回多少条规则（默认 20）.</param>
+    /// <returns>诊断快照.</returns>
+    /// <remarks>
+    /// 回答的是"自适应选择器到底顶不顶用"：<c>exact</c> 高说明 XPath 还准；
+    /// <c>lastGood</c>/<c>adaptive</c> 高说明站点已改版、靠指纹续命（该改 XPath 了）；
+    /// <c>misses</c> 高说明这条规则基本废了，抽下来的字段是空的。
+    /// 与 <c>/diagnostics/shell</c> 同口径：不查存储、不走 503 闸门。
+    /// </remarks>
+    [HttpGet("diagnostics/selectors")]
+    public IActionResult GetSelectorDiagnostics([FromQuery] int top = 20)
+    {
+        return this.Ok(this.BuildSelectorDiagnosticsPayload(top));
+    }
+
+    /// <summary>
+    /// 清空选择器命中统计（改完 XPath 重新观测前调用）.
+    /// </summary>
+    /// <returns>清空后的空快照.</returns>
+    [HttpPost("diagnostics/selectors/reset")]
+    [LoopbackOnly]
+    public IActionResult ResetSelectorDiagnostics()
+    {
+        this.selectorDiagnostics?.Reset();
+        this.logger.LogInformation("Selector hit diagnostics reset");
+        return this.Ok(this.BuildSelectorDiagnosticsPayload(20));
+    }
+
+    /// <summary>
+    /// 组装选择器诊断响应.
+    /// </summary>
+    /// <param name="top">最多返回多少条规则.</param>
+    /// <returns>响应体.</returns>
+    private object BuildSelectorDiagnosticsPayload(int top)
+    {
+        var snapshot = this.selectorDiagnostics?.Snapshot(top) ?? new SelectorHitSnapshot();
+
+        return new
+        {
+            Enabled = this.selectorDiagnostics != null,
+            snapshot.Attempts,
+            snapshot.Exact,
+            snapshot.LastGood,
+            snapshot.Adaptive,
+            snapshot.Misses,
+            snapshot.Errors,
+            snapshot.HitRate,
+            snapshot.ExactRate,
+            snapshot.AdaptiveRescueRate,
+            snapshot.RuleCount,
+            snapshot.RuleHostCount,
+            snapshot.DroppedEntries,
+            snapshot.Rules,
+            Hint = snapshot.Attempts == 0
+                ? "暂无样本。选择器抽取默认关闭：crawlerConfig:Parsing:SelectorExtraction:enabled=true 且有 rules 才会记录"
+                : snapshot.AdaptiveRescueRate >= 0.3
+                    ? "自适应救回率偏高：站点结构已经变了，靠指纹在续命，建议按 rules 明细去改 XPath"
+                    : "命中率正常：exact 占多数时说明 XPath 仍然准确",
+            Timestamp = DateTime.UtcNow,
+        };
+    }
+
+    /// <summary>
+    /// 获取薄正文按域名的诊断（进程内计数，重启归零）.
+    /// </summary>
+    /// <param name="top">最多返回多少个域名（默认 20）.</param>
+    /// <returns>诊断快照.</returns>
+    /// <remarks>
+    /// 与 <c>/diagnostics/shell</c> 的分工：壳页看下载侧可见文字（该不该去渲染），
+    /// 这里看解析侧正文（够不够像一篇文章）。列表页、登录墙、错误页都属于后者而不像前者。
+    /// 同样不查存储、不走 503 闸门。
+    /// </remarks>
+    [HttpGet("diagnostics/thin")]
+    public IActionResult GetThinContentDiagnostics([FromQuery] int top = 20)
+    {
+        return this.Ok(this.BuildThinContentDiagnosticsPayload(top));
+    }
+
+    /// <summary>
+    /// 清空薄正文诊断计数（改完 minContentLength 重新观测前调用）.
+    /// </summary>
+    /// <returns>清空后的空快照.</returns>
+    [HttpPost("diagnostics/thin/reset")]
+    [LoopbackOnly]
+    public IActionResult ResetThinContentDiagnostics()
+    {
+        this.thinContentDiagnostics?.Reset();
+        this.logger.LogInformation("Thin content diagnostics reset");
+        return this.Ok(this.BuildThinContentDiagnosticsPayload(20));
+    }
+
+    /// <summary>
+    /// 组装薄正文诊断响应.
+    /// </summary>
+    /// <param name="top">最多返回多少个域名.</param>
+    /// <returns>响应体.</returns>
+    private object BuildThinContentDiagnosticsPayload(int top)
+    {
+        var snapshot = this.thinContentDiagnostics?.Snapshot(top) ?? new ThinContentDiagnosticsSnapshot();
+
+        return new
+        {
+            Enabled = this.thinContentDiagnostics != null,
+            MinContentLength = this.minContentLength,
+            snapshot.Total,
+            snapshot.HostCount,
+            snapshot.DroppedHosts,
+            snapshot.MinContentChars,
+            snapshot.Hosts,
+            Hint = this.minContentLength <= 0
+                ? "minContentLength 未配置（0 = 不判）。crawlerConfig:DataProcessing:minContentLength 设成正数才会记录"
+                : snapshot.HostCount == 0
+                    ? $"暂无薄正文（阈值 {this.minContentLength} 字符）"
+                    : "某个域名长期占多数 = 该站本来就这么薄（列表型站点，别动全局阈值）；只有个别页短 = 页面本身异常",
+            Timestamp = DateTime.UtcNow,
+        };
+    }
+
+    /// <summary>
     /// 获取壳页按域名的诊断（进程内计数，重启归零）.
     /// </summary>
     /// <param name="top">最多返回多少个域名（默认 20）.</param>
@@ -1085,6 +1235,17 @@ public class MonitorController : ControllerBase
                 : "lastVisibleTextChars 远低于 minVisibleTextLength = 真壳；接近阈值 = 导航文字够、正文靠 JS，按站点上调阈值",
             Timestamp = DateTime.UtcNow,
         };
+    }
+
+    /// <summary>
+    /// 读 <c>crawlerConfig:DataProcessing:minContentLength</c>（0 = 不判）.
+    /// </summary>
+    /// <param name="configuration">应用配置.</param>
+    /// <returns>阈值.</returns>
+    private static int ReadMinContentLength(IConfiguration? configuration)
+    {
+        var raw = configuration?.GetSection("crawlerConfig:DataProcessing")["minContentLength"];
+        return int.TryParse(raw, out var value) && value > 0 ? value : 0;
     }
 
     /// <summary>
@@ -1279,12 +1440,56 @@ public class MonitorController : ControllerBase
                 p.ReviveRequiredSuccesses,
             }),
             Health = this.BuildProxyHealthPayload(),
+            Supplier = this.BuildProxySupplierPayload(),
             Hint = all.Count == 0
                 ? "没有代理。crawlerConfig:Proxy:enabled=true 且 proxyUrls 非空才会走代理"
                 : this.proxyManager?.AllowDirectFallback == true
                     ? "代理不可用时会直连（真实出口 IP 会暴露），日志里有一条 Warning"
                     : "代理不可用时拒绝直连（fail-closed）",
             Timestamp = DateTime.UtcNow,
+        };
+    }
+
+    /// <summary>
+    /// 组装供应商续期状态段.
+    /// </summary>
+    /// <returns>供应商状态；未注册续期器时 null.</returns>
+    private object? BuildProxySupplierPayload()
+    {
+        var refresher = this.proxyPoolRefresher;
+        if (refresher == null)
+        {
+            return null;
+        }
+
+        var applied = refresher.LastApplied;
+
+        return new
+        {
+            refresher.Enabled,
+            Url = refresher.MaskedSupplierUrl,
+            refresher.IntervalMinutes,
+            refresher.ApiKeyVariable,
+
+            // 只看变量名、不看值：这里回答的是"有没有去读 Key"，不是"Key 是什么"
+            ApiKeyVariableEmpty = refresher.ApiKeyVariableEmpty,
+            refresher.RunCount,
+            refresher.SuccessCount,
+            refresher.FailureCount,
+            refresher.LastAttemptAt,
+            refresher.LastSuccessAt,
+            refresher.LastFetchedCount,
+            refresher.LastError,
+            refresher.SkipReason,
+            Applied = applied == null
+                ? null
+                : new
+                {
+                    applied.Added,
+                    applied.Removed,
+                    applied.Kept,
+                    applied.Total,
+                },
         };
     }
 

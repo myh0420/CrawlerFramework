@@ -10,6 +10,7 @@ using System.IO;
 using System.Threading.Tasks;
 using CrawlerFramework.CrawlerCore.Extractors;
 using CrawlerFramework.CrawlerEntity.Configuration;
+using CrawlerFramework.CrawlerEntity.Diagnostics;
 using CrawlerFramework.CrawlerEntity.Models;
 using HtmlAgilityPack;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -170,6 +171,35 @@ public sealed class SelectorExtractorTests : IDisposable
         Assert.Equal(["price"], loaded.ClassTokens);
     }
 
+    /// <summary>
+    /// 命中统计要能回答"这条规则还准不准"：一次直接命中 + 一次未命中，两边都要记到同一（域名 + 规则）上.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task ExtractAsync_FeedsHitDiagnostics_ExactAndMiss()
+    {
+        var diagnostics = new SelectorHitDiagnostics();
+        var extractor = this.CreateExtractor(Rule("price", "//div[@class='price']"), diagnostics: diagnostics);
+
+        await extractor.ExtractAsync(
+            Load("<html><body><div class=\"price\">¥99</div></body></html>"),
+            Page("https://a.test/p/1"));
+        await extractor.ExtractAsync(
+            Load("<html><body><p>页面改版了</p></body></html>"),
+            Page("https://a.test/p/2"));
+
+        var snapshot = diagnostics.Snapshot();
+        var rule = Assert.Single(snapshot.Rules);
+
+        Assert.Equal("a.test", rule.Host);
+        Assert.Equal("price", rule.Rule);
+        Assert.Equal(2, rule.Attempts);
+        Assert.Equal(1, rule.Exact);
+        Assert.Equal(1, rule.Misses);
+        Assert.Equal(0.5d, rule.HitRate);
+        Assert.Equal("https://a.test/p/2", rule.LastUrl);
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {
@@ -204,7 +234,7 @@ public sealed class SelectorExtractorTests : IDisposable
         StatusCode = 200,
     };
 
-    private SelectorExtractor CreateExtractor(SelectorFieldRule rule, bool adaptive = true)
+    private SelectorExtractor CreateExtractor(SelectorFieldRule rule, bool adaptive = true, SelectorHitDiagnostics? diagnostics = null)
     {
         var config = new SelectorExtractionConfig
         {
@@ -216,6 +246,6 @@ public sealed class SelectorExtractorTests : IDisposable
         };
 
         var store = new FileSelectorFingerprintStore(this.fingerprintPath, 100, NullLogger<FileSelectorFingerprintStore>.Instance);
-        return new SelectorExtractor(config, store, NullLogger.Instance);
+        return new SelectorExtractor(config, store, NullLogger.Instance, diagnostics);
     }
 }

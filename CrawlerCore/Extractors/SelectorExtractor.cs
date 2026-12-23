@@ -43,16 +43,27 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
     private readonly ILogger logger;
 
     /// <summary>
+    /// 命中率统计；未注册时为 null，此时只打日志不聚合.
+    /// </summary>
+    private readonly CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitDiagnostics? diagnostics;
+
+    /// <summary>
     /// Initializes a new instance of the <see cref="SelectorExtractor"/> class.
     /// </summary>
     /// <param name="config">抽取配置.</param>
     /// <param name="store">指纹存储.</param>
     /// <param name="logger">日志记录器.</param>
-    public SelectorExtractor(SelectorExtractionConfig config, ISelectorFingerprintStore store, ILogger logger)
+    /// <param name="diagnostics">命中率统计（可空）.</param>
+    public SelectorExtractor(
+        SelectorExtractionConfig config,
+        ISelectorFingerprintStore store,
+        ILogger logger,
+        CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitDiagnostics? diagnostics = null)
     {
         this.config = config ?? throw new ArgumentNullException(nameof(config));
         this.store = store ?? throw new ArgumentNullException(nameof(store));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        this.diagnostics = diagnostics;
     }
 
     /// <inheritdoc/>
@@ -95,6 +106,7 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
         }
 
         var host = ResolveHost(downloadResult?.Url);
+        var url = downloadResult?.Url;
         foreach (var rule in this.config.Rules)
         {
             if (string.IsNullOrWhiteSpace(rule.Name) || string.IsNullOrWhiteSpace(rule.XPath))
@@ -113,6 +125,8 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
                 }
 
                 result.Data[$"{rule.Name}{MatchSuffix}"] = matchMode;
+                this.RecordHit(host, rule.Name, matchMode, url);
+
                 if (nodes.Count == 0)
                 {
                     this.logger.LogInformation(
@@ -134,6 +148,11 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
             {
                 // 单条规则失败不影响其他字段
                 result.Data[$"{rule.Name}__error"] = ex.Message;
+                this.diagnostics?.Record(
+                    host,
+                    rule.Name,
+                    CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitKind.Error,
+                    url);
                 this.logger.LogWarning(ex, "字段 {Rule} 抽取失败：{Host}", rule.Name, host);
             }
         }
@@ -244,6 +263,31 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
             bestScore,
             this.config.MinScore);
         return ([], "miss");
+    }
+
+    /// <summary>
+    /// 记一笔命中方式；统计未注册时静默跳过.
+    /// </summary>
+    /// <param name="host">域名.</param>
+    /// <param name="rule">字段名.</param>
+    /// <param name="matchMode">命中方式（exact / lastGood / adaptive / miss）.</param>
+    /// <param name="url">页面地址.</param>
+    private void RecordHit(string host, string rule, string matchMode, string? url)
+    {
+        if (this.diagnostics == null)
+        {
+            return;
+        }
+
+        var kind = matchMode switch
+        {
+            "exact" => CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitKind.Exact,
+            "lastGood" => CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitKind.LastGood,
+            "adaptive" => CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitKind.Adaptive,
+            _ => CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitKind.Miss,
+        };
+
+        this.diagnostics.Record(host, rule, kind, url);
     }
 
     private async Task RememberAsync(string host, string rule, HtmlNode node, string matchMode)

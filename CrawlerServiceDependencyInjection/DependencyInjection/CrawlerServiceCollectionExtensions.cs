@@ -654,6 +654,14 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
         /// </remarks>
         public static IServiceCollection AddCrawlerParser(this IServiceCollection services)
         {
+            // 命中率统计默认注册：选择器没启用时它只是个空对象，
+            // 但"自适应选择器到底救回多少"必须有地方可查，不能只留在日志里
+            services.TryAddSingleton<CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitDiagnostics>();
+
+            // 薄正文诊断：minContentLength 以前只有配置项和校验器，没人读它，
+            // 所以"正文太短"这件事在系统里从未发生过。注册成单例，解析器解析完正文后自己记。
+            services.TryAddSingleton<CrawlerFramework.CrawlerEntity.Diagnostics.ThinContentDiagnostics>();
+
             // 字段抽取默认关闭：只有配置里 enabled=true 才挂提取器，
             // 指纹存储也按需创建，不为不用这个能力的部署多写一个文件
             services.TryAddSingleton<IParser>(sp =>
@@ -675,10 +683,29 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                     sp.GetService<IAIHelper>(),
                     sp.GetService<CrawlerMetrics>(),
                     config,
-                    store);
+                    store,
+                    sp.GetService<CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitDiagnostics>(),
+                    ReadMinContentLength(sp.GetService<IConfiguration>()),
+                    sp.GetService<CrawlerFramework.CrawlerEntity.Diagnostics.ThinContentDiagnostics>());
             });
 
             return services;
+        }
+
+        /// <summary>
+        /// 读 <c>crawlerConfig:DataProcessing:minContentLength</c>.
+        /// </summary>
+        /// <remarks>
+        /// 走 IConfiguration 而不是 IConfigService：解析器单例的工厂早于配置服务初始化。
+        /// 缺失/写错时返回 0（= 不判）：宁可少一条观测，也不要用 100 这种默认值替用户做决定——
+        /// 一个全局默认阈值会把列表型站点整站标成"薄正文"，那种噪音比没有诊断更糟。
+        /// </remarks>
+        /// <param name="configuration">应用配置.</param>
+        /// <returns>阈值；读不到时 0.</returns>
+        private static int ReadMinContentLength(IConfiguration? configuration)
+        {
+            var raw = configuration?.GetSection("crawlerConfig:DataProcessing")["minContentLength"];
+            return int.TryParse(raw, out var value) && value > 0 ? value : 0;
         }
 
         /// <summary>

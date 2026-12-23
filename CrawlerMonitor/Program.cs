@@ -297,6 +297,18 @@ internal class Program
                     sp.GetService<ILogger<CrawlerFramework.CrawlerDownloader.Services.ProxyHealthMonitor>>()));
             services.AddHostedService<ProxyHealthHostedService>();
 
+            // 代理供应商续期：供应商列表有有效期，靠"定期重拉 + 与上一批做差集"续期。
+            // 拉列表本身必须直连（池子全挂时要能拉），失败绝不清空现有池子。
+            services.AddSingleton<CrawlerFramework.CrawlerDownloader.Services.ProxySupplierClient>(sp =>
+                new CrawlerFramework.CrawlerDownloader.Services.ProxySupplierClient(
+                    sp.GetService<ILogger<CrawlerFramework.CrawlerDownloader.Services.ProxySupplierClient>>()));
+            services.AddSingleton<CrawlerFramework.CrawlerDownloader.Services.ProxyPoolRefresher>(sp =>
+                new CrawlerFramework.CrawlerDownloader.Services.ProxyPoolRefresher(
+                    sp.GetRequiredService<CrawlerFramework.CrawlerDownloader.Services.ProxyManager>(),
+                    sp.GetRequiredService<CrawlerFramework.CrawlerDownloader.Services.ProxySupplierClient>(),
+                    sp.GetService<ILogger<CrawlerFramework.CrawlerDownloader.Services.ProxyPoolRefresher>>()));
+            services.AddHostedService<ProxySupplierHostedService>();
+
             // 动态渲染兜底：默认开启，配 enabled=false 才关；浏览器起不来只在日志里报警，不影响直连抓取。
             // 打开后仅在直连结果是 JS 壳页时才启动浏览器，同时捕获 XHR/fetch 的 JSON 响应。
             var headless = configuration.GetSection("crawlerConfig:Headless");

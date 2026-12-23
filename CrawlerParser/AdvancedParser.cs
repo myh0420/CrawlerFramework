@@ -50,6 +50,21 @@ public partial class AdvancedParser : IParser, IPlugin
     private readonly ISelectorFingerprintStore? fingerprintStore;
 
     /// <summary>
+    /// 选择器命中率统计；未注册时为 null.
+    /// </summary>
+    private readonly CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitDiagnostics? selectorDiagnostics;
+
+    /// <summary>
+    /// 正文最小长度阈值（<c>crawlerConfig:DataProcessing:minContentLength</c>）；&lt;=0 表示不判.
+    /// </summary>
+    private readonly int minContentLength;
+
+    /// <summary>
+    /// 薄正文按域名的诊断；未注册时为 null.
+    /// </summary>
+    private readonly CrawlerFramework.CrawlerEntity.Diagnostics.ThinContentDiagnostics? thinContentDiagnostics;
+
+    /// <summary>
     /// Initializes a new instance of the <see cref="AdvancedParser"/> class.
     /// 构造函数，初始化HTML文档对象、提取器字典和日志记录器、AI助手和指标服务.
     /// </summary>
@@ -58,12 +73,18 @@ public partial class AdvancedParser : IParser, IPlugin
     /// <param name="metrics">指标服务.</param>
     /// <param name="selectorConfig">字段抽取配置（为空则不启用）.</param>
     /// <param name="fingerprintStore">元素指纹存储.</param>
+    /// <param name="selectorDiagnostics">选择器命中率统计.</param>
+    /// <param name="minContentLength">正文最小长度阈值（&lt;=0 表示不判）.</param>
+    /// <param name="thinContentDiagnostics">薄正文按域名诊断.</param>
     public AdvancedParser(
         ILogger<AdvancedParser> logger,
         IAIHelper? aiHelper = null,
         CrawlerMetrics? metrics = null,
         CrawlerEntity.Configuration.SelectorExtractionConfig? selectorConfig = null,
-        ISelectorFingerprintStore? fingerprintStore = null)
+        ISelectorFingerprintStore? fingerprintStore = null,
+        CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitDiagnostics? selectorDiagnostics = null,
+        int minContentLength = 0,
+        CrawlerFramework.CrawlerEntity.Diagnostics.ThinContentDiagnostics? thinContentDiagnostics = null)
     {
         this.extractors = [];
         this.logger = logger;
@@ -71,6 +92,9 @@ public partial class AdvancedParser : IParser, IPlugin
         this.metrics = metrics;
         this.selectorConfig = selectorConfig;
         this.fingerprintStore = fingerprintStore;
+        this.selectorDiagnostics = selectorDiagnostics;
+        this.minContentLength = minContentLength;
+        this.thinContentDiagnostics = thinContentDiagnostics;
 
         this.InitializeDefaultExtractors();
     }
@@ -244,6 +268,8 @@ public partial class AdvancedParser : IParser, IPlugin
                 result.Title = $"{downloadResult.ContentType} Data";
             }
 
+            this.RecordThinContent(downloadResult, result);
+
             result.IsSuccess = true;
             span.SetAttribute("success", true);
         }
@@ -269,6 +295,75 @@ public partial class AdvancedParser : IParser, IPlugin
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// 记一次"正文比 minContentLength 还短"的观测（按域名聚合）.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 阈值以前只存在于配置和校验器里——能改、能回 200、**没有任何代码读它**，
+    /// 所以"薄正文"这件事在系统里从来没有发生过。这里把它接上：解析出正文后给长度，
+    /// 短于阈值就记一笔，<c>GET /api/Monitor/diagnostics/thin</c> 按域名回答"哪个站薄、薄到多少"。
+    /// </para>
+    /// <para>
+    /// 只数非空白字符：满页缩进和换行的 HTML 能被"字符数"轻易撑过阈值，
+    /// 那正是需要被这条判据抓住的页面。
+    /// </para>
+    /// <para>
+    /// 不让它打 Warning：列表页、分页页天然就短，逐页告警只会把日志刷满。
+    /// 观测入口是端点，不是日志。
+    /// </para>
+    /// </remarks>
+    /// <param name="downloadResult">下载结果.</param>
+    /// <param name="result">解析结果.</param>
+    private void RecordThinContent(DownloadResult downloadResult, ParseResult result)
+    {
+        if (this.thinContentDiagnostics == null || this.minContentLength <= 0)
+        {
+            return;
+        }
+
+        if (result.TextContent == null)
+        {
+            // 没产出正文（二进制/未识别类型）不是"薄"，是不适用于这条判据
+            return;
+        }
+
+        var contentChars = CountVisibleChars(result.TextContent);
+        if (contentChars >= this.minContentLength)
+        {
+            return;
+        }
+
+        this.thinContentDiagnostics.Record(downloadResult.Url, contentChars, this.minContentLength);
+        result.ExtractedData["thinContent"] = "true";
+        result.ExtractedData["contentChars"] = contentChars;
+
+        this.logger.LogDebug(
+            "正文过薄：{Url} 正文 {Chars} 字符 < minContentLength {Threshold}",
+            downloadResult.Url,
+            contentChars,
+            this.minContentLength);
+    }
+
+    /// <summary>
+    /// 数正文里的非空白字符数（不分配新字符串）.
+    /// </summary>
+    /// <param name="text">正文.</param>
+    /// <returns>非空白字符数.</returns>
+    private static int CountVisibleChars(string text)
+    {
+        var count = 0;
+        foreach (var ch in text)
+        {
+            if (!char.IsWhiteSpace(ch))
+            {
+                count++;
+            }
+        }
+
+        return count;
     }
 
     /// <summary>
@@ -343,7 +438,7 @@ public partial class AdvancedParser : IParser, IPlugin
         // 配置驱动的字段抽取：没配规则就不挂，省一次全量 DOM 遍历
         if (this.selectorConfig?.Enabled == true && this.selectorConfig.Rules.Count > 0 && this.fingerprintStore != null)
         {
-            this.AddExtractor("selector", new SelectorExtractor(this.selectorConfig, this.fingerprintStore, this.logger));
+            this.AddExtractor("selector", new SelectorExtractor(this.selectorConfig, this.fingerprintStore, this.logger, this.selectorDiagnostics));
         }
 
         // 如果AI助手可用，添加AI辅助提取器

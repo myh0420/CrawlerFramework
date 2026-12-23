@@ -137,6 +137,27 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
                 result.Errors.Add("ReviveAfterSuccesses must be between 1 and 5");
             }
 
+            if (crawlerConfig.Proxy.SupplierRefreshMinutes < 0)
+            {
+                result.Errors.Add("SupplierRefreshMinutes must be 0 (disabled) or greater");
+            }
+
+            if (crawlerConfig.Proxy.SupplierTimeoutSeconds is < 1 or > 120)
+            {
+                result.Errors.Add("SupplierTimeoutSeconds must be between 1 and 120");
+            }
+
+            // 外部 URL 注入点：只允许 http/https。这里拦一次的目的不是防 SSRF（那要靠部署边界），
+            // 而是别让 file:// / 内网别名一类的写法悄悄生效
+            if (!string.IsNullOrWhiteSpace(crawlerConfig.Proxy.SupplierUrl))
+            {
+                if (!Uri.TryCreate(crawlerConfig.Proxy.SupplierUrl, UriKind.Absolute, out var supplierUri) ||
+                    (supplierUri.Scheme != Uri.UriSchemeHttp && supplierUri.Scheme != Uri.UriSchemeHttps))
+                {
+                    result.Errors.Add("SupplierUrl must be an absolute http/https URL");
+                }
+            }
+
             // 种子URL验证
             if (crawlerConfig.Seeds.SeedUrls != null)
             {

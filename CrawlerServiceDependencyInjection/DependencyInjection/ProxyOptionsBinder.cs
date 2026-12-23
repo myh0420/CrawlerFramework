@@ -78,6 +78,16 @@ public static class ProxyOptionsBinder
             ReviveAfterSuccesses = int.TryParse(section["reviveAfterSuccesses"], NumberStyles.Integer, CultureInfo.InvariantCulture, out var revive)
                 ? Math.Clamp(revive, 1, ProxyManager.MaxReviveSuccesses)
                 : ProxyManager.DefaultReviveSuccesses,
+
+            // 供应商续期：地址空着就是不用供应商；间隔负数一律按"关闭"处理
+            SupplierUrl = section["supplierUrl"]?.Trim() ?? string.Empty,
+            SupplierApiKeyVariable = string.IsNullOrWhiteSpace(section["supplierApiKeyVariable"])
+                ? ProxyConfig.DefaultSupplierApiKeyVariable
+                : section["supplierApiKeyVariable"]!.Trim(),
+            SupplierRefreshMinutes = int.TryParse(section["supplierRefreshMinutes"], NumberStyles.Integer, CultureInfo.InvariantCulture, out var supplierRefresh)
+                ? Math.Clamp(supplierRefresh, 0, ProxyPoolRefresher.MaxRefreshMinutes)
+                : 0,
+            SupplierTimeoutSeconds = (int)Math.Clamp(ReadPositiveInt(section["supplierTimeoutSeconds"], 15), 1, 120),
         };
 
         return options;
@@ -90,6 +100,9 @@ public static class ProxyOptionsBinder
     /// 健康巡检每轮都读一次配置，所以这里必须是幂等的：地址列表没变就不重建池子——
     /// <see cref="ProxyManager.ReplaceProxies"/> 会清空成功/失败计数，每轮重建等于把
     /// 自动禁用判据和延迟样本一起抹零，"巡检"反而会让坏代理永远禁不掉。
+    /// 地址变了也走 <see cref="ProxyManager.SyncProxies"/>：只增删差异项，没变的实例原样保留。
+    /// 期望集合必须并上 <see cref="ProxyManager.SupplierAddresses"/>，否则供应商刚拉下来的代理
+    /// 会在下一轮巡检里被"配置对齐"清掉。
     /// </remarks>
     /// <param name="manager">代理管理器.</param>
     /// <param name="options">配置，null 时不动.</param>
@@ -108,10 +121,16 @@ public static class ProxyOptionsBinder
         manager.AllowDirectFallback = options.AllowDirectFallback;
         manager.ReviveAfterSuccesses = Math.Clamp(options.ReviveAfterSuccesses, 1, ProxyManager.MaxReviveSuccesses);
 
-        var desired = options.ProxyUrls
+        var configured = options.ProxyUrls
             .Select(ProxyManager.NormalizeProxyAddress)
             .Where(address => !string.IsNullOrEmpty(address))
             .Select(address => address!)
+            .ToList();
+
+        // 供应商下发的那一份必须留在期望集合里：它不属于配置文件，但确实该在池子里
+        var desired = configured
+            .Concat(manager.SupplierAddresses)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(address => address, StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
@@ -122,10 +141,10 @@ public static class ProxyOptionsBinder
 
         if (!desired.SequenceEqual(current, StringComparer.OrdinalIgnoreCase))
         {
-            return manager.ReplaceProxies(options.ProxyUrls);
+            manager.SyncProxies(desired);
         }
 
-        return current.Length;
+        return manager.GetAllProxies().Count;
     }
 
     /// <summary>
@@ -185,14 +204,19 @@ public static class ProxyOptionsBinder
         }
 
         logger.LogInformation(
-            "代理配置：启用={Enabled}，地址={Count} 个，策略={Strategy}，代理不可用时={Policy}，探测 URL={TestUrl}，健康巡检={Interval}，复活门槛={Revive} 轮连续成功",
+            "代理配置：启用={Enabled}，地址={Count} 个，策略={Strategy}，代理不可用时={Policy}，探测 URL={TestUrl}，健康巡检={Interval}，复活门槛={Revive} 轮连续成功，供应商续期={Supplier}",
             options.Enabled,
             effectiveCount,
             options.RotationStrategy,
             options.AllowDirectFallback ? "直连" : "拒绝直连",
             string.IsNullOrEmpty(options.TestUrl) ? "未配置（不探测）" : options.TestUrl,
             options.TestIntervalMinutes <= 0 ? "关闭" : $"每 {options.TestIntervalMinutes} 分钟",
-            Math.Clamp(options.ReviveAfterSuccesses, 1, ProxyManager.MaxReviveSuccesses));
+            Math.Clamp(options.ReviveAfterSuccesses, 1, ProxyManager.MaxReviveSuccesses),
+            string.IsNullOrWhiteSpace(options.SupplierUrl)
+                ? "未配置"
+                : options.SupplierRefreshMinutes <= 0
+                    ? "已配置地址但间隔为 0（关闭）"
+                    : $"每 {options.SupplierRefreshMinutes} 分钟（Key 取环境变量 {options.SupplierApiKeyVariable}）");
     }
 
     private static bool ReadBool(string? raw, bool fallback)
@@ -259,4 +283,24 @@ public sealed class ProxyOptions
     /// Gets or sets 复活所需的连续探测成功轮数（基础值，clamp 到 1~5；越大越不容易抖动）.
     /// </summary>
     public int ReviveAfterSuccesses { get; set; } = ProxyManager.DefaultReviveSuccesses;
+
+    /// <summary>
+    /// Gets or sets 代理供应商拉取地址（空 = 不用供应商）.
+    /// </summary>
+    public string SupplierUrl { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets 存放供应商 API Key 的环境变量名.
+    /// </summary>
+    public string SupplierApiKeyVariable { get; set; } = ProxyConfig.DefaultSupplierApiKeyVariable;
+
+    /// <summary>
+    /// Gets or sets 供应商列表刷新间隔（分钟，0 = 关闭）.
+    /// </summary>
+    public int SupplierRefreshMinutes { get; set; }
+
+    /// <summary>
+    /// Gets or sets 供应商拉取超时（秒）.
+    /// </summary>
+    public int SupplierTimeoutSeconds { get; set; } = 15;
 }

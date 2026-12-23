@@ -70,5 +70,46 @@ namespace CrawlerFramework.CrawlerEntity.Configuration
         /// 同一个代理复活过几次后再想回池，门槛会按次数递增（见 <c>ProxyManager.ReviveRequirement</c>）。
         /// </remarks>
         public int ReviveAfterSuccesses { get; set; } = 2;
+
+        /// <summary>
+        /// 默认的供应商 API Key 环境变量名.
+        /// </summary>
+        public const string DefaultSupplierApiKeyVariable = "CRAWLER_PROXY_SUPPLIER_KEY";
+
+        /// <summary>
+        /// Gets or sets 代理供应商的拉取地址（空 = 不用供应商，仍用 <see cref="ProxyUrls"/>）.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// 这里只放地址，不放密钥：供应商列表接口几乎都带鉴权，把 Key 写进配置文件意味着
+        /// 它会随 <c>GET /api/config</c>、日志、备份一起流出去。密钥统一从环境变量读，
+        /// 变量名由 <see cref="SupplierApiKeyVariable"/> 指定。
+        /// </para>
+        /// <para>
+        /// 注意这是一个**外部 URL 注入点**：填成内网地址就等于让进程去访问内网
+        /// （SSRF 面）。只允许 http/https，且只能由本机运维通过配置文件/接口写入，
+        /// 不接受任何爬取内容里的值。
+        /// </para>
+        /// </remarks>
+        public string SupplierUrl { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Gets or sets 存放供应商 API Key 的环境变量名（默认 <c>CRAWLER_PROXY_SUPPLIER_KEY</c>）.
+        /// </summary>
+        public string SupplierApiKeyVariable { get; set; } = DefaultSupplierApiKeyVariable;
+
+        /// <summary>
+        /// Gets or sets 供应商列表的刷新间隔（分钟）；0 = 关闭（默认）.
+        /// </summary>
+        /// <remarks>
+        /// 供应商列表本身有有效期，靠"定期重拉 + 与上一批做差集"续期：
+        /// 新出现的补进池子、消失的从池子移除，仍在列表里的实例保留成败计数与延迟样本。
+        /// </remarks>
+        public int SupplierRefreshMinutes { get; set; } = 0;
+
+        /// <summary>
+        /// Gets or sets 拉取供应商列表的超时（秒，1~120）.
+        /// </summary>
+        public int SupplierTimeoutSeconds { get; set; } = 15;
     }
 }

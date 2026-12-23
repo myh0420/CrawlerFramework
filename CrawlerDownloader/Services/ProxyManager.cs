@@ -321,6 +321,159 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         public const int DefaultReviveSuccesses = 2;
 
         /// <summary>
+        /// 由供应商列表带进来的地址（归一化后，不含凭据）.
+        /// </summary>
+        /// <remarks>
+        /// 单独记一份是为了让"配置里的静态列表"和"供应商下发的动态列表"能共存：
+        /// 巡检每轮都会按配置对齐池子，如果不知道哪些是供应商给的，就会把刚拉下来的代理全部清掉。
+        /// </remarks>
+        private readonly List<string> _supplierAddresses = [];
+
+        /// <summary>
+        /// Gets 当前由供应商提供的代理地址（归一化，副本）.
+        /// </summary>
+        public IReadOnlyList<string> SupplierAddresses
+        {
+            get
+            {
+                lock (_lockObject)
+                {
+                    return _supplierAddresses.ToList().AsReadOnly();
+                }
+            }
+        }
+
+        /// <summary>
+        /// 用供应商下发的一批地址更新池子：保留仍在列表里的实例（成败计数、延迟样本、探测状态都不丢），
+        /// 移除已不在列表里的，补上新出现的.
+        /// </summary>
+        /// <remarks>
+        /// 语义是"续期"而不是"重置"：供应商列表每次重拉都会换掉一部分出口，
+        /// 若整池重建，那些一直没变的好代理的成功率与延迟样本会被一起抹掉，
+        /// 按成功率/按延迟的轮换策略就永远学不到东西。
+        /// </remarks>
+        /// <param name="supplierUrls">供应商返回的地址列表.</param>
+        /// <returns>本次对齐结果.</returns>
+        public ProxyPoolSyncResult ApplySupplierProxies(IEnumerable<string> supplierUrls)
+        {
+            ArgumentNullException.ThrowIfNull(supplierUrls);
+
+            var normalized = NormalizeDistinct(supplierUrls);
+
+            List<string> staticAddresses;
+            lock (_lockObject)
+            {
+                var supplierSet = new HashSet<string>(_supplierAddresses, StringComparer.OrdinalIgnoreCase);
+                staticAddresses = _proxies
+                    .Select(proxy => proxy.Address)
+                    .Where(address => !supplierSet.Contains(address))
+                    .ToList();
+            }
+
+            var result = this.SyncProxies(staticAddresses.Concat(normalized));
+
+            lock (_lockObject)
+            {
+                _supplierAddresses.Clear();
+                _supplierAddresses.AddRange(normalized);
+            }
+
+            if (result.Added > 0 || result.Removed > 0)
+            {
+                _logger?.LogInformation(
+                    "代理池按供应商列表对齐：新增 {Added}，移除 {Removed}，保留 {Kept}，共 {Total}",
+                    result.Added,
+                    result.Removed,
+                    result.Kept,
+                    result.Total);
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// 把池子对齐到给定地址集合：同一地址保留原实例，其余增删.
+        /// </summary>
+        /// <param name="desiredUrls">期望的地址集合（顺序即轮询顺序）.</param>
+        /// <returns>本次对齐结果.</returns>
+        public ProxyPoolSyncResult SyncProxies(IEnumerable<string> desiredUrls)
+        {
+            ArgumentNullException.ThrowIfNull(desiredUrls);
+
+            var desired = NormalizeDistinct(desiredUrls);
+
+            lock (_lockObject)
+            {
+                var existing = new Dictionary<string, ProxyServer>(StringComparer.OrdinalIgnoreCase);
+                foreach (var proxy in _proxies)
+                {
+                    existing[proxy.Address] = proxy;
+                }
+
+                var ordered = new List<ProxyServer>(desired.Count);
+                var added = 0;
+                foreach (var address in desired)
+                {
+                    if (existing.Remove(address, out var proxy))
+                    {
+                        ordered.Add(proxy);
+                        continue;
+                    }
+
+                    var created = ParseProxyString(address, null, null);
+                    if (created == null)
+                    {
+                        continue;
+                    }
+
+                    ordered.Add(created);
+                    added++;
+                }
+
+                // 剩下没被认领的就是"已不在期望集合里"的
+                var removed = existing.Count;
+                _proxies.Clear();
+                _proxies.AddRange(ordered);
+
+                if (this._stickyProxy != null && !ordered.Contains(this._stickyProxy))
+                {
+                    this._stickyProxy = null;
+                }
+
+                _currentIndex = ordered.Count == 0 ? -1 : Math.Min(_currentIndex, ordered.Count - 1);
+
+                return new ProxyPoolSyncResult
+                {
+                    Added = added,
+                    Removed = removed,
+                    Kept = ordered.Count - added,
+                    Total = ordered.Count,
+                };
+            }
+        }
+
+        /// <summary>
+        /// 归一化并去重（保序），解析不出的地址丢弃.
+        /// </summary>
+        private static List<string> NormalizeDistinct(IEnumerable<string> urls)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var result = new List<string>();
+            foreach (var url in urls)
+            {
+                var address = NormalizeProxyAddress(url);
+                if (string.IsNullOrEmpty(address) || !seen.Add(address))
+                {
+                    continue;
+                }
+
+                result.Add(address);
+            }
+
+            return result;
+        }
+
+        /// <summary>
         /// 添加代理服务器
         /// </summary>
         public void AddProxy(ProxyServer proxy)
@@ -991,6 +1144,32 @@ namespace CrawlerFramework.CrawlerDownloader.Services
 
             return workingProxies;
         }
+    }
+
+    /// <summary>
+    /// 一次代理池对齐的结果.
+    /// </summary>
+    public sealed class ProxyPoolSyncResult
+    {
+        /// <summary>
+        /// Gets or sets 新增的代理数.
+        /// </summary>
+        public int Added { get; init; }
+
+        /// <summary>
+        /// Gets or sets 移除的代理数.
+        /// </summary>
+        public int Removed { get; init; }
+
+        /// <summary>
+        /// Gets or sets 原样保留（含全部计数）的代理数.
+        /// </summary>
+        public int Kept { get; init; }
+
+        /// <summary>
+        /// Gets or sets 对齐后的总数.
+        /// </summary>
+        public int Total { get; init; }
     }
 
     /// <summary>
