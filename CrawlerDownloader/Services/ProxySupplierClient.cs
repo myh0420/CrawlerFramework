@@ -123,9 +123,10 @@ public sealed class ProxySupplierClient
 
             // 鉴权头**不**放进 DefaultRequestHeaders：那会让每一跳重定向都把 Key 带到新主机上。
             // 白名单里可以有多条主机（含通配），302 到另一条就是一次跨主机凭据泄露。
-            // 规则改成：只在"与初始主机相同"的跳上带 Key（同主机的 /list → /api/list 很常见）。
+            // 规则改成：只在"与初始地址同源（scheme+host+port）"的跳上带 Key
+            // ——同主机的 /list → /api/list 很常见，跨端口则视为另一个服务，不带。
             var target = new Uri(url, UriKind.Absolute);
-            var apiKeyHost = target.Host;
+            var apiKeyOrigin = target.GetLeftPart(UriPartial.Authority);
             var hasApiKey = !string.IsNullOrWhiteSpace(apiKey);
             HttpResponseMessage? response = null;
             try
@@ -135,7 +136,10 @@ public sealed class ProxySupplierClient
                     response?.Dispose();
 
                     using var request = new HttpRequestMessage(HttpMethod.Get, target);
-                    if (hasApiKey && string.Equals(target.Host, apiKeyHost, StringComparison.OrdinalIgnoreCase))
+                    if (hasApiKey && string.Equals(
+                        target.GetLeftPart(UriPartial.Authority),
+                        apiKeyOrigin,
+                        StringComparison.OrdinalIgnoreCase))
                     {
                         // 两种最常见的鉴权头一起发：不同供应商各认一种，多带一个无害
                         request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + apiKey);
