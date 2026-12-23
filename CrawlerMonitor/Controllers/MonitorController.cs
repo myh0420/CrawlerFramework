@@ -1480,6 +1480,7 @@ public class MonitorController : ControllerBase
             refresher.LastSuccessAt,
             refresher.LastFetchedCount,
             refresher.LastRedirects,
+            refresher.LastAddresses,
             refresher.LastError,
             refresher.SkipReason,
 

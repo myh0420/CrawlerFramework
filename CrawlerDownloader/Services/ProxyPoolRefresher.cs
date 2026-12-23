@@ -114,6 +114,15 @@ public sealed class ProxyPoolRefresher
     public int LastRedirects { get; private set; }
 
     /// <summary>
+    /// Gets 上一轮实际连过的 IP（空表示没连上，或用的是自定义 handler）.
+    /// </summary>
+    /// <remarks>
+    /// 这是"连到了哪"而不是"DNS 说了什么"：通配白名单的地址校验就是拿它判的，
+    /// 排查"域名指向内网"时第一眼要看的就是这个值。
+    /// </remarks>
+    public IReadOnlyList<string> LastAddresses { get; private set; } = [];
+
+    /// <summary>
     /// Gets 上次成功时池子的对齐结果.
     /// </summary>
     public ProxyPoolSyncResult? LastApplied { get; private set; }
@@ -248,15 +257,16 @@ public sealed class ProxyPoolRefresher
             .ConfigureAwait(false);
 
         this.LastRedirects = fetch.Redirects;
+        this.LastAddresses = fetch.ResolvedAddresses;
 
         if (!fetch.Success)
         {
-            return this.Fail(fetch.Error ?? "拉取失败");
+            return this.Fail(fetch.Error ?? "拉取失败", fetch.ResolvedAddresses);
         }
 
         if (fetch.Entries.Count == 0)
         {
-            return this.Fail("供应商返回 0 个可用代理（配额/鉴权/格式问题都可能），池子保持不变");
+            return this.Fail("供应商返回 0 个可用代理（配额/鉴权/格式问题都可能），池子保持不变", fetch.ResolvedAddresses);
         }
 
         var applied = this.proxyManager.ApplySupplierProxies(fetch.Entries);
@@ -282,11 +292,12 @@ public sealed class ProxyPoolRefresher
             Applied = applied,
             FetchedCount = fetch.Entries.Count,
             Rejected = fetch.Rejected,
+            Addresses = fetch.ResolvedAddresses,
             FetchedAtUtc = fetch.FetchedAtUtc,
         };
     }
 
-    private ProxySupplierRefreshResult Fail(string error)
+    private ProxySupplierRefreshResult Fail(string error, IReadOnlyList<string>? addresses = null)
     {
         this.FailureCount++;
         this.LastError = error;
@@ -296,6 +307,7 @@ public sealed class ProxyPoolRefresher
         {
             Success = false,
             Error = error,
+            Addresses = addresses ?? [],
         };
     }
 
@@ -341,6 +353,10 @@ public sealed class ProxySupplierRefreshResult
     /// </summary>
     public int Rejected { get; set; }
 
+    /// <summary>
+    /// Gets or sets 本轮实际连过的 IP.
+    /// </summary>
+    public IReadOnlyList<string> Addresses { get; set; } = [];
     /// <summary>
     /// Gets or sets 池子对齐结果.
     /// </summary>

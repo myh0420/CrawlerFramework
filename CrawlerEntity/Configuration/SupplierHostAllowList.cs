@@ -32,18 +32,33 @@ public static class SupplierHostAllowList
     /// <param name="allowedHosts">白名单.</param>
     /// <returns>是否允许.</returns>
     public static bool IsAllowed(string? host, IReadOnlyCollection<string>? allowedHosts)
+        => Match(host, allowedHosts) != SupplierHostMatch.None;
+
+    /// <summary>
+    /// 判断主机命中白名单的哪一类（精确 / 通配 / 不限）.
+    /// </summary>
+    /// <remarks>
+    /// 分类必须能区分"精确点名"和"通配覆盖"：前者是用户明确指定的主机，后者只保证域名归属，
+    /// 不保证这个具体子域解析到哪里——DNS rebinding 正是从这里进来的，所以"通配命中"还要再做解析结果校验。
+    /// 两者同时命中时按**精确**算，宁可放宽也不让用户"写死了名字还被拦"。
+    /// </remarks>
+    /// <param name="host">待判断主机（可含结尾点）.</param>
+    /// <param name="allowedHosts">白名单.</param>
+    /// <returns>命中类别.</returns>
+    public static SupplierHostMatch Match(string? host, IReadOnlyCollection<string>? allowedHosts)
     {
         if (allowedHosts == null || allowedHosts.Count == 0)
         {
-            return true;
+            return SupplierHostMatch.Any;
         }
 
         if (string.IsNullOrWhiteSpace(host))
         {
-            return false;
+            return SupplierHostMatch.None;
         }
 
         var candidate = host.Trim().TrimEnd('.');
+        var wildcardHit = false;
         foreach (var entry in allowedHosts)
         {
             if (!TryNormalize(entry, out var pattern))
@@ -57,7 +72,7 @@ public static class SupplierHostAllowList
                 if (candidate.Length > suffix.Length + 1
                     && candidate.EndsWith("." + suffix, StringComparison.OrdinalIgnoreCase))
                 {
-                    return true;
+                    wildcardHit = true;
                 }
 
                 continue;
@@ -65,11 +80,11 @@ public static class SupplierHostAllowList
 
             if (string.Equals(candidate, pattern, StringComparison.OrdinalIgnoreCase))
             {
-                return true;
+                return SupplierHostMatch.Exact;
             }
         }
 
-        return false;
+        return wildcardHit ? SupplierHostMatch.Wildcard : SupplierHostMatch.None;
     }
 
     /// <summary>
@@ -115,4 +130,30 @@ public static class SupplierHostAllowList
         normalized = wildcard ? "*." + host : host;
         return true;
     }
+}
+
+/// <summary>
+/// 主机命中的白名单类别.
+/// </summary>
+public enum SupplierHostMatch
+{
+    /// <summary>
+    /// 不在白名单内（拒绝）.
+    /// </summary>
+    None = 0,
+
+    /// <summary>
+    /// 白名单为空：只校验协议，不限制主机（兼容默认值）.
+    /// </summary>
+    Any = 1,
+
+    /// <summary>
+    /// 精确点名（用户写死了这个主机）.
+    /// </summary>
+    Exact = 2,
+
+    /// <summary>
+    /// 被 <c>*.suffix</c> 通配覆盖（只保证域名归属，不保证解析到哪）.
+    /// </summary>
+    Wildcard = 3,
 }

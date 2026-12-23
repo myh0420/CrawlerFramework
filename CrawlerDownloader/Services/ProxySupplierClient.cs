@@ -8,10 +8,12 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using CrawlerFramework.CrawlerEntity.Configuration;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
@@ -58,15 +60,22 @@ public sealed class ProxySupplierClient
 
     private readonly HttpMessageHandler? handler;
 
+    private readonly Func<string, CancellationToken, Task<IPAddress[]>>? resolver;
+
     /// <summary>
     /// Initializes a new instance of the <see cref="ProxySupplierClient"/> class.
     /// </summary>
     /// <param name="logger">日志（可空）.</param>
-    /// <param name="handler">自定义 handler（测试用；为空时内部建一个强制直连的）.</param>
-    public ProxySupplierClient(ILogger? logger = null, HttpMessageHandler? handler = null)
+    /// <param name="handler">自定义 handler（测试用；为空时内部建一个强制直连 + 自校验连接的）.</param>
+    /// <param name="resolver">自定义 DNS 解析（测试用；为空时用系统解析）.</param>
+    public ProxySupplierClient(
+        ILogger? logger = null,
+        HttpMessageHandler? handler = null,
+        Func<string, CancellationToken, Task<IPAddress[]>>? resolver = null)
     {
         this.logger = logger;
         this.handler = handler;
+        this.resolver = resolver;
     }
 
     /// <summary>
@@ -98,9 +107,15 @@ public sealed class ProxySupplierClient
         }
 
         var timeout = Math.Clamp(timeoutSeconds, 1, 120);
+
+        // 本轮真正连过的地址（由 ConnectCallback 写回）：进日志、进 /proxies，用来回答"到底连到了哪个 IP"
+        var dialed = new List<string>();
+        var redirects = 0;
         try
         {
-            using var client = new HttpClient(this.handler ?? CreateDirectHandler(), disposeHandler: this.handler == null)
+            using var client = new HttpClient(
+                this.handler ?? this.CreateDirectHandler(allowedHosts, dialed),
+                disposeHandler: this.handler == null)
             {
                 Timeout = TimeSpan.FromSeconds(timeout),
             };
@@ -117,7 +132,6 @@ public sealed class ProxySupplierClient
             // "只允许 http/https + 白名单" 全部绕开（经典的 SSRF 绕过点）
             var target = new Uri(url, UriKind.Absolute);
             HttpResponseMessage? response = null;
-            var redirects = 0;
             try
             {
                 for (; ; )
@@ -139,6 +153,7 @@ public sealed class ProxySupplierClient
                             Success = false,
                             Error = $"重定向次数超过 {MaxRedirects} 次",
                             Redirects = redirects,
+                            ResolvedAddresses = Snapshot(dialed),
                             FetchedAtUtc = fetchedAt,
                         };
                     }
@@ -151,6 +166,7 @@ public sealed class ProxySupplierClient
                             Success = false,
                             Error = $"HTTP {(int)response.StatusCode}（缺少 Location）",
                             Redirects = redirects,
+                            ResolvedAddresses = Snapshot(dialed),
                             FetchedAtUtc = fetchedAt,
                         };
                     }
@@ -164,6 +180,7 @@ public sealed class ProxySupplierClient
                             Success = false,
                             Error = $"重定向被拒绝：{redirectError}",
                             Redirects = redirects,
+                            ResolvedAddresses = Snapshot(dialed),
                             FetchedAtUtc = fetchedAt,
                         };
                     }
@@ -185,6 +202,7 @@ public sealed class ProxySupplierClient
                         Success = false,
                         Error = $"HTTP {(int)response.StatusCode}",
                         Redirects = redirects,
+                        ResolvedAddresses = Snapshot(dialed),
                         FetchedAtUtc = fetchedAt,
                     };
                 }
@@ -193,11 +211,12 @@ public sealed class ProxySupplierClient
                 var parsed = ParseEntries(body);
 
                 this.logger?.LogInformation(
-                    "代理供应商列表已拉取：{Accepted} 个可用，{Rejected} 个被拒（响应 {Chars} 字符，{Redirects} 次重定向）",
+                    "代理供应商列表已拉取：{Accepted} 个可用，{Rejected} 个被拒（响应 {Chars} 字符，{Redirects} 次重定向，地址 {Addresses}）",
                     parsed.Entries.Count,
                     parsed.Rejected,
                     body.Length,
-                    redirects);
+                    redirects,
+                    Snapshot(dialed) is { Count: > 0 } addresses ? string.Join(",", addresses) : "未知");
 
                 return new ProxySupplierFetchResult
                 {
@@ -206,6 +225,7 @@ public sealed class ProxySupplierClient
                     Rejected = parsed.Rejected,
                     BodyChars = body.Length,
                     Redirects = redirects,
+                    ResolvedAddresses = Snapshot(dialed),
                     FetchedAtUtc = fetchedAt,
                 };
             }
@@ -224,15 +244,21 @@ public sealed class ProxySupplierClient
             {
                 Success = false,
                 Error = $"拉取超时（{timeout}s）",
+                ResolvedAddresses = Snapshot(dialed),
                 FetchedAtUtc = fetchedAt,
             };
         }
         catch (Exception ex)
         {
+            // 连接层判定（白名单/解析结果）是在 ConnectCallback 里抛的，会被 HttpClient 包一层，
+            // 外层只拿 ex.Message 会变成 "An error occurred while sending the request."——必须往下找我们的异常
+            var rejection = FindAddressRejection(ex);
             return new ProxySupplierFetchResult
             {
                 Success = false,
-                Error = ex.Message,
+                Error = rejection?.Message ?? ex.Message,
+                Redirects = redirects,
+                ResolvedAddresses = Snapshot(dialed),
                 FetchedAtUtc = fetchedAt,
             };
         }
@@ -343,18 +369,128 @@ public sealed class ProxySupplierClient
         return true;
     }
 
-    private static HttpClientHandler CreateDirectHandler()
+    /// <summary>
+    /// 建一个"直连 + 自己解析自己连"的 handler.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 显式关掉系统代理：拉列表这一步必须直连，否则代理池全挂时连"拉新代理"都做不到。
+    /// </para>
+    /// <para>
+    /// 自动重定向必须关掉：handler 层的跟随不会重新校验目标，一个 302 就能绕过协议与白名单检查，
+    /// 故改为在 <see cref="FetchAsync"/> 里手动跟、每跳重新校验（最多 <see cref="MaxRedirects"/> 跳）。
+    /// </para>
+    /// <para>
+    /// <see cref="SocketsHttpHandler.ConnectCallback"/> 是这一轮的关键：它把"解析"和"连接"合成一步。
+    /// 若先 <c>Dns.GetHostAddresses</c> 校验、再交给 handler 自己解析连接，两次解析之间就能被换掉
+    /// （TOCTOU，DNS rebinding 的落点）。现在只解析一次，校验过的 IP 就是实际连的 IP。
+    /// </para>
+    /// </remarks>
+    /// <param name="allowedHosts">主机白名单.</param>
+    /// <param name="dialed">实际连接地址的收集器（诊断用）.</param>
+    /// <returns>handler.</returns>
+    private SocketsHttpHandler CreateDirectHandler(IReadOnlyCollection<string>? allowedHosts, List<string> dialed)
     {
-        // 显式关掉系统代理：拉列表这一步必须直连，否则代理池全挂时连"拉新代理"都做不到。
-        // 自动重定向必须关掉：handler 层的跟随不会重新校验目标，一个 302 就能绕过协议与白名单检查，
-        // 故改为在 FetchAsync 里手动跟、每跳重新校验（最多 MaxRedirects 跳）。
-        return new HttpClientHandler
+        return new SocketsHttpHandler
         {
             UseProxy = false,
-            Proxy = null,
             UseCookies = false,
             AllowAutoRedirect = false,
+            ConnectCallback = (context, cancellationToken) => this.ConnectAsync(context, allowedHosts, dialed, cancellationToken),
         };
+    }
+
+    private async ValueTask<Stream> ConnectAsync(
+        SocketsHttpConnectionContext context,
+        IReadOnlyCollection<string>? allowedHosts,
+        List<string> dialed,
+        CancellationToken cancellationToken)
+    {
+        var host = context.DnsEndPoint.Host;
+        var port = context.DnsEndPoint.Port;
+
+        // 每一跳（含重定向）都会重新走这里：白名单与地址校验没有"已经查过一次"的豁免
+        var match = SupplierHostAllowList.Match(host, allowedHosts);
+        if (match == SupplierHostMatch.None)
+        {
+            throw new SupplierAddressRejectedException(
+                $"供应商主机 {host} 不在白名单内（crawlerConfig:Proxy:supplierAllowedHosts）");
+        }
+
+        IPAddress[] addresses;
+        if (IPAddress.TryParse(host, out var literal))
+        {
+            // 字面量不查 DNS：避免把 "127.0.0.1" 这种写法交给解析器（也可能被 hosts 改写）
+            addresses = [literal];
+        }
+        else
+        {
+            try
+            {
+                addresses = this.resolver != null
+                    ? await this.resolver(host, cancellationToken).ConfigureAwait(false)
+                    : await Dns.GetHostAddressesAsync(host, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                throw new SupplierAddressRejectedException($"供应商主机 {host} 解析失败：{ex.Message}");
+            }
+        }
+
+        var decision = SupplierAddressGuard.Check(match, host, addresses);
+        if (!decision.Allowed)
+        {
+            throw new SupplierAddressRejectedException(decision.Error!);
+        }
+
+        Exception? lastError = null;
+        foreach (var address in decision.Addresses)
+        {
+            var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                await socket.ConnectAsync(new IPEndPoint(address, port), cancellationToken).ConfigureAwait(false);
+
+                lock (dialed)
+                {
+                    if (!dialed.Contains(address.ToString(), StringComparer.Ordinal))
+                    {
+                        dialed.Add(address.ToString());
+                    }
+                }
+
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                lastError = ex;
+                socket.Dispose();
+            }
+        }
+
+        throw new SupplierAddressRejectedException(
+            $"供应商主机 {host} 连接失败：{lastError?.Message ?? "无可用地址"}");
+    }
+
+    private static SupplierAddressRejectedException? FindAddressRejection(Exception? exception)
+    {
+        for (var current = exception; current != null; current = current.InnerException)
+        {
+            if (current is SupplierAddressRejectedException rejection)
+            {
+                return rejection;
+            }
+        }
+
+        return null;
+    }
+
+    private static IReadOnlyList<string> Snapshot(List<string> dialed)
+    {
+        lock (dialed)
+        {
+            return dialed.ToArray();
+        }
     }
 
     private static async Task<string> ReadBodyAsync(HttpResponseMessage response, CancellationToken cancellationToken)
@@ -534,6 +670,15 @@ public sealed class ProxySupplierFetchResult
     public int Redirects { get; set; }
 
     /// <summary>
+    /// Gets or sets 本轮实际连过的 IP（去重、按连接顺序）.
+    /// </summary>
+    /// <remarks>
+    /// 由 <c>ConnectCallback</c> 在连接成功后写回，回答的是"到底连到了哪个地址"，
+    /// 而不是"DNS 返回了什么"。使用自定义 handler 时为空（连接不由本类发起）。
+    /// </remarks>
+    public IReadOnlyList<string> ResolvedAddresses { get; set; } = [];
+
+    /// <summary>
     /// Gets or sets 失败原因；成功为 null.
     /// </summary>
     public string? Error { get; set; }
@@ -558,4 +703,33 @@ public sealed class ProxySupplierParseResult
     /// Gets or sets 被拒的候选数.
     /// </summary>
     public int Rejected { get; set; }
+}
+
+/// <summary>
+/// 供应商连接被本地策略拒绝（白名单不命中、解析到受限地址、连不上）.
+/// </summary>
+/// <remarks>
+/// 单独一个类型是为了在 <see cref="HttpClient"/> 的包装异常里认回自己的判定：
+/// 否则用户看到的永远是 "An error occurred while sending the request."，"为什么被拦"全丢了。
+/// </remarks>
+public sealed class SupplierAddressRejectedException : Exception
+{
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SupplierAddressRejectedException"/> class.
+    /// </summary>
+    /// <param name="message">原因.</param>
+    public SupplierAddressRejectedException(string message)
+        : base(message)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SupplierAddressRejectedException"/> class.
+    /// </summary>
+    /// <param name="message">原因.</param>
+    /// <param name="innerException">内层异常.</param>
+    public SupplierAddressRejectedException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
 }
