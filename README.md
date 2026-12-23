@@ -1043,10 +1043,11 @@ var engine = new CrawlerEngine(scheduler, downloader, parser, storage, logger);
 
 - 404 / 410 / 400 / 405 / 422 → **不渲染**，资源本身不存在，重放只会白烧一次浏览器；
 - 403 / 429 / 5xx、请求异常 → 渲染，这类失败多是反爬拦截或限流，真实浏览器常能过；
-- `Content` 为空或短于 2048 字符 → 渲染；
+- `Content` 为空 → 渲染；
 - 页面出现 "enable JavaScript" 之类提示 → 渲染；
-- 存在空挂载节点（`#app`、`#root`、`#__next`）且没有 `__NEXT_DATA__`、`__NUXT__` 等 hydration 数据 → 渲染；
-- 服务端已输出正文的页面 → 直接返回直连结果，不启动浏览器。
+- 存在空挂载节点（`#app`、`#root`、`#__next` 等，允许带其它属性）且没有 `__NEXT_DATA__`、`__NUXT__` 等服务端注入数据 → 渲染；
+- **可见文字**（脚本/样式/注释/标签都不算）少于 `minVisibleTextLength`（默认 60）→ 渲染；
+- 服务端已输出正文的页面 → 直接返回直连结果，不启动浏览器（**不再按 HTML 长度判定**，见下）。
 
 实现细节与代价：
 
@@ -1079,12 +1080,25 @@ options.FallbackQuarantineDuration = TimeSpan.FromMinutes(5);  // 隔离时长
     "enabled": true,
     "fallbackTimeoutSeconds": 45,
     "fallbackQuarantineThreshold": 2,
-    "fallbackQuarantineSeconds": 300
+    "fallbackQuarantineSeconds": 300,
+    "minVisibleTextLength": 60
   }
 }
 ```
 
 > **和自动停止的关系**：兜底一跑就是十几秒到几十秒，而引擎的自动停止只按"队列空 30s"计时。单页爬取在出队那一刻队列就空了，渲染稍慢就会被自己的停机逻辑取消（实测 `total=36874ms` 的页面被截成壳页）。所以自动停止的判定已改为**队列空且无在途页面**（`InFlight` 计数，同时暴露在 `statistics` 里）。两者必须一起看：只加超时上限，页面仍可能被停机掐掉。
+
+#### 判"是不是壳页"看可见文字，不看 HTML 长度
+
+`minVisibleTextLength`（默认 60）是唯一影响"要不要起浏览器"的阈值，判据是**可见文字长度**——脚本、样式、注释、标签都不计入（`HeadlessRenderPolicy.VisibleTextLength`）。命中下面任意一条才渲染：
+
+1. 页面自己声明要开 JS（`please enable javascript` / `请启用 JavaScript` 等）；
+2. 有空的挂载节点（`#app` / `#root` / `#__next` / `#___gatsby` / `#nuxt` / `#svelte`，允许带其它属性）**且**没有 `__NEXT_DATA__`、`__NUXT__` 这类服务端注入数据；
+3. 可见文字少于 `minVisibleTextLength`。
+
+**为什么不能按 HTML 长度判**：`example.com` 是 577 字节的完整页面（可见文字约 160 字），旧规则 `content.Length < 2048` 把它整站判成壳页，于是每抓一次就白起一次 Chromium——实测单页 `PAGE_TIMING total=27069ms`。改成文字口径后同一页面 `total=5762ms`、`shellOnlyPages=0`、`contentQuality=Normal`，日志里连 `falling back to headless` 都不再出现。反过来，SPA 壳页的 HTML 可能很长（内联 bundle、样式），长度同样说明不了问题。
+
+调参口径：**调大 = 更多页面走浏览器**（更全但更慢），**调小 = 更省时间**（更快但可能漏掉"有点导航文字、正文仍靠 JS"的薄页面）。拿不准就先看 `/api/monitor/errors/statistics` 的 `shellOnlyPages` 与日志里的 `visible text N chars`，再决定要不要往上调。
 
 可选的真实浏览器冒烟测试（默认跳过，避免 CI 缺浏览器失败）：
 

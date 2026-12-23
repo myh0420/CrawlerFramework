@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 442 个测试
+    ├── CrawlerCore.Tests                     # 448 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -630,3 +630,12 @@ CrawlerMonitor
    - 单测: +3 编码（br 解码 / gzip+br 多段逆序 / zstd 显式失败，局部 MiniHttpServer 走真 socket）+2 自动停止（11s 观察窗：在途不停、真空闲照停）+4 兜底墙钟（超时上限、阈值隔离、隔离期 Zero 仍重试、成功清零计数）
    - 边界: 无真浏览器观感验证；② 那次被截的日志在已删除的临时夹具里，同机理由两单测确定性覆盖；渲染耗时与 30s 停机线同量级（27s vs 36.9s），故表现为"有时成、有时壳页"；HeadlessRenderPolicy 的 2048 阈值未动；zstd 需第三方包，暂显式失败
    - 计数: 单测 433 → 442
+40. **壳页判定改看可见文字（不再按 HTML 长度）**
+   - 问题: 15.52 修完后 example.com 仍每次白起 Chromium——577 字节被 `content.Length < 2048` 判成壳页，单页 total=27069ms
+   - 判据换维: 长度既不表示"有没有正文"也不表示"要不要 JS"。改为 `VisibleTextLength`（去 script/style/注释/标签后折叠空白）
+   - 新规则: 需要 JS 的文案 / 空挂载节点且无 __NEXT_DATA__ 等注入数据 / 可见文字 < minVisibleTextLength（默认 60）→ 渲染；其余用直连结果
+   - 顺带修漏判: 空挂载节点从精确串 `<div id="app"></div>` 改成正则（id 命中 app|root|__next|___gatsby|nuxt|svelte，允许带属性与前后空白）
+   - 可调项: `crawlerConfig:Headless:minVisibleTextLength`（调大 = 更多页面走浏览器，调小 = 更省时间）；HeadlessOptions / HeadlessFallbackDownloader.MinVisibleTextLength 同名字段
+   - 实测（FileSystem、5391、同一 seed）: 修前 falling back → HeadlessDownloader initialized → PAGE_TIMING total=27069ms、入库 1989 字符；修后无 falling back、无 initialized、total=5762ms、入库 577 字符、contentQuality=0、shellOnlyPages=0
+   - 阈值取舍: 60 只识别"几乎没文字"的页面；已知漏判面是"导航文字够、正文靠 JS"的薄页面，靠调参覆盖而非隐藏
+   - 计数: 单测 442 → 448（+6 例：完整小静态页不渲染、带属性空挂载节点、无标记但无文字、脚本文字不计、阈值可配、VisibleTextLength 口径）
