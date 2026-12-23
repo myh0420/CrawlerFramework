@@ -98,7 +98,11 @@ public interface IScheduler : ICrawlerComponent
     /// </summary>
     /// <param name="domain">域名</param>
     /// <param name="reason">封禁原因，用于日志</param>
-    void ReportDomainBlock(string domain, string reason);
+    /// <param name="retryAfterSeconds">
+    /// 站点在 <c>Retry-After</c> 里要求的等待秒数；没有该头传 null。
+    /// 作为冷却时长的下限，与配置算出的冷却取较大者——站点说等 4 秒、我们按 2 秒回来，只会再挨一次 429。
+    /// </param>
+    void ReportDomainBlock(string domain, string reason, double? retryAfterSeconds = null);
 
     /// <summary>
     /// 上报某域名一次成功，累计到阈值后逐级解除退避

@@ -9,6 +9,7 @@ namespace  CrawlerFramework.CrawlerCore.Services
     using System.Threading.Tasks;
     using CrawlerFramework.CrawlerEntity.Configuration;
     using CrawlerFramework.CrawlerInterFaces.Interfaces;
+    using CrawlerFramework.CrawlerInterFaces.Models;
 
     /// <summary>
     /// 增强的域名延迟管理器，支持动态延迟调整和请求类型感知.
@@ -142,11 +143,13 @@ namespace  CrawlerFramework.CrawlerCore.Services
         /// 上报一次封禁：冷却时长按 base × multiplier^(n-1) 增长，封顶 max.
         /// </summary>
         /// <param name="domain">域名.</param>
-        public void ReportBlock(string domain)
+        /// <param name="minCooldown">站点在 <c>Retry-After</c> 里要求的等待时长，作为冷却下限.</param>
+        /// <returns>本次冷却的结算结果.</returns>
+        public BlockCooldownOutcome ReportBlock(string domain, TimeSpan? minCooldown = null)
         {
             if (!this.blockBackoff.Enabled || string.IsNullOrEmpty(domain))
             {
-                return;
+                return BlockCooldownOutcome.None;
             }
 
             var lockObj = this.gateLocks.GetOrAdd(domain, _ => new object());
@@ -157,7 +160,26 @@ namespace  CrawlerFramework.CrawlerCore.Services
                 state.ConsecutiveBlocks++;
                 state.SuccessStreak = 0;
 
-                var seconds = this.ComputeCooldownSeconds(state.ConsecutiveBlocks);
+                var configuredSeconds = this.ComputeCooldownSeconds(state.ConsecutiveBlocks);
+                var seconds = configuredSeconds;
+                var requestedSeconds = minCooldown?.TotalSeconds;
+                var clampedByMax = false;
+
+                // 站点说了等多久就等多久——但不能超过自己的上限：不设限等于把"什么时候恢复"
+                // 完全交给对方，一个声明 86400 的响应能让整站停一天
+                if (requestedSeconds is { } requested && requested > seconds)
+                {
+                    if (requested > this.blockBackoff.MaxCooldownSeconds)
+                    {
+                        seconds = this.blockBackoff.MaxCooldownSeconds;
+                        clampedByMax = true;
+                    }
+                    else
+                    {
+                        seconds = requested;
+                    }
+                }
+
                 var cooldown = TimeSpan.FromSeconds(seconds);
                 var until = DateTime.UtcNow + cooldown;
 
@@ -165,6 +187,8 @@ namespace  CrawlerFramework.CrawlerCore.Services
                 {
                     state.CooldownUntil = until;
                 }
+
+                return new BlockCooldownOutcome(cooldown, configuredSeconds, requestedSeconds, clampedByMax);
             }
         }
 

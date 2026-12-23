@@ -139,7 +139,7 @@ public class DomainBlockBackoffTests
         });
 
         scheduler.Verify(
-            s => s.ReportDomainBlock("blocked.example.com", It.IsAny<string>()),
+            s => s.ReportDomainBlock("blocked.example.com", It.IsAny<string>(), It.IsAny<double?>()),
             Times.Once);
         scheduler.Verify(s => s.ReportDomainSuccess(It.IsAny<string>()), Times.Never);
     }
@@ -160,7 +160,7 @@ public class DomainBlockBackoffTests
         });
 
         scheduler.Verify(
-            s => s.ReportDomainBlock("guard.example.com", It.IsAny<string>()),
+            s => s.ReportDomainBlock("guard.example.com", It.IsAny<string>(), It.IsAny<double?>()),
             Times.Once);
     }
 
@@ -179,7 +179,7 @@ public class DomainBlockBackoffTests
         });
 
         scheduler.Verify(s => s.ReportDomainSuccess("ok.example.com"), Times.Once);
-        scheduler.Verify(s => s.ReportDomainBlock(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
+        scheduler.Verify(s => s.ReportDomainBlock(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<double?>()), Times.Never);
     }
 
     /// <summary>
@@ -209,6 +209,117 @@ public class DomainBlockBackoffTests
         Assert.False(result.IsSuccess);
         Assert.Equal(429, result.StatusCode);
         fallback.Verify(d => d.DownloadAsync(It.IsAny<CrawlRequest>()), Times.Never);
+    }
+
+    /// <summary>
+    /// 站点在 Retry-After 里要的间隔比自己配的冷却长：按站点要求冷却，并如实报告来源.
+    /// </summary>
+    [Fact]
+    public void ReportBlock_ServerRetryAfterLongerThanConfigured_RaisesCooldown()
+    {
+        var manager = NewManager(baseSeconds: 1, maxSeconds: 600, multiplier: 2);
+
+        var outcome = manager.ReportBlock("limited.example.com", TimeSpan.FromSeconds(4));
+
+        Assert.True(outcome.RaisedByServer);
+        Assert.False(outcome.ClampedByMax);
+        Assert.Equal(4, outcome.Effective.TotalSeconds, 1);
+        Assert.Equal(1, outcome.ConfiguredSeconds, 3);
+
+        var remaining = manager.GetBlockCooldown("limited.example.com");
+        Assert.True(remaining > TimeSpan.FromSeconds(3.5), $"应按站点要求冷却 4s，实际 {remaining.TotalSeconds:F2}s");
+        Assert.True(remaining <= TimeSpan.FromSeconds(4));
+        Assert.False(manager.CanProcessAsync("limited.example.com", "default").Result);
+    }
+
+    /// <summary>
+    /// 站点要求比自己配的短：仍按配置走，站点声明不能把用户的保守设置放宽.
+    /// </summary>
+    [Fact]
+    public void ReportBlock_ServerRetryAfterShorterThanConfigured_KeepsConfigured()
+    {
+        var manager = NewManager(baseSeconds: 15, maxSeconds: 600, multiplier: 2);
+
+        var outcome = manager.ReportBlock("careful.example.com", TimeSpan.FromSeconds(4));
+
+        Assert.False(outcome.RaisedByServer);
+        Assert.False(outcome.ClampedByMax);
+        Assert.Equal(15, outcome.Effective.TotalSeconds, 1);
+    }
+
+    /// <summary>
+    /// 站点要求超过冷却上限：按上限执行，并且明确标记"被上限压住了"——这是偏差，不能假装遵守了.
+    /// </summary>
+    [Fact]
+    public void ReportBlock_ServerRetryAfterAboveMax_ClampsAndReportsDeviation()
+    {
+        var manager = NewManager(baseSeconds: 1, maxSeconds: 3, multiplier: 2);
+
+        var outcome = manager.ReportBlock("greedy.example.com", TimeSpan.FromSeconds(3600));
+
+        Assert.True(outcome.RaisedByServer);
+        Assert.True(outcome.ClampedByMax);
+        Assert.Equal(3, outcome.Effective.TotalSeconds, 1);
+        Assert.Equal(3600, outcome.RequestedSeconds!.Value, 1);
+
+        var remaining = manager.GetBlockCooldown("greedy.example.com");
+        Assert.True(remaining <= TimeSpan.FromSeconds(3));
+    }
+
+    /// <summary>
+    /// 页面上没写 Retry-After 时行为不变：只按配置算.
+    /// </summary>
+    [Fact]
+    public void ReportBlock_NoRetryAfter_KeepsConfiguredOnly()
+    {
+        var manager = NewManager(baseSeconds: 2, maxSeconds: 60, multiplier: 2);
+
+        var outcome = manager.ReportBlock("plain.example.com");
+
+        Assert.False(outcome.RaisedByServer);
+        Assert.Null(outcome.RequestedSeconds);
+        Assert.Equal(2, outcome.Effective.TotalSeconds, 1);
+    }
+
+    /// <summary>
+    /// 429 带着 Retry-After 时，站点要求的秒数要一路传到调度器.
+    /// </summary>
+    [Fact]
+    public async Task ProcessRequest_429WithRetryAfter_PassesHintToScheduler()
+    {
+        var scheduler = await RunEngineAsync(new DownloadResult
+        {
+            Url = "https://limited.example.com/page",
+            IsSuccess = false,
+            StatusCode = 429,
+            ErrorType = "RateLimited",
+            ErrorMessage = "Too Many Requests",
+            RetryAfterSeconds = 30,
+        });
+
+        scheduler.Verify(
+            s => s.ReportDomainBlock("limited.example.com", It.IsAny<string>(), 30d),
+            Times.Once);
+    }
+
+    /// <summary>
+    /// 反爬拦截没有 Retry-After：传 null，不能凭空造一个间隔.
+    /// </summary>
+    [Fact]
+    public async Task ProcessRequest_AntiBotWithoutRetryAfter_PassesNullHint()
+    {
+        var scheduler = await RunEngineAsync(new DownloadResult
+        {
+            Url = "https://guard2.example.com/page",
+            IsSuccess = false,
+            StatusCode = 403,
+            ErrorType = "AntiBot",
+            ErrorMessage = "Cloudflare challenge",
+        });
+
+        scheduler.Verify(
+            s => s.ReportDomainBlock("guard2.example.com", It.IsAny<string>(), It.Is<double?>(v => !v.HasValue)),
+            Times.Once);
     }
 
     /// <summary>

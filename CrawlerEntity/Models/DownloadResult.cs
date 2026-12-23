@@ -101,4 +101,14 @@ public class DownloadResult
     /// 落库内容只是空壳，统计上必须单独计一笔，不能当成功内容掩盖掉。
     /// </summary>
     public ContentQuality ContentQuality { get; set; } = ContentQuality.Normal;
+
+    /// <summary>
+    /// Gets or sets 服务端在 <c>Retry-After</c> 里要求的等待秒数，没写这个头则为 null。
+    /// </summary>
+    /// <remarks>
+    /// 只有失败路径（429 等）才会填：站点明确说了"过多久再来"，这个数字必须传到调度器，
+    /// 否则域名冷却只能按自己的配置算——站点要 4 秒、我们按 1 秒回来，等于又撞一次墙。
+    /// HTTP-date 形式已由 <see cref="RetryAfterHeader"/> 折成秒数。
+    /// </remarks>
+    public double? RetryAfterSeconds { get; set; }
 }

@@ -2,6 +2,7 @@
 
 using System;
 using System.Threading.Tasks;
+using CrawlerFramework.CrawlerInterFaces.Models;
 
 namespace CrawlerFramework.CrawlerInterFaces.Interfaces
 {
@@ -84,7 +85,12 @@ namespace CrawlerFramework.CrawlerInterFaces.Interfaces
         /// 上报一次封禁（429 / 反爬拦截），整段冷却该域名，连续命中时冷却时长按倍数增长
         /// </summary>
         /// <param name="domain">域名</param>
-        void ReportBlock(string domain);
+        /// <param name="minCooldown">
+        /// 站点在 <c>Retry-After</c> 里要求的等待时长；作为冷却下限，与配置算出的时长取较大者.
+        /// 不传则完全按配置算（旧行为）。
+        /// </param>
+        /// <returns>本次冷却的结算结果，用于说明时长来自配置还是站点，以及是否被上限压住.</returns>
+        BlockCooldownOutcome ReportBlock(string domain, TimeSpan? minCooldown = null);
 
         /// <summary>
         /// 上报一次成功请求，累计到阈值后把冷却等级降一级

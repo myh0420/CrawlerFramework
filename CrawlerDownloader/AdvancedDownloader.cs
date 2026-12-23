@@ -112,6 +112,16 @@ namespace CrawlerFramework.CrawlerDownloader
         private const int MaxCachedProxyClients = 64;
 
         /// <summary>
+        /// 下载器内部重试时愿意遵守的 <c>Retry-After</c> 上限（秒）.
+        /// </summary>
+        /// <remarks>
+        /// 这个等待发生在 worker 里，整段时间该 worker 不能干别的：不封顶的话，
+        /// 一个 <c>Retry-After: 3600</c> 就能把一个 worker 占住一小时。60 秒是取舍，
+        /// 超出部分交给域名级冷却（它有 <c>MaxCooldownSeconds</c> 管着，而且不占 worker）。
+        /// </remarks>
+        private const double MaxHonoredRetryAfterSeconds = 60;
+
+        /// <summary>
         /// 代理客户端缓存，按代理地址组织，带活跃计数与最近使用时间.
         /// </summary>
         private readonly ConcurrentDictionary<string, ProxyClientEntry> proxyClientCache = new();
@@ -832,6 +842,7 @@ namespace CrawlerFramework.CrawlerDownloader
                         ErrorMessage = tooManyRequests.Message,
                         ErrorType = "RateLimited",
                         RequestId = request.RequestId,
+                        RetryAfterSeconds = tooManyRequests.RetryAfterSeconds,
                     };
                 }
 
@@ -881,6 +892,35 @@ namespace CrawlerFramework.CrawlerDownloader
                     if (this.errorHandlingService != null)
                     {
                         delay = this.errorHandlingService.GetRecommendedDelay(lastException, retryCount);
+                    }
+
+                    // 站点在 Retry-After 里点名了间隔（多见 503 维护窗口）：按自己的 1s/2s/4s 退避往上撞，
+                    // 到点只会再吃一次同样的状态码，还平白多打一次已经吃力的服务
+                    if (lastException is DownloadException { RetryAfterSeconds: double retryAfter } && retryAfter > 0)
+                    {
+                        var honored = Math.Min(retryAfter, MaxHonoredRetryAfterSeconds);
+                        if (honored > delay.TotalSeconds)
+                        {
+                            if (honored < retryAfter)
+                            {
+                                this.logger.LogWarning(
+                                    "站点在 Retry-After 里要求等待 {Requested:F0}s，超过本地封顶 {Cap:F0}s，{Url} 按 {Honored:F0}s 重试——恢复可能比站点要求更早",
+                                    retryAfter,
+                                    MaxHonoredRetryAfterSeconds,
+                                    request.Url,
+                                    honored);
+                            }
+                            else
+                            {
+                                this.logger.LogInformation(
+                                    "站点在 Retry-After 里要求等待 {Honored:F1}s，{Url} 的重试间隔按该值执行（本地退避只给了 {Recommended:F1}s）",
+                                    honored,
+                                    request.Url,
+                                    delay.TotalSeconds);
+                            }
+
+                            delay = TimeSpan.FromSeconds(honored);
+                        }
                     }
 
                     this.logger.LogInformation("Retrying {Url} (attempt {Attempt}) after {Delay}ms delay", request.Url, retryCount + 1, delay.TotalMilliseconds);
@@ -1072,7 +1112,11 @@ namespace CrawlerFramework.CrawlerDownloader
                         this.proxyManager?.RecordFailure(currentProxy, $"HTTP error: {response.StatusCode}");
                     }
 
-                    throw new DownloadException(request.Url, $"HTTP error: {response.StatusCode}", (int)response.StatusCode);
+                    throw new DownloadException(request.Url, $"HTTP error: {response.StatusCode}", (int)response.StatusCode)
+                    {
+                        // 响应对象马上会被 finally 释放，Retry-After 必须在这里取值带走
+                        RetryAfterSeconds = ReadRetryAfterSeconds(response),
+                    };
                 }
 
                 // 处理响应Cookie
@@ -1243,6 +1287,34 @@ namespace CrawlerFramework.CrawlerDownloader
             }
 
             return headers;
+        }
+
+        /// <summary>
+        /// 读取响应里的 <c>Retry-After</c>，折成秒数.
+        /// </summary>
+        /// <param name="response">HTTP 响应.</param>
+        /// <returns>站点要求的等待秒数；没有该头或解析失败返回 null.</returns>
+        /// <remarks>
+        /// 不用 <c>response.Headers.RetryAfter</c> 那个强类型属性：它对两种形式都做了转换，
+        /// 但拿不到"原值到底是什么"，而这里的解析规则（小数秒、已过期怎么办、非法值忽略）
+        /// 需要一个能单独跑单测的入口。
+        /// </remarks>
+        private static double? ReadRetryAfterSeconds(HttpResponseMessage response)
+        {
+            if (!response.Headers.TryGetValues("Retry-After", out var values))
+            {
+                return null;
+            }
+
+            foreach (var value in values)
+            {
+                if (RetryAfterHeader.TryParse(value, out var seconds))
+                {
+                    return seconds;
+                }
+            }
+
+            return null;
         }
 
         /// <summary>

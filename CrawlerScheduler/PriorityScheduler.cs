@@ -691,16 +691,24 @@ public class PriorityScheduler : IScheduler
     /// </summary>
     /// <param name="domain">域名</param>
     /// <param name="reason">封禁原因</param>
-    public void ReportDomainBlock(string domain, string reason)
+    /// <param name="retryAfterSeconds">站点在 <c>Retry-After</c> 里要求的等待秒数，没有则为 null</param>
+    public void ReportDomainBlock(string domain, string reason, double? retryAfterSeconds = null)
     {
         if (string.IsNullOrEmpty(domain))
         {
             return;
         }
 
-        _delayManager.ReportBlock(domain);
+        var requested = retryAfterSeconds is { } seconds && seconds > 0
+            ? TimeSpan.FromSeconds(seconds)
+            : (TimeSpan?)null;
 
-        var cooldown = _delayManager.GetBlockCooldown(domain);
+        var outcome = _delayManager.ReportBlock(domain, requested);
+
+        var cooldown = outcome.Effective > TimeSpan.Zero
+            ? outcome.Effective
+            : _delayManager.GetBlockCooldown(domain);
+
         if (cooldown > TimeSpan.Zero)
         {
             _logger.LogWarning(
@@ -708,6 +716,27 @@ public class PriorityScheduler : IScheduler
                 domain,
                 cooldown.TotalSeconds,
                 reason);
+        }
+
+        // 下面两条只在"站点要求真的改变了结果"时才打：站点要求比配置小时不啰嗦，
+        // 否则每次 429 都会多出一行"站点要求 2s、按配置 15s 执行"，日志很快就没人看了
+        if (outcome.RaisedByServer)
+        {
+            _logger.LogInformation(
+                "站点在 Retry-After 里要求等待 {Requested:F1}s，域名 {Domain} 的冷却按 {Effective:F1}s 执行（配置算出 {Configured:F1}s）",
+                outcome.RequestedSeconds ?? 0,
+                domain,
+                outcome.Effective.TotalSeconds,
+                outcome.ConfiguredSeconds);
+        }
+
+        if (outcome.ClampedByMax)
+        {
+            _logger.LogWarning(
+                "站点要求等待 {Requested:F0}s，超过 MaxCooldownSeconds，域名 {Domain} 按上限 {Effective:F0}s 冷却——这是已知偏差，恢复可能比站点要求更早",
+                outcome.RequestedSeconds ?? 0,
+                domain,
+                outcome.Effective.TotalSeconds);
         }
     }
 

@@ -237,7 +237,10 @@ public partial class CrawlerEngine
                 if (downloadResult.StatusCode == 429 ||
                     string.Equals(downloadResult.ErrorType, "AntiBot", StringComparison.OrdinalIgnoreCase))
                 {
-                    this.ReportDomainBlock(request.Url, $"HTTP {downloadResult.StatusCode} {downloadResult.ErrorMessage}".Trim());
+                    this.ReportDomainBlock(
+                        request.Url,
+                        $"HTTP {downloadResult.StatusCode} {downloadResult.ErrorMessage}".Trim(),
+                        downloadResult.RetryAfterSeconds);
                 }
 
                 this.logger.LogWarning(
@@ -913,12 +916,13 @@ public partial class CrawlerEngine
     /// </summary>
     /// <param name="url">出问题的 URL.</param>
     /// <param name="reason">封禁原因.</param>
-    private void ReportDomainBlock(string url, string reason)
+    /// <param name="retryAfterSeconds">站点在 Retry-After 里要求的等待秒数，没有则为 null.</param>
+    private void ReportDomainBlock(string url, string reason, double? retryAfterSeconds = null)
     {
         try
         {
             var domain = new Uri(url).Host;
-            this.scheduler.ReportDomainBlock(domain, reason);
+            this.scheduler.ReportDomainBlock(domain, reason, retryAfterSeconds);
         }
         catch (Exception ex)
         {

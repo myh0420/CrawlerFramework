@@ -44,5 +44,15 @@ namespace CrawlerFramework.CrawlerCore.Exceptions
         /// Gets hTTP状态码.
         /// </summary>
         public int? StatusCode { get; }
+
+        /// <summary>
+        /// Gets or sets 服务端在 <c>Retry-After</c> 里要求的等待秒数，没有该头则为 null。
+        /// </summary>
+        /// <remarks>
+        /// 放在异常上是因为"429 重试"这一段是异常驱动的：状态码不是 2xx 时
+        /// <c>DownloadInternalAsync</c> 直接抛 <see cref="DownloadException"/>，
+        /// 响应对象在那个时刻就被 <c>finally</c> 释放了。不在这里带上，这个头就永远丢了。
+        /// </remarks>
+        public double? RetryAfterSeconds { get; set; }
     }
 }
