@@ -1415,6 +1415,26 @@ Invoke-RestMethod 'http://127.0.0.1:5391/api/Monitor/diagnostics/thin?top=20'
 
 > **边界**：① 默认开，但只在上述五个前提都满足时才发，首次抓站与失败页不受影响；② 304 的页在 `SuccessCount` 里，`NotModifiedCount` 是它的**子集**——想知道"这轮真正抓到多少新内容"用 `success - notModified`；③ 304 不触发 `OnCrawlCompleted`（那事件代表"抓到了一页内容"，混进 304 会让按事件数统计的消费方虚高）；④ 只存了"最后确认时间"（`ProcessedAt`），内容本身是哪一轮抓的没有单独字段——想看"内容版本时间"只能看内容文件的 mtime；⑤ 只在 `GET` 上发条件头，`POST/PUT` 语义不同；⑥ 调用方显式设置了 `If-None-Match`/`If-Modified-Since` 时引擎不覆盖（自定义增量场景）。
 
+### 7.12 robots.txt：一个域名只下一次
+
+`Basic.respectRobotsTxt = true`（默认）时，爬虫会先取每个域名的 `/robots.txt`。这份文件以前是**每个 worker 各下一次**：缓存用普通 `Dictionary` + `ContainsKey`，第一个请求还在路上时，第二个 worker 查不到就自己又发一遍。
+
+现在同一域名只发一次请求：
+
+- 缓存换成 `ConcurrentDictionary<string, Lazy<Task<RobotsTxt>>>`，并发到达的调用共享同一个 `Task` —— 20 个并发线程、200ms 的 robots 响应实测只产生 **1** 次请求。
+- 缓存键是 `scheme://host:port`（`http://a.com:8080` 与 `http://a.com` 是两份）。
+- **失败也缓存**：`/robots.txt` 超时或返回 5xx 时，本轮按"无规则 = 全部允许"处理，并且这个结论会被记住 —— 不会每个页面都重试一次、各等一次 `timeoutSeconds`。
+- 每次 `InitializeAsync`（新一轮运行）都会清空缓存，站点改了规则下一轮会重新拉。运行中途想换规则只能重启。
+
+**修前/修后实测**（假站 `/robots.txt` 延迟 2.5s，20 个种子，2 个 worker）：
+
+| 场景 | 修前 robots 请求 | 修后 robots 请求 | 页面结果 |
+|---|---|---|---|
+| robots 返回 200 | 2 | 1 | 都是 20/20 成功 |
+| robots 返回 500 | 2 | 1 | 都是 20/20 成功（按无规则允许） |
+
+> **边界**：① 不解析 `Crawl-delay` —— 站点声明的抓取间隔目前无效，限速仍只看 `Basic.requestDelay` 与每域并发；② 不解析 `Sitemap:`；③ 失败结论在本轮内一直有效（含"域名这次彻底挂了"的情况）；④ 缓存没有 TTL；⑤ 取不到 robots 仍是"允许"，没改成 fail-closed。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。

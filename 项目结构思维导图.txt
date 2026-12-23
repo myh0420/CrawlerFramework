@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 651 个测试
+    ├── CrawlerCore.Tests                     # 654 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -800,3 +800,13 @@ CrawlerMonitor
    - 实测二（假站 5398 无条件回 304）: 修前 10 次请求 + "URL failed permanently after 3 retries, reason: HTTP 304"；修后 1 次请求 + Not modified 日志，无错误
    - 边界: 默认开但只在"上次成功+2xx+未截断+正文不是壳+有校验器"时发；304 算在 SuccessCount 内（NotModifiedCount 是子集，新内容量用 success-notModified）；不触发 OnCrawlCompleted；只存最后确认时间（内容版本时间只能看文件 mtime）；仅在 GET 上发；壳页/截断页不发（否则永久锁在半份内容上）
    - 计数: 单测 644 → 651（+7：304 成功无正文/条件头真上线/受保护头被忽略/Accept-Encoding 替换非追加/Last-Modified 不丢/W 前缀原样/截断页打标）
+54. **robots.txt 每域只加载一次（并发去重 + 失败缓存）**
+   - 问题: 缓存是普通 `Dictionary` + `ContainsKey`，`LoadRobotsTxtAsync` await 完才写 → N 个 worker 同时 miss 就各下一次 `/robots.txt`；并发写 Dictionary 可能抛异常，被外层 `catch { return true; }` 吞成"允许所有 URL"；失败不缓存 → 每个页面各等一次 `timeoutSeconds`
+   - 改法: `ConcurrentDictionary<string, Lazy<Task<RobotsTxt>>>`（OrdinalIgnoreCase）；`IsAllowedAsync` 用 `GetOrAdd(domain, d => new Lazy<Task<RobotsTxt>>(() => LoadRobotsTxtAsync(d), LazyThreadSafetyMode.ExecutionAndPublication))` 再 `await entry.Value`；`LoadRobotsTxtAsync` 改为返回 `Task<RobotsTxt>`、不再自己写缓存（写入归 GetOrAdd），失败返回空规则并被同一份 Lazy 记住
+   - 生命周期: `InitializeAsync` 每次调用都 `ClearCache()`（新一轮运行从新拉，站点会改规则），`isInitialized` 只守日志与标志；`ShutdownAsync` 依旧清理
+   - 缓存键: `uri.GetLeftPart(UriPartial.Authority)` = scheme://host:port，同域不同端口是两条缓存
+   - 实测（假站 TcpListener 5396，`/robots.txt` 延迟 2.5s，20 种子、2 worker、maxDepth=0；关键：start 后**立即** add-seeds，加晚了 worker 会因空队列缩容到 1，并发窗口消失）:
+     robots 200: 修前 2 次（17:48:39.397 / 17:48:42.080，相隔 2.68s）→ 修后 1 次（17:49:38.217）；两轮页面都 20/20；修后 /p/20 与 /p/1 在 40.943/40.951 同时到达，并发未牺牲
+     robots 500: 修前 2 次（17:50:26.454 / 17:50:29.066）→ 修后 1 次（17:50:58.071）；两轮页面都 20/20（取不到照旧按"无规则=允许"）
+   - 边界: 失败（超时/5xx/DNS）在本轮被缓存成"允许全部"，要恢复得重新 Initialize 或重启；不解析 `Crawl-delay`（站点声明的抓取间隔仍无效，限速只看 requestDelay 与每域并发）；不解析 `Sitemap:`；缓存无 TTL；不改 fail-open 默认（robots 是礼仪不是权限）
+   - 计数: 单测 651 → 654（+3：20 并发只下一次 / 失败也缓存 Attempts==1 且全 allowed / 两次 Initialize 重新拉）
