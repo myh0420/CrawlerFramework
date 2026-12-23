@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 561 个测试
+    ├── CrawlerCore.Tests                     # 584 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -730,3 +730,17 @@ CrawlerMonitor
    - 测试坑: HTML 的 TextContent 已被 ExtractTextContent 压掉空白，造不出"空白很多"的样本（断言 5 实得 3）→ 改用 ContentType=text/plain 原文直通验证非空白口径
    - 边界: 只在解析成功后判；只统计短于阈值、不给长文分布；内存态重启归零、每域名上限 200；只帮忙定位不改阈值、不做按站点覆盖
    - 计数: 单测 554 → 561（+7 例：按域名聚合降序、非法 URL、超 MaxHosts 累加、Reset、阈值 0 不记、短正文打标、长正文不记）
+49. **供应商 SSRF 收口：主机白名单 + 手动跟重定向**
+   - 问题: 15.60 只校验 http/https，挡不住"supplierUrl 指到内网"；且 handler 自动跟随重定向发生在校验之外，一个 302 全绕过（第 27 节自己写下的两个缺口）
+   - 白名单: ProxyConfig.SupplierAllowedHosts（默认 [] = 只校验协议）；条目只接受主机名，支持 *.example.com（任意层级子域，不含裸域名、不匹配 notexample.com——按标签边界判断）；带协议/端口/路径/裸 */.. 一律校验失败
+   - 共用实现: CrawlerEntity/Configuration/SupplierHostAllowList.cs（CrawlerCore 不能依赖 CrawlerDownloader）；TryNormalize + IsAllowed，配置校验器与请求侧调同一份，避免"校验一套、运行一套"
+   - 判断时机: FetchAsync 在构造 HttpClient 之前校验 → 被拒主机连 TCP 都建不起来（实测供应商日志一条请求都没有）
+   - 重定向: handler AllowAutoRedirect=false；手动跟最多 MaxRedirects=3 跳，每跳重新跑协议+白名单；被拒只报主机名（Location 可能带 token）；ProxySupplierFetchResult 增 Redirects，refresher/payload 增 lastRedirects
+   - 可观测: /proxies 的 supplier 段增 allowedHosts / allowlistEnforced / lastRedirects；启动日志增"供应商主机白名单=…（未配置时写'只校验协议，内网地址挡不住'）"
+   - 实测 A（url=127.0.0.1:5412/list，白名单=[supplier.test]）: failureCount=1、lastError="供应商主机 127.0.0.1 不在白名单内…"、池子 0 条、supplier.log 只有手工两条探活（Monitor 一个请求都没发）
+   - 实测 B（白名单=[127.0.0.1]，/list → 302 /list2）: successCount=1 lastFetchedCount=3 lastRedirects=1 applied{added:3}，supplier.log 两条：/list、/list2
+   - 实测 C（/to-other → 302 http://localhost:5412/list2，白名单=[127.0.0.1]）: failureCount=1 lastRedirects=0，lastError="重定向被拒绝：供应商主机 localhost 不在白名单内"，supplier.log 只有 /to-other（第二跳没发出去）
+   - 实测 D（/api/config/validate）: 合法 ["supplier.test","*.example.com"] → isValid:true source:draft；非法 {"https://supplier.test","supplier.test:8443"} → isValid:false，两条 entry 各报 "must be a host name (optional '*.') without scheme, port or path"
+   - 踩坑: {draft: crawlerConfig子对象} 会让 Draft 绑定成"没有 crawlerConfig 节点"，校验一路绿灯返回 isValid:true——必须 {draft:{crawlerConfig:{...}}}；与第 27 节"写入漏外层覆盖整份配置"是同一条规则的两种错法
+   - 边界: 空白名单 = 只校验协议（兼容非安全默认）；DNS rebinding 未覆盖（校验 host 字符串不校验解析后 IP）；端口不限；IPv6 字面量进不了白名单（启用白名单时 IPv6 目标一律不可达）；多供应商需全部列进同一份名单
+   - 计数: 单测 561 → 584（+23，含 Theory 展开：空名单放行、精确/通配 7 种边界、TryNormalize 8 种、白名单外 0 请求、跨主机重定向被拒、同主机跟随、超 3 跳、缺 Location、refresher 只留合法条目、空白名单不启用）

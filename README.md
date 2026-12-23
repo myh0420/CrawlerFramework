@@ -1187,6 +1187,7 @@ Invoke-RestMethod -Method Delete 'http://127.0.0.1:5391/api/Monitor/session/cook
 | `supplierApiKeyVariable` | `CRAWLER_PROXY_SUPPLIER_KEY` | **变量名**，不是密钥本身；Key 只从环境变量读、只进 header |
 | `supplierRefreshMinutes` | `0` | 供应商列表刷新间隔（分钟），`0` 关闭；上限 1440 |
 | `supplierTimeoutSeconds` | `15` | 拉取供应商列表的超时（1~120 秒） |
+| `supplierAllowedHosts` | `[]` | 允许拉取的主机白名单（`supplier.test` 或 `*.supplier.test`）；空 = 只校验协议，见 7.8 |
 
 行为约定：
 
@@ -1285,6 +1286,10 @@ $env:CRAWLER_PROXY_SUPPLIER_KEY = 'your-key'
 
 **安全**：`supplierUrl` 是外部 URL 注入点，只允许绝对 http/https；拉取请求**强制直连**（`UseProxy=false`），否则会被池子里的坏代理劫持；Key 同时发 `Authorization: Bearer` 与 `X-Api-Key`，**绝不进 URL**（URL 会进日志、进报文、被 `Referer` 带走）。
 
+**主机白名单**（`supplierAllowedHosts`）：只校验协议挡不住"指到内网"，所以还有一个可选的 host 白名单。条目只写主机名，可写 `*.example.com` 表示其任意层级子域（**不**含 `example.com` 本身，也不匹配 `notexample.com`）；写协议、端口、路径或裸 `*` 会**校验失败**（这种写法会让白名单看着配了、实际一条都匹配不上）。白名单拒绝发生在**建立连接之前**——被拒的主机收不到任何请求。
+
+**重定向自己跟**：`HttpClientHandler.AllowAutoRedirect` 被关掉，改为手动跟随（最多 3 跳），**每一跳都重新校验协议与白名单**。原因很直接：handler 层的自动跟随发生在这套校验之外，一个 `302 Location: http://10.0.0.5/` 就能全绕过。跨主机重定向被拒时，错误只报主机名（URL 可能带 token），`/proxies` 的 `lastRedirects` 停在拒绝前那一跳。
+
 **支持的列表格式**（这是假设，不是标准）：JSON 数组、JSON 信封（`proxies`/`data`/`list`/`items`/`result`，最多钻 3 层）、或纯文本行（跳过空行与 `#`，取第一个空格/制表/逗号/分号/竖线/`#` 之前的内容）；字段名认 `proxy`/`address`/`server`/`url`/`host`/`ip`，`host`/`ip` 会自动拼 `port`。单次最多 500 条、响应体最多 256 KiB。
 
 核对：
@@ -1295,9 +1300,9 @@ $env:CRAWLER_PROXY_SUPPLIER_KEY = 'your-key'
 (Invoke-RestMethod http://127.0.0.1:5391/api/Monitor/proxies).supplier
 ```
 
-`applied.kept > 0` 说明老代理被复用而不是重建；`apiKeyVariableEmpty=true` 说明环境变量没读到（部分供应商列表公开，此时仍能拉，但鉴权类的会失败）。刷新由独立的后台服务驱动（不与 7.7 的巡检共用循环，否则会被 30 分钟的巡检间隔拖死），**启动即拉一次**，未启用时 1 分钟兜底轮询配置。
+`applied.kept > 0` 说明老代理被复用而不是重建；`apiKeyVariableEmpty=true` 说明环境变量没读到（部分供应商列表公开，此时仍能拉，但鉴权类的会失败）；`allowlistEnforced=false` 说明**没配白名单，内网地址目前挡不住**；`lastRedirects > 0` 说明供应商换了路径/域名（或有人正把请求往别处引——被拒的那次不会计入，错误信息里会写主机名）。刷新由独立的后台服务驱动（不与 7.7 的巡检共用循环，否则会被 30 分钟的巡检间隔拖死），**启动即拉一次**，未启用时 1 分钟兜底轮询配置。
 
-> **边界**：① 不解析"到期时间"字段——各家字段名不统一，猜错比不做更危险，用定期重拉 + 差集续期达到同样效果；② 带表头的 CSV 或需要分页游标的供应商要改 `ParseEntries`；③ 供应商移除的代理若正被粘性会话使用，粘性游标会被清掉；④ 拉取与抓取共用网络，`supplierTimeoutSeconds` 别设太大。
+> **边界**：① 不解析"到期时间"字段——各家字段名不统一，猜错比不做更危险，用定期重拉 + 差集续期达到同样效果；② 带表头的 CSV 或需要分页游标的供应商要改 `ParseEntries`；③ 供应商移除的代理若正被粘性会话使用，粘性游标会被清掉；④ 拉取与抓取共用网络，`supplierTimeoutSeconds` 别设太大；⑤ 白名单校验的是**主机字符串**，不做 DNS 解析后的 IP 校验（DNS rebinding 未覆盖），且不限制端口；⑥ 空白名单 = 只校验协议，是兼容默认值而非安全默认值。
 
 ### 7.9 选择器命中率：它到底有没有解析对
 
@@ -1417,7 +1422,7 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `GET /api/Monitor/session/cookies` | 会话 Cookie **元信息**（按主机分组，只回 `name`/`path`/`expiresAtUtc`/`secure`/`httpOnly`/`valueLength`，**不回值**）+ `persistEnabled`/`cookieFile`/`lastSavedAtUtc`/`lastLoadedAtUtc`/`seededCount`；首次访问会触发一次文件加载 |
 | `POST /api/Monitor/session/cookies/save` | 立刻把内存 Cookie 落盘（仅回环） |
 | `DELETE /api/Monitor/session/cookies?host=` | 清空 Cookie（`host` 留空清空全部；仅回环），清完同步写文件 |
-| `GET /api/Monitor/proxies` | 代理池现状：`enabled`/`strategy`/`allowDirectFallback`/`count`/`available`，以及每个代理的成败计数、`successRate`、`averageLatencyMs`、`latencySamples`、`isEnabled`、探测状态（`lastProbeAt`/`lastProbeSuccess`/`probeFailCount`/`reviveCount`/`lastProbeError`）与迟滞进度（`probeSuccessStreak`/`reviveRequiredSuccesses`），以及 `health` 巡检段（含 `reviveAfterSuccesses`、`lastReport.pendingRevive`；凭据不回显）与 `supplier` 供应商段（`enabled`/`url`（query 已掩）/`apiKeyVariable`/`apiKeyVariableEmpty`/`runCount`/`successCount`/`failureCount`/`lastFetchedCount`/`lastError`/`skipReason`/`applied{added,removed,kept,total}`）。不查存储、不走 503 闸门 |
+| `GET /api/Monitor/proxies` | 代理池现状：`enabled`/`strategy`/`allowDirectFallback`/`count`/`available`，以及每个代理的成败计数、`successRate`、`averageLatencyMs`、`latencySamples`、`isEnabled`、探测状态（`lastProbeAt`/`lastProbeSuccess`/`probeFailCount`/`reviveCount`/`lastProbeError`）与迟滞进度（`probeSuccessStreak`/`reviveRequiredSuccesses`），以及 `health` 巡检段（含 `reviveAfterSuccesses`、`lastReport.pendingRevive`；凭据不回显）与 `supplier` 供应商段（`enabled`/`url`（query 已掩）/`apiKeyVariable`/`apiKeyVariableEmpty`/`runCount`/`successCount`/`failureCount`/`lastFetchedCount`/`lastRedirects`/`lastError`/`skipReason`/`allowedHosts`/`allowlistEnforced`/`applied{added,removed,kept,total}`）。不查存储、不走 503 闸门 |
 | `POST /api/Monitor/proxies/test?testUrl=` | 逐个探测代理（仅回环）；`testUrl` 留空用 `crawlerConfig:Proxy:testUrl`，两者都没有则 400——刻意不内置默认探测地址。返回 `probes[]`（每项含 `successStreak`/`requiredSuccesses`）与 `revived`；连续成功达到门槛才复活已禁用代理，**不会**改变 `successCount`/`failCount` |
 | `POST /api/Export/urls?format=csv&domain=&limit=1000` | 导出 json/csv/xlsx；`domain` 留空导出最近记录；临时目录用完即删；存储未就绪时直接 `503` + `Retry-After`（见上） |
 | `POST /api/Monitor/control/start\|stop` | 启动/停止 |
