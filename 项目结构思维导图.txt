@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 448 个测试
+    ├── CrawlerCore.Tests                     # 457 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -639,3 +639,13 @@ CrawlerMonitor
    - 实测（FileSystem、5391、同一 seed）: 修前 falling back → HeadlessDownloader initialized → PAGE_TIMING total=27069ms、入库 1989 字符；修后无 falling back、无 initialized、total=5762ms、入库 577 字符、contentQuality=0、shellOnlyPages=0
    - 阈值取舍: 60 只识别"几乎没文字"的页面；已知漏判面是"导航文字够、正文靠 JS"的薄页面，靠调参覆盖而非隐藏
    - 计数: 单测 442 → 448（+6 例：完整小静态页不渲染、带属性空挂载节点、无标记但无文字、脚本文字不计、阈值可配、VisibleTextLength 口径）
+
+41. **壳页按域名诊断 + 兜底墙钟罩住同步前缀**
+   - 问题: 15.53 后 `minVisibleTextLength` 仍是全局开关，统计里只有 `shellOnlyPages` 一个总数——"真 SPA（保持/调小）"与"薄页面（调大）"读数一样，不知道该往哪调
+   - 不给存储加负担: 按域名分组若走 `IStorageProvider.GetErrorSummaryAsync`，要同时改 FileSystem/SQLite/MySQL/Mongo 四个后端（host 还不是独立列），为一个调参辅助点不值
+   - 改法: 新增 `CrawlerEntity/Diagnostics/ShellPageDiagnostics`（进程内 ConcurrentDictionary、host 大小写不敏感、每域名只留 count + 最近样本、MaxHosts=200 且 droppedHosts 可见）；`HeadlessFallbackDownloader` 两处 ShellOnly 收口成 MarkShellOnly（打标 + 精确日志 + 记一笔，口径天然一致）；`AddHeadlessFallback` 从容器 GetService 注入（缺省 null 不崩）；Program 注册单例；Monitor 加 `GET /api/Monitor/diagnostics/shell?top=20` 与 `POST .../reset`（LoopbackOnly），且**不走 StorageNotReady 闸门**
+   - 顺带发现: 15.52 的墙钟上限被"同步前缀"绕过——直接 `await fallback.DownloadAsync().WaitAsync(2s)` 时，Playwright 首次拉驱动/浏览器的 14s 同步阻塞不经过计时器，实测 `timed out after 16275ms (limit 2s)`，`initialized` 甚至打在超时之后
+   - 顺带改法: 先 `Task.Run(() => fallback.DownloadAsync(request))` 再 `WaitAsync(timeout)`；同配置实测 `timed out after 2007ms`，`PAGE_TIMING total` 18952ms → 5649ms。代价：不掐死后台任务，只保证调用方按时返回，挡住后续页面靠连续超时隔离
+   - 实测（FileSystem、5391、同 seed）: 阈值 10000 + 上限 2s → diagnostics `total=1 / hostCount=1 / example.com count=1 / lastVisibleTextChars=171 / lastHtmlChars=577`；恢复阈值 60 → `total=0`、`shellOnlyPages=0`、日志无 falling back
+   - 边界: 进程内、重启归零、不落盘；只记"判了该渲染且没拿到渲染结果"的页面（渲染出来但仍薄的不算）；只在 Headless 启用时有数据；200 上限是拍的，无配置项；E2E 只跑了一个真实站点，多域名聚合靠单测
+   - 计数: 单测 448 → 457（+6 采集器 / +2 兜底接线 / +1 同步前缀墙钟回归）

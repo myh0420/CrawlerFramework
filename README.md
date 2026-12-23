@@ -1070,7 +1070,8 @@ options.FallbackQuarantineDuration = TimeSpan.FromMinutes(5);  // 隔离时长
 
 - 超时后**不再等**：返回原本直连的 HTTP 结果并标 `ContentQuality = ShellOnly`，页面照常入库（宁可留壳页，也不丢 URL）；
 - 超时任务里的浏览器调用由链接 CTS 取消，但那个 CTS **刻意不 `using`**——超时瞬间渲染任务可能仍在跑，`Dispose` 会把它炸掉；只在渲染真正结束时释放，否则 `Cancel()` 之后交给 GC；
-- 连续超时达阈值后进入隔离期，期内直接跳过浏览器，避免每个页面都去撞一次"起不来的浏览器"。
+- 连续超时达阈值后进入隔离期，期内直接跳过浏览器，避免每个页面都去撞一次"起不来的浏览器"；
+- **上限要真的从发起那一刻开始算**：兜底调用必须先进线程池（`Task.Run(...)`）再 `WaitAsync(timeout)`。直接在调用线程上 `await fallback.DownloadAsync(...)` 时，初始化那段**同步阻塞**根本不经过计时器——实测配 `fallbackTimeoutSeconds: 2` 会真跑 `16275ms`，日志里 `HeadlessDownloader initialized` 甚至打在超时之后。改 `Task.Run` 后同配置为 `2007ms`，单页 `PAGE_TIMING total` 从 `18952ms` 降到 `5649ms`。
 
 对应配置文件（`crawlerConfig:Headless` 段）：
 
@@ -1099,6 +1100,16 @@ options.FallbackQuarantineDuration = TimeSpan.FromMinutes(5);  // 隔离时长
 **为什么不能按 HTML 长度判**：`example.com` 是 577 字节的完整页面（可见文字约 160 字），旧规则 `content.Length < 2048` 把它整站判成壳页，于是每抓一次就白起一次 Chromium——实测单页 `PAGE_TIMING total=27069ms`。改成文字口径后同一页面 `total=5762ms`、`shellOnlyPages=0`、`contentQuality=Normal`，日志里连 `falling back to headless` 都不再出现。反过来，SPA 壳页的 HTML 可能很长（内联 bundle、样式），长度同样说明不了问题。
 
 调参口径：**调大 = 更多页面走浏览器**（更全但更慢），**调小 = 更省时间**（更快但可能漏掉"有点导航文字、正文仍靠 JS"的薄页面）。拿不准就先看 `/api/monitor/errors/statistics` 的 `shellOnlyPages` 与日志里的 `visible text N chars`，再决定要不要往上调。
+
+**要调哪个站、往哪调，看按域名的诊断**：`shellOnlyPages` 只是一个总数，分不清"真 SPA"（该保持/调小）和"薄页面"（该调大）。`GET /api/Monitor/diagnostics/shell?top=20` 给出**每域名**的壳页数与最近一次的样本：
+
+```json
+{"enabled":true,"total":1,"hostCount":1,"droppedHosts":0,
+ "hosts":[{"host":"example.com","count":1,"lastUrl":"https://example.com/",
+           "lastVisibleTextChars":171,"lastHtmlChars":577,"lastSeenAtUtc":"2026-12-23T01:15:38.88Z"}]}
+```
+
+判读：`lastVisibleTextChars` **远低于** `minVisibleTextLength` → 是真壳，保持阈值让浏览器接；**接近阈值**（比如 45 vs 60）→ 是"导航文字够、正文靠 JS"的薄页面，按站点把阈值往上调。这份统计**在进程内、重启归零、不落盘**，只记录"判了该渲染、最终没拿到渲染结果"的页面（抓到 XHR 的不算壳，也不计）。域名数上限 200，超限后不再收录新域名，`droppedHosts` 会显示丢了多少次。`POST /api/Monitor/diagnostics/shell/reset`（仅回环）改完阈值后清零重测。
 
 可选的真实浏览器冒烟测试（默认跳过，避免 CI 缺浏览器失败）：
 
@@ -1156,6 +1167,8 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `GET /api/Monitor/errors/statistics` | 错误总数与分类计数、错误率 |
 | `GET /api/Monitor/errors/distribution` | 按错误类型聚合的分布与占比 |
 | `GET /api/Monitor/errors/recent?count=20` | 最近失败记录（`onlyFailures` 下推到查询，不在内存里筛） |
+| `GET /api/Monitor/diagnostics/shell?top=20` | 壳页**按域名**诊断：`total` / `hostCount` / `droppedHosts` / `hosts[{host,count,lastUrl,lastVisibleTextChars,lastHtmlChars,lastSeenAtUtc}]`；进程内计数、重启归零，只记"判了该渲染但没拿到渲染结果"的页面；**不查存储、不受存储就绪闸门影响**（建表期间照样可用）。用来判断 `minVisibleTextLength` 该不该调、往哪调 |
+| `POST /api/Monitor/diagnostics/shell/reset` | 清零壳页诊断计数（仅回环），改完阈值后重新观测 |
 | `POST /api/Export/urls?format=csv&domain=&limit=1000` | 导出 json/csv/xlsx；`domain` 留空导出最近记录；临时目录用完即删；存储未就绪时直接 `503` + `Retry-After`（见上） |
 | `POST /api/Monitor/control/start\|stop` | 启动/停止 |
 | `POST /api/Monitor/control/add-seeds` | 追加种子 URL |
@@ -1168,6 +1181,8 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `GET/POST /api/config`、`POST /api/config/reset\|reload\|validate` | 配置读写 |
 
 > 存储未就绪时，上表中 8 个**读**端点（`statistics`、`urls`、`urls/{url}`、`api-responses`、`errors/statistics`、`errors/distribution`、`errors/recent`、`POST /api/Export/urls`）不再排队等锁，而是立刻返回 `503` + `Retry-After`（初始化中 `5`，失败态 `60`），body 带 `storageReady:false` / `storageState` / `storageInitSeconds` / `retryAfterSeconds`。`/status` 则返回 `200` + `totalProcessed:null`。详见 8.4「存储初始化不再挡住 HTTP 监听」。
+>
+> `diagnostics/shell` 不在这一组里：它的数据全在内存，存储还在建表时它就该能答（那一刻恰恰最需要知道"这个站是不是壳"）。
 
 错误分类口径统一在 `ErrorClassifier`：状态码 `0` → `Network`，`403/429` → `AntiBot`，`408/504` → `Timeout`，其余 `>=400` → `Http`，有错误消息 → `Parse`，都不是 → `Unknown`。MySQL/SQLite 用 `COUNT(*)` + `GROUP BY StatusCode` 下推聚合，Mongo 用聚合管道，文件后端遍历结果 JSON 现算。
 
