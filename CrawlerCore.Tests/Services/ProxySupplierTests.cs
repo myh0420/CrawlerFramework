@@ -261,6 +261,91 @@ public sealed class ProxySupplierTests
     }
 
     /// <summary>
+    /// 鉴权头不能跟着重定向跨主机：白名单里可以有多条主机，302 到另一条就是一次凭据泄露.
+    /// </summary>
+    [Fact]
+    public async Task FetchAsync_RedirectToAnotherAllowedHost_DropsApiKey()
+    {
+        var seen = new List<(string Host, bool Authorization, bool ApiKey)>();
+        var client = new ProxySupplierClient(
+            null,
+            new StubHandler(request =>
+            {
+                var host = request.RequestUri!.Host;
+                seen.Add((
+                    host,
+                    request.Headers.Contains("Authorization"),
+                    request.Headers.Contains("X-Api-Key")));
+
+                if (host == "a.supplier.test")
+                {
+                    var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+                    redirect.Headers.Location = new Uri("https://b.supplier.test/list");
+                    return redirect;
+                }
+
+                return Text("10.0.0.1:8080");
+            }));
+
+        var result = await client.FetchAsync(
+            "https://a.supplier.test/list",
+            "secret-key",
+            5,
+            default,
+            ["*.supplier.test"]);
+
+        Assert.True(result.Success);
+        Assert.Equal(1, result.Redirects);
+        Assert.Equal(2, seen.Count);
+        Assert.True(seen[0].Authorization);
+        Assert.True(seen[0].ApiKey);
+        Assert.False(seen[1].Authorization);
+        Assert.False(seen[1].ApiKey);
+    }
+
+    /// <summary>
+    /// 同一主机换路径仍要带 Key（/list → /api/list 很常见），丢的只是"跨主机"这一种.
+    /// </summary>
+    [Fact]
+    public async Task FetchAsync_RedirectWithinSameHost_KeepsApiKey()
+    {
+        var seen = new List<(string Path, bool Authorization, bool ApiKey)>();
+        var client = new ProxySupplierClient(
+            null,
+            new StubHandler(request =>
+            {
+                seen.Add((
+                    request.RequestUri!.AbsolutePath,
+                    request.Headers.Contains("Authorization"),
+                    request.Headers.Contains("X-Api-Key")));
+
+                if (request.RequestUri.AbsolutePath == "/list")
+                {
+                    var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+                    redirect.Headers.Location = new Uri("/api/list", UriKind.Relative);
+                    return redirect;
+                }
+
+                return Text("10.0.0.1:8080");
+            }));
+
+        var result = await client.FetchAsync(
+            "https://supplier.test/list",
+            "secret-key",
+            5,
+            default,
+            ["supplier.test"]);
+
+        Assert.True(result.Success);
+        Assert.Equal(2, seen.Count);
+        Assert.All(seen, item =>
+        {
+            Assert.True(item.Authorization);
+            Assert.True(item.ApiKey);
+        });
+    }
+
+    /// <summary>
     /// 跳数有上限：无限 302 不能把一次拉取变成死循环.
     /// </summary>
     [Fact]

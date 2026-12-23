@@ -121,24 +121,29 @@ public sealed class ProxySupplierClient
             };
             client.DefaultRequestHeaders.Add("User-Agent", UserAgent);
 
-            if (!string.IsNullOrWhiteSpace(apiKey))
-            {
-                // 两种最常见的鉴权头一起发：不同供应商各认一种，多带一个无害
-                client.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "Bearer " + apiKey);
-                client.DefaultRequestHeaders.TryAddWithoutValidation("X-Api-Key", apiKey);
-            }
-
-            // 重定向自己跟：HttpClientHandler 自动跟随不会重新校验目标，一个 302 就能把
-            // "只允许 http/https + 白名单" 全部绕开（经典的 SSRF 绕过点）
+            // 鉴权头**不**放进 DefaultRequestHeaders：那会让每一跳重定向都把 Key 带到新主机上。
+            // 白名单里可以有多条主机（含通配），302 到另一条就是一次跨主机凭据泄露。
+            // 规则改成：只在"与初始主机相同"的跳上带 Key（同主机的 /list → /api/list 很常见）。
             var target = new Uri(url, UriKind.Absolute);
+            var apiKeyHost = target.Host;
+            var hasApiKey = !string.IsNullOrWhiteSpace(apiKey);
             HttpResponseMessage? response = null;
             try
             {
                 for (; ; )
                 {
                     response?.Dispose();
+
+                    using var request = new HttpRequestMessage(HttpMethod.Get, target);
+                    if (hasApiKey && string.Equals(target.Host, apiKeyHost, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // 两种最常见的鉴权头一起发：不同供应商各认一种，多带一个无害
+                        request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + apiKey);
+                        request.Headers.TryAddWithoutValidation("X-Api-Key", apiKey);
+                    }
+
                     response = await client
-                        .GetAsync(target, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                        .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                         .ConfigureAwait(false);
 
                     if (!IsRedirect(response.StatusCode))
