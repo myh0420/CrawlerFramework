@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 510 个测试
+    ├── CrawlerCore.Tests                     # 529 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -686,3 +686,15 @@ CrawlerMonitor
    - 实测（testIntervalMinutes=1）: 启动即 /ping 探测（PROXY-HIT，源站 0 命中，successCount=0）；抓取打到 failCount=6 → Disabled；重启代理 → 下一轮 复活 1 个、reviveCount=1、failCount=0、7 个失败 seed 全部抓通；改 interval 1→2 后 nextRunAt 间隔真变 2 分钟
    - 边界: 复活无迟滞（抖动代理会反复上下线）；探测是真实出站请求（testUrl 别指向有配额/计费接口）；探不过≠抓不通；默认 enabled=false 或 testUrl 空则巡检不跑
    - 计数: 单测 484 → 510（+26 例：三条跳过理由、clamp、未启用零请求、探测不改流量计数、复活清窗口、超时文案、仍死不复活、空列表、预取消、NoteReport、binder 读间隔、ApplyToManager 幂等与重建、枚举四种读法+写数字）
+45. **复活迟滞：连续 N 轮成功才回池，且越复活越难**
+   - 问题: 15.57 的判据是"本轮探测成功即 Revive"——抖动代理按巡检间隔稳定上下线一次（复活→几个请求→FailCount>=5 再禁用→下轮又复活），日志交替刷屏、successRate 来回跳
+   - 规则: 回池需连续 reviveAfterSuccesses 轮成功（默认 2，范围 1~5）；连胜在被禁用那一刻清零（流量打到禁用 / 手工禁用 / 复活后），语义是"禁用之后连续成功几轮"而不是"历史总共成功几轮"
+   - 递增: ReviveRequirement = min(基础值 + ReviveCount, 5)，只加不减 → 反复上下线的代理自己沉底（第 1 次 2 轮、第 3 次 4 轮、第 4 次起 5 轮），但不会被永久拉黑
+   - 实现: ProxyServer.ProbeSuccessStreak / ReviveRequiredSuccesses / ResetProbeStreak / SetReviveRequirement；ProxyManager.ReviveAfterSuccesses（Default=2, Max=5）；ProxyProbeResult 增 SuccessStreak/RequiredSuccesses；ProxyHealthReport 增 PendingRevive
+   - 口径修正: ConfigValidator 原来要求 TestIntervalMinutes>0，与 binder/README 的"0=关掉巡检"矛盾 → 改 <0 才报错，0 合法；新增 ReviveAfterSuccesses 1~5 范围校验
+   - 可见性: /proxies 每代理增 probeSuccessStreak/reviveRequiredSuccesses、health.reviveAfterSuccesses、health.lastReport.pendingRevive；/proxies/test 的 probes[] 增 successStreak/requiredSuccesses；启动日志增"复活门槛=N 轮连续成功"
+   - 实测（代理 5401 / 源站 5399 / Monitor 5391 / testIntervalMinutes=1 / 门槛 2）: 停代理+6 seed 抓取 → failCount=6 禁用；重启代理后第 1 轮 "代理探测成功但仍在观察期…连续成功 1/2 轮"、pendingRevive=1 不复活；第 2 轮 "连续 2 轮成功，重新启用"、reviveCount=1、failCount=0、probeSuccessStreak 复位
+   - 接口实测: POST /api/config testIntervalMinutes:0 → 200 且回读 0；-5 → 400；reviveAfterSuccesses:6 → 400
+   - 测试坑: 把探测目标换成关掉的端口制造不出探测失败（代理活着就回 200）→ 新增 SwitchableTcpProxy（Up=false 读完请求头即断开）
+   - 边界: 门槛封顶 5，能连续成功 5 轮的坏代理仍会回池；ReviveCount 只在内存（重启回到基础值）；POST /proxies/test 与巡检同路径，手工连点也推进连胜；最短回池时间 = testIntervalMinutes × 门槛
+   - 计数: 单测 510 → 529（+19 例：1 轮不复活/2 轮复活、失败打断连胜、禁用清零历史连胜、门槛 [1,2,3,4,5,5] 实测每轮成功次数、手工禁用清零、binder 七种取值、ApplyToManager 同步门槛、校验器 0 合法/负数报错/门槛越界）

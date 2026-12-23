@@ -1181,7 +1181,8 @@ Invoke-RestMethod -Method Delete 'http://127.0.0.1:5391/api/Monitor/session/cook
 | `allowDirectFallback` | **`false`** | 代理全挂时**是否允许直连**。默认拒绝：宁可让这批 URL 失败重试，也别让人以为在走代理、实际把真实出口 IP 交出去 |
 | `testUrl` | `""` | 探测用 URL，空表示不探测。**刻意不给默认值**：默认写 google 在国内永远失败，会把好代理判成坏代理 |
 | `testTimeoutSeconds` | `8` | 单项探测超时 |
-| `testIntervalMinutes` | `30` | 健康巡检间隔（分钟），`<=0` 关闭；巡检规则见 7.7 |
+| `testIntervalMinutes` | `30` | 健康巡检间隔（分钟），`<=0` 关闭；巡检规则见 7.7。`0` 是合法写法：手改文件与 `POST /api/config` 都能关掉巡检 |
+| `reviveAfterSuccesses` | `2` | 复活所需的**连续**探测成功轮数（1~5），见 7.7 的迟滞规则 |
 
 行为约定：
 
@@ -1214,14 +1215,18 @@ Invoke-RestMethod -Method Post 'http://127.0.0.1:5391/api/Monitor/proxies/test?t
 - **三道"不跑"的理由都写进响应**（`/status` 与 `/proxies` 的 `health.skipReason`）：代理未启用、`testIntervalMinutes<=0`、`testUrl` 为空。**"巡检没开"和"巡检开了但每次跳过"必须能分开**，否则日志里两者长得一样。
 - **探测不进流量计数**：探测只写 `lastProbeAt` / `lastProbeSuccess` / `probeFailCount` / `lastProbeError`（外加延迟样本），`successCount` / `failCount` / `successRate` 只由真实抓取写。以前探测成功会 `RecordSuccess`，等于用自己的体检抬高成功率，自动禁用判据跟着失真。
 - **复活要清失败窗口**：`isEnabled=true` 的同时 `failCount=0`，否则复活后第一次失败就再次满足禁用条件，复活等于装饰。`reviveCount` 记着复活过几次，历史没被抹掉。
+- **复活有迟滞（`reviveAfterSuccesses`，默认 2 轮）**：探测成功一次**不**回池，只把 `probeSuccessStreak` 加一；连续成功达到门槛才复活。中间任何一次失败、以及**被流量打到禁用的那一刻**，连胜都清零——迟滞的语义是"禁用之后连续成功几轮"，不是"历史上总共成功过几轮"（后者早就攒满，等于没迟滞）。
+- **越复活越难复活**：门槛 = `reviveAfterSuccesses + reviveCount`，封顶 5。一个每次只能撑两分钟的代理，第 1 次回池要 2 轮、第 3 次要 4 轮、第 4 次起要 5 轮，期间再失败就重新计数；它不会被永久拉黑，但会自己沉底，不再周期性占据"可用"位置。
 - 一轮最多 8 个并发探测（`MaxProbeParallelism`）；探测用与抓取同族的 UA，避免"探测能过、抓取被拦"。
 
 核对：
 
 ```powershell
-# 巡检状态：enabled / intervalMinutes / testUrl / runCount / lastRunAt / nextRunAt / skipReason / lastReport
+# 巡检状态：enabled / intervalMinutes / testUrl / runCount / lastRunAt / nextRunAt / skipReason / lastReport / reviveAfterSuccesses
 (Invoke-RestMethod http://127.0.0.1:5391/api/Monitor/status).proxy.health
-# 手动跑一轮（同样会复活已禁用代理，且不会让 successCount 涨）
+# 每个代理的迟滞进度：probeSuccessStreak（连续成功几轮）/ reviveRequiredSuccesses（这一刻要几轮）
+(Invoke-RestMethod http://127.0.0.1:5391/api/Monitor/proxies).proxies | Select address,isEnabled,probeSuccessStreak,reviveRequiredSuccesses,reviveCount
+# 手动跑一轮（同样会推进连胜、也会触发复活，且不会让 successCount 涨）
 Invoke-RestMethod -Method Post http://127.0.0.1:5391/api/Monitor/proxies/test
 ```
 
@@ -1229,13 +1234,18 @@ Invoke-RestMethod -Method Post http://127.0.0.1:5391/api/Monitor/proxies/test
 
 ```text
 Added proxy: http://127.0.0.1:5401
-代理健康巡检：1/1 可用，复活 0 个，仍不可用 0 个，耗时 54ms
+代理配置：启用=True，地址=1 个，策略=RoundRobin，代理不可用时=拒绝直连，探测 URL=http://127.0.0.1:5399/ping，健康巡检=每 1 分钟，复活门槛=2 轮连续成功
+代理健康巡检：1/1 可用，复活 0 个，仍不可用 0 个，耗时 409ms
 Disabled proxy due to poor performance: http://127.0.0.1:5401
-代理健康探测成功，重新启用：http://127.0.0.1:5401
-代理健康巡检：1/1 可用，复活 1 个，仍不可用 0 个，耗时 214ms
+代理健康巡检：0/1 可用，复活 0 个，仍不可用 0 个，耗时 2045ms
+# 代理修好之后：第 1 轮只进观察期，第 2 轮才回池
+代理探测成功但仍在观察期：http://127.0.0.1:5401，连续成功 1/2 轮
+代理健康巡检：1/1 可用，复活 0 个，仍不可用 1 个，耗时 281ms
+代理健康探测连续 2 轮成功，重新启用：http://127.0.0.1:5401
+代理健康巡检：1/1 可用，复活 1 个，仍不可用 0 个，耗时 17ms
 ```
 
-> **边界**：① 复活没有迟滞（只看这一轮是否成功），抖动代理会反复上下线，`reviveCount` 与日志可观测但不会被抑制；② 探测本身就是一次真实出站请求，`testUrl` 别指向有配额或计费的接口；③ 巡检与抓取并发，探测流量也算该代理的出口流量；④ 默认配置（`enabled=false` 或 `testUrl=""`）下巡检**不跑**，这不是 bug，`skipReason` 会说明原因。
+> **边界**：① 迟滞只抑制抖动，不解决"代理本来就烂"：门槛封顶 5，能连续成功 5 轮的坏代理仍会回池；② `reviveCount` 只存内存，重启后门槛回到 `reviveAfterSuccesses`；③ 探测本身就是一次真实出站请求，`testUrl` 别指向有配额或计费的接口；④ 巡检与抓取并发，探测流量也算该代理的出口流量；⑤ 默认配置（`enabled=false` 或 `testUrl=""`）下巡检**不跑**，这不是 bug，`skipReason` 会说明原因；⑥ 迟滞让"坏掉→回池"的最短时间是 `testIntervalMinutes × reviveAfterSuccesses`（间隔 30 分钟时要 1 小时）。
 
 <!-- 7.7 之后，若改了 `ProxyRotationStrategy` 的 JSON 形态，注意 `LenientEnumJsonConverter`：这个枚举必须同时接受字符串名与数字，否则整份 appsettings 反序列化失败、`GET /api/config` 会退回默认值（看起来像代理没配）。 -->
 
@@ -1293,8 +1303,8 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `GET /api/Monitor/session/cookies` | 会话 Cookie **元信息**（按主机分组，只回 `name`/`path`/`expiresAtUtc`/`secure`/`httpOnly`/`valueLength`，**不回值**）+ `persistEnabled`/`cookieFile`/`lastSavedAtUtc`/`lastLoadedAtUtc`/`seededCount`；首次访问会触发一次文件加载 |
 | `POST /api/Monitor/session/cookies/save` | 立刻把内存 Cookie 落盘（仅回环） |
 | `DELETE /api/Monitor/session/cookies?host=` | 清空 Cookie（`host` 留空清空全部；仅回环），清完同步写文件 |
-| `GET /api/Monitor/proxies` | 代理池现状：`enabled`/`strategy`/`allowDirectFallback`/`count`/`available`，以及每个代理的成败计数、`successRate`、`averageLatencyMs`、`latencySamples`、`isEnabled`、探测状态（`lastProbeAt`/`lastProbeSuccess`/`probeFailCount`/`reviveCount`/`lastProbeError`）与 `health` 巡检段（凭据不回显）。不查存储、不走 503 闸门 |
-| `POST /api/Monitor/proxies/test?testUrl=` | 逐个探测代理（仅回环）；`testUrl` 留空用 `crawlerConfig:Proxy:testUrl`，两者都没有则 400——刻意不内置默认探测地址。返回 `probes[]` 与 `revived`；探测成功会复活已禁用代理，**不会**改变 `successCount`/`failCount` |
+| `GET /api/Monitor/proxies` | 代理池现状：`enabled`/`strategy`/`allowDirectFallback`/`count`/`available`，以及每个代理的成败计数、`successRate`、`averageLatencyMs`、`latencySamples`、`isEnabled`、探测状态（`lastProbeAt`/`lastProbeSuccess`/`probeFailCount`/`reviveCount`/`lastProbeError`）与迟滞进度（`probeSuccessStreak`/`reviveRequiredSuccesses`），以及 `health` 巡检段（含 `reviveAfterSuccesses`、`lastReport.pendingRevive`；凭据不回显）。不查存储、不走 503 闸门 |
+| `POST /api/Monitor/proxies/test?testUrl=` | 逐个探测代理（仅回环）；`testUrl` 留空用 `crawlerConfig:Proxy:testUrl`，两者都没有则 400——刻意不内置默认探测地址。返回 `probes[]`（每项含 `successStreak`/`requiredSuccesses`）与 `revived`；连续成功达到门槛才复活已禁用代理，**不会**改变 `successCount`/`failCount` |
 | `POST /api/Export/urls?format=csv&domain=&limit=1000` | 导出 json/csv/xlsx；`domain` 留空导出最近记录；临时目录用完即删；存储未就绪时直接 `503` + `Retry-After`（见上） |
 | `POST /api/Monitor/control/start\|stop` | 启动/停止 |
 | `POST /api/Monitor/control/add-seeds` | 追加种子 URL |
