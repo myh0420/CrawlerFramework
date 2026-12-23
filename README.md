@@ -1118,6 +1118,46 @@ $env:CRAWLER_HEADLESS_TEST='1'
 dotnet test --filter FullyQualifiedName~HeadlessBrowserSmokeTests
 ```
 
+### 7.5 会话 Cookie：初始注入与跨运行持久化
+
+HTTP 直连通路本来就有按域名的 Cookie 容器（收到 `Set-Cookie` 会记住，后续同主机请求自动带上），但它**只活在进程里**：重启即清，也没法手工贴一个登录态进来。`crawlerConfig:Session` 补上"进出两个口"：
+
+```json
+{
+  "Session": {
+    "persistCookies": false,
+    "cookieFile": "metadata/cookies.json",
+    "seedCookies": {}
+  }
+}
+```
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `persistCookies` | `false` | 把服务端续期后的 Cookie 存到 `cookieFile`，下次启动接着用。**默认关闭**：Cookie 往往就是凭据本身，不该在没人要求时写盘 |
+| `cookieFile` | `metadata/cookies.json` | 相对进程工作目录（与 `fileSystemPath` 同一套约定） |
+| `seedCookies` | `{}` | `主机名 → Cookie 请求头`，例如 `{ "example.com": "sid=xxx; theme=dark" }`。**不开持久化也生效**，用来贴一段从 DevTools 复制的登录态 |
+
+行为约定：
+
+- 启动后**第一次真正用 Cookie 时**才加载（`ConfigureRequest` / `ProcessResponseCookies` / 查快照），不依赖 `InitializeAsync`；先贴 `seedCookies`，再用 `cookieFile` 覆盖（文件里是上一轮续期后的结果，更新）；
+- 只在**真的收到 `Set-Cookie`** 时后台落盘（`path.tmp` → `File.Move` 原子替换），不是每个响应都写磁盘；
+- 恢复时**跳过已过期**条目；被反爬策略要求重置 Cookie 时也落盘；
+- 正常退出（`ShutdownAsync`）会先 flush 再清内存；进程被强杀时最后一次改动可能丢；
+- **只覆盖 HTTP 直连通路**：Playwright 兜底有自己的 cookie 上下文，既不读也不写这份文件——SPA 站点的登录态目前仍不通。
+
+查看与清理（值一律不回显，只回名字/过期/长度）：
+
+```powershell
+# 按主机看元信息
+Invoke-RestMethod http://127.0.0.1:5391/api/Monitor/session/cookies
+# 立刻落盘 / 清空（可只清一个主机）
+Invoke-RestMethod -Method Post http://127.0.0.1:5391/api/Monitor/session/cookies/save
+Invoke-RestMethod -Method Delete 'http://127.0.0.1:5391/api/Monitor/session/cookies?host=example.com'
+```
+
+> **安全提示**：`cookieFile` 是**明文凭据**，它的安全边界就是所在目录的磁盘权限。别提交进版本库、别放共享目录；只在确实需要跨重启复用时打开 `persistCookies`。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
@@ -1169,6 +1209,9 @@ cd CrawlerMonitor\bin\Debug\net9.0\win-x64
 | `GET /api/Monitor/errors/recent?count=20` | 最近失败记录（`onlyFailures` 下推到查询，不在内存里筛） |
 | `GET /api/Monitor/diagnostics/shell?top=20` | 壳页**按域名**诊断：`total` / `hostCount` / `droppedHosts` / `hosts[{host,count,lastUrl,lastVisibleTextChars,lastHtmlChars,lastSeenAtUtc}]`；进程内计数、重启归零，只记"判了该渲染但没拿到渲染结果"的页面；**不查存储、不受存储就绪闸门影响**（建表期间照样可用）。用来判断 `minVisibleTextLength` 该不该调、往哪调 |
 | `POST /api/Monitor/diagnostics/shell/reset` | 清零壳页诊断计数（仅回环），改完阈值后重新观测 |
+| `GET /api/Monitor/session/cookies` | 会话 Cookie **元信息**（按主机分组，只回 `name`/`path`/`expiresAtUtc`/`secure`/`httpOnly`/`valueLength`，**不回值**）+ `persistEnabled`/`cookieFile`/`lastSavedAtUtc`/`lastLoadedAtUtc`/`seededCount`；首次访问会触发一次文件加载 |
+| `POST /api/Monitor/session/cookies/save` | 立刻把内存 Cookie 落盘（仅回环） |
+| `DELETE /api/Monitor/session/cookies?host=` | 清空 Cookie（`host` 留空清空全部；仅回环），清完同步写文件 |
 | `POST /api/Export/urls?format=csv&domain=&limit=1000` | 导出 json/csv/xlsx；`domain` 留空导出最近记录；临时目录用完即删；存储未就绪时直接 `503` + `Retry-After`（见上） |
 | `POST /api/Monitor/control/start\|stop` | 启动/停止 |
 | `POST /api/Monitor/control/add-seeds` | 追加种子 URL |

@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 457 个测试
+    ├── CrawlerCore.Tests                     # 467 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -649,3 +649,15 @@ CrawlerMonitor
    - 实测（FileSystem、5391、同 seed）: 阈值 10000 + 上限 2s → diagnostics `total=1 / hostCount=1 / example.com count=1 / lastVisibleTextChars=171 / lastHtmlChars=577`；恢复阈值 60 → `total=0`、`shellOnlyPages=0`、日志无 falling back
    - 边界: 进程内、重启归零、不落盘；只记"判了该渲染且没拿到渲染结果"的页面（渲染出来但仍薄的不算）；只在 Headless 启用时有数据；200 上限是拍的，无配置项；E2E 只跑了一个真实站点，多域名聚合靠单测
    - 计数: 单测 448 → 457（+6 采集器 / +2 兜底接线 / +1 同步前缀墙钟回归）
+
+42. **会话 Cookie 持久化与初始注入（登录态跨运行）**
+   - 问题: 按域名的 CookieContainer 本来在同进程内有效（ConfigureRequest 拼 Cookie 头、ProcessResponseCookies 解析 Set-Cookie），但重启即清、从不落盘，也没有"手工贴登录态"的入口——缺的不是 Cookie 机制，是"进出两个口"
+   - 配置: crawlerConfig:Session { persistCookies（默认 false，凭据类默认关）、cookieFile（默认 metadata/cookies.json，相对工作目录）、seedCookies（host → "a=1; b=2"，不开持久化也生效） }
+   - 坑一: SetCookies 的入参是 Set-Cookie 语法，"a=1; b=2" 会把第二段当属性丢掉 → 自己按 ';' 拆、按第一个 '=' 切名值，container.Add(new Cookie(...))
+   - 坑二: 加载不能只挂在 InitializeAsync——该服务直接注入下载器，引擎不会替它初始化，实测重启后 cookieCount=0、lastLoadedAtUtc=null → 改懒加载 EnsureSessionLoaded（锁 + 一次性标志，失败也置位），挂到 ConfigureRequest / ProcessResponseCookies / GetCookieSnapshotAsync 三个入口
+   - 坑三: 落盘先写 .tmp 再 File.Move(overwrite)，半截 JSON 不会被下次启动当有效文件；Cookie 容器同时从 Dictionary 换 ConcurrentDictionary（多 worker 并发写会抛集合被并发修改）
+   - 时序: 先贴 seedCookies 再用文件覆盖；只在真收到 Set-Cookie 时 Task.Run 后台落盘；恢复跳过过期；ShutdownAsync 先 flush 再清内存；反爬策略要求重置时也落盘
+   - 端点: GET /api/Monitor/session/cookies（只回 name/path/expiresAtUtc/secure/httpOnly/valueLength，不回值）、POST .../save、DELETE ...?host=（后两者 LoopbackOnly）
+   - 实测（本地 TcpListener fixture 5399 + 5391，persistCookies:true）: 第一轮 /page1 COOKIE-MISSING → 落盘 metadata/cookies.json；重启 → 快照 cookieCount=1、lastLoadedAtUtc 有值；第二轮 /page2 请求头 sid=from-server → COOKIE-SEEN；DELETE ?host=127.0.0.1 → remainingHosts:0 且文件变 "cookies": []
+   - 边界: 文件明文（边界=磁盘权限，未套 AES，因缺稳定密钥来源）；粒度只到 host；seedCookies 不支持逐个指定 path/expires；强杀时最后一次后台落盘可能丢；Playwright 兜底不读这份文件（SPA 登录态仍不通）
+   - 计数: 单测 457 → 467（+10 例：多段注入、跨实例恢复、懒加载回归、过期跳过、快照不泄值、关闭时不写文件、按主机/全清、坏 JSON、原子写）
