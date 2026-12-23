@@ -282,6 +282,11 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
     private DateTime? queueEmptyStartTime; // 任务队列为空的起始时间
 
     /// <summary>
+    /// 正在处理中的页面数：队列空了不等于干完了，最后一个页面可能还在下载/渲染.
+    /// </summary>
+    private int inFlightRequests;
+
+    /// <summary>
     /// 线程池监控任务.
     /// </summary>
     private Task? threadMonitoringTask;
@@ -511,6 +516,7 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
             { "JobId", this.currentJobId ?? string.Empty },
             { "WorkerCount", this.workerTasks.Count },
             { "QueueLength", this.scheduler.QueuedCount },
+            { "InFlight", Volatile.Read(ref this.inFlightRequests) },
             { "ProcessedCount", this.scheduler.ProcessedCount },
         };
         return Task.FromResult(stats);

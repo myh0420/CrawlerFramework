@@ -57,6 +57,26 @@ public class HeadlessOptions
     public bool CaptureApiResponses { get; set; } = true;
 
     /// <summary>
+    /// Gets or sets 无头浏览器兜底的墙钟上限（含首次启动浏览器）。
+    /// </summary>
+    /// <remarks>
+    /// <see cref="NavigationTimeout"/> 只管一次导航，管不住"驱动进程起不来"：实测 Playwright 首次
+    /// <c>CreateAsync/LaunchAsync</c> 卡住时不会抛超时，抓取线程会永久停在这一页上——页面既不入库
+    /// 也不记错误，<c>/statistics</c> 永远是 0。这里给整条浏览器通路一个上限，超时就返回直连结果。
+    /// </remarks>
+    public TimeSpan FallbackTimeout { get; set; } = TimeSpan.FromSeconds(45);
+
+    /// <summary>
+    /// Gets or sets 连续多少次兜底超时后隔离浏览器通路.
+    /// </summary>
+    public int FallbackQuarantineThreshold { get; set; } = 2;
+
+    /// <summary>
+    /// Gets or sets 隔离时长：这段时间内不再尝试浏览器渲染，只保留直连结果.
+    /// </summary>
+    public TimeSpan FallbackQuarantineDuration { get; set; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>
     /// Gets or sets 单页最多保留多少条 API 响应。
     /// </summary>
     public int MaxCapturedResponses { get; set; } = 20;

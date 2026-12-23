@@ -539,16 +539,41 @@ namespace CrawlerFramework.CrawlerDownloader
         /// </remarks>
         private static Stream GetContentStream(HttpResponseMessage response, Stream responseStream)
         {
-            if (response.Content.Headers.ContentEncoding.Contains("gzip"))
+            var encodings = response.Content.Headers.ContentEncoding;
+            if (encodings.Count == 0)
             {
-                return new GZipStream(responseStream, CompressionMode.Decompress);
-            }
-            else if (response.Content.Headers.ContentEncoding.Contains("deflate"))
-            {
-                return new DeflateStream(responseStream, CompressionMode.Decompress);
+                return responseStream;
             }
 
-            return responseStream;
+            // .NET 不保证把 "gzip, br" 拆成两条，所以这里自己按逗号切一遍再倒序遍历
+            var declared = encodings
+                .SelectMany(e => e.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                .Where(e => e.Length > 0 && !string.Equals(e, "identity", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (declared.Count == 0)
+            {
+                return responseStream;
+            }
+
+            // 多段编码按声明顺序"从后往前"套：Content-Encoding: gzip, br 表示先 br 后 gzip
+            var stream = responseStream;
+            for (var i = declared.Count - 1; i >= 0; i--)
+            {
+                var encoding = declared[i];
+                stream = encoding.ToLowerInvariant() switch
+                {
+                    "gzip" or "x-gzip" => new GZipStream(stream, CompressionMode.Decompress, leaveOpen: true),
+                    "deflate" => new DeflateStream(stream, CompressionMode.Decompress, leaveOpen: true),
+                    "br" => new BrotliStream(stream, CompressionMode.Decompress, leaveOpen: true),
+                    _ => throw new DownloadException(
+                        response.RequestMessage?.RequestUri?.ToString() ?? string.Empty,
+                        $"服务端返回了不支持的 Content-Encoding: {encoding}；当前只解 gzip / deflate / br。"
+                        + "按原始字节入库会把页面存成乱码，所以这里显式失败（必要时把要被信任的编码补进 GetContentStream）。",
+                        (int)response.StatusCode),
+                };
+            }
+
+            return stream;
         }
 
         /// <summary>
@@ -1002,11 +1027,11 @@ namespace CrawlerFramework.CrawlerDownloader
                 message.Headers.Add("Upgrade-Insecure-Requests", "1");
             }
 
-            // 服务端压缩：下载器已按 Content-Encoding 手动解压，但不声明就不会触发，真实站点按未压缩传输。
+            // 服务端压缩：下载器已按 Content-Encoding 手动解压（gzip / deflate / br），不声明就不会触发。
             // Range 续传的二进制不能带——压缩流切不出可拼接的字节段，续传语义会失效。
             if (message.Headers.Range == null && !message.Headers.Contains("Accept-Encoding"))
             {
-                message.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, deflate");
+                message.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, deflate, br");
             }
 
             return message;
@@ -1029,6 +1054,16 @@ namespace CrawlerFramework.CrawlerDownloader
             var mediaType = response.Content.Headers.ContentType?.MediaType ?? string.Empty;
             var isTextual = ContentBlobStore.IsTextual(mediaType);
             var maxFileBytes = this.MaxFileBytes > 0 ? this.MaxFileBytes : long.MaxValue;
+
+            // 压缩方式记一行：文本被存成乱码时，第一现场就是这里（曾出现"Content-Encoding 未覆盖 → 压缩流当正文入库"）
+            var encodings = response.Content.Headers.ContentEncoding;
+            if (encodings.Count > 0)
+            {
+                this.logger.LogDebug(
+                    "Response {Url} declared Content-Encoding: {Encodings}",
+                    request.Url,
+                    string.Join(", ", encodings));
+            }
 
             // 二进制：服务端报了 Content-Length 且超过单文件上限，就地失败，不必先下几十兆再丢。
             // 文本类不走这条路——它的策略是截断（IsTruncated），不是拒收。

@@ -39,6 +39,16 @@ public class HeadlessFallbackDownloader : IDownloader
     private readonly int minContentLength;
 
     /// <summary>
+    /// 连续超时次数；成功一次即归零.
+    /// </summary>
+    private int consecutiveTimeouts;
+
+    /// <summary>
+    /// 隔离截止时间；此前不再调用浏览器兜底.
+    /// </summary>
+    private DateTimeOffset quarantinedUntil = DateTimeOffset.MinValue;
+
+    /// <summary>
     /// 初始化 <see cref="HeadlessFallbackDownloader"/> 类的新实例。
     /// </summary>
     /// <param name="primary">主下载器，负责常规直连抓取。</param>
@@ -56,6 +66,21 @@ public class HeadlessFallbackDownloader : IDownloader
         this.logger = logger ?? NullLogger<HeadlessFallbackDownloader>.Instance;
         this.minContentLength = minContentLength;
     }
+
+    /// <summary>
+    /// Gets or sets 浏览器兜底的墙钟上限（含首次启动浏览器）；为零或负表示用兜底下载器自己的 Timeout.
+    /// </summary>
+    public TimeSpan FallbackTimeout { get; set; }
+
+    /// <summary>
+    /// Gets or sets 连续超时多少次后隔离浏览器通路.
+    /// </summary>
+    public int QuarantineThreshold { get; set; } = 2;
+
+    /// <summary>
+    /// Gets or sets 隔离时长.
+    /// </summary>
+    public TimeSpan QuarantineDuration { get; set; } = TimeSpan.FromMinutes(5);
 
     /// <summary>
     /// 并发请求数，交由主下载器决定。
@@ -116,14 +141,21 @@ public class HeadlessFallbackDownloader : IDownloader
             httpResult?.Content?.Length ?? 0,
             request.Url);
 
+        // 浏览器通路被隔离时跳过调用，直接落到下面"兜底失败"的处理：坏掉的浏览器
+        // 不该让每一页都白等一个超时，但内容仍要按"判定需要渲染却没渲染出来"记账
         DownloadResult? rendered = null;
-        try
+        var now = DateTimeOffset.UtcNow;
+        if (now < this.quarantinedUntil)
         {
-            rendered = await this.fallback.DownloadAsync(request);
+            this.logger.LogWarning(
+                "Headless fallback quarantined for another {Remaining}s ({TimeoutCount} consecutive timeouts): {Url}",
+                (int)Math.Ceiling((this.quarantinedUntil - now).TotalSeconds),
+                this.consecutiveTimeouts,
+                request.Url);
         }
-        catch (Exception ex)
+        else
         {
-            this.logger.LogWarning(ex, "Headless fallback threw, returning original HTTP result: {Url}", request.Url);
+            rendered = await this.RenderWithDeadlineAsync(request);
         }
 
         if (rendered != null && rendered.IsSuccess && !string.IsNullOrWhiteSpace(rendered.Content))
@@ -177,6 +209,109 @@ public class HeadlessFallbackDownloader : IDownloader
             IsSuccess = false,
             ErrorMessage = "headless fallback returned no result",
         };
+    }
+
+    /// <summary>
+    /// 在墙钟上限内跑一次浏览器渲染；超时返回 null，并把浏览器通路按阈值隔离.
+    /// </summary>
+    /// <param name="request">爬取请求.</param>
+    /// <returns>渲染结果；超时或抛异常时为 null.</returns>
+    private async Task<DownloadResult?> RenderWithDeadlineAsync(CrawlRequest request)
+    {
+        var timeout = this.FallbackTimeout > TimeSpan.Zero ? this.FallbackTimeout : this.fallback.Timeout;
+        if (timeout <= TimeSpan.Zero)
+        {
+            timeout = TimeSpan.FromSeconds(45);
+        }
+
+        var outerToken = request.CancellationToken;
+        var startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        // 刻意不用 using：超时后浏览器任务可能还在跑并持有这个令牌，
+        // 立刻 Dispose 会让它拿到 ObjectDisposedException；只在"确实已经结束"时释放
+        var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(outerToken ?? CancellationToken.None);
+        var settled = false;
+
+        // 把"到点就取消"的令牌交给兜底下载器：Playwright 的等待与信号量都能被它叫停。
+        // 只靠调用方 WaitAsync 超时的话，浏览器任务仍挂在后台占着页面并发名额。
+        request.CancellationToken = timeoutCts.Token;
+        timeoutCts.CancelAfter(timeout);
+
+        try
+        {
+            var rendered = await this.fallback.DownloadAsync(request)
+                .WaitAsync(timeout, outerToken ?? CancellationToken.None);
+
+            settled = true;
+
+            // 拿到结果（哪怕结果是失败）就说明通路是活的，清零计数
+            this.consecutiveTimeouts = 0;
+            return rendered;
+        }
+        catch (TimeoutException)
+        {
+            settled = true;
+            this.OnFallbackTimeout(request.Url, timeout, startedAt);
+            return null;
+        }
+        catch (OperationCanceledException) when (!(outerToken?.IsCancellationRequested ?? false))
+        {
+            settled = true;
+
+            // 兜底下载器把我们的取消令牌转成了 OCE（Playwright 常见表现），同样按超时记账
+            this.OnFallbackTimeout(request.Url, timeout, startedAt);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            settled = true;
+            this.logger.LogWarning(ex, "Headless fallback threw, returning original HTTP result: {Url}", request.Url);
+            return null;
+        }
+        finally
+        {
+            request.CancellationToken = outerToken;
+
+            if (settled)
+            {
+                timeoutCts.Dispose();
+            }
+            else
+            {
+                // 任务还在后台：先叫停，再交给 GC（不能 Dispose 掉它正在等的令牌）
+                timeoutCts.Cancel();
+            }
+        }
+    }
+
+    /// <summary>
+    /// 记录一次兜底超时，达到阈值就把浏览器通路隔离一段时间.
+    /// </summary>
+    /// <param name="url">超时的 URL.</param>
+    /// <param name="timeout">本次使用的上限.</param>
+    /// <param name="startedAt">开始时刻（Stopwatch 时间戳）.</param>
+    private void OnFallbackTimeout(string url, TimeSpan timeout, long startedAt)
+    {
+        var elapsedMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
+        this.consecutiveTimeouts++;
+
+        this.logger.LogWarning(
+            "Headless fallback timed out after {Elapsed}ms (limit {Limit}s, consecutive: {Count}). URL is kept with its HTTP result: {Url}",
+            elapsedMs,
+            (int)timeout.TotalSeconds,
+            this.consecutiveTimeouts,
+            url);
+
+        if (this.QuarantineThreshold > 0 && this.consecutiveTimeouts >= this.QuarantineThreshold)
+        {
+            this.quarantinedUntil = DateTimeOffset.UtcNow + this.QuarantineDuration;
+            this.logger.LogError(
+                "Headless browser lane quarantined for {Minutes} min after {Count} consecutive timeouts. "
+                + "Pages will keep their HTTP result (and be counted as shell-only) until it expires; "
+                + "check playwright install chromium / PLAYWRIGHT_BROWSERS_PATH.",
+                (int)this.QuarantineDuration.TotalMinutes,
+                this.consecutiveTimeouts);
+        }
     }
 
     /// <summary>

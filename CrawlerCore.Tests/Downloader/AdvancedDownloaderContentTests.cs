@@ -69,6 +69,52 @@ public sealed class AdvancedDownloaderContentTests : IDisposable
     }
 
     [Fact]
+    public async Task TextResponse_BrotliEncoded_DecodedInsteadOfStoredAsGarbage()
+    {
+        // 回归：真实站点（example.com 经中间层）会无视协商直接回 Content-Encoding: br，
+        // 以前只认 gzip/deflate → 压缩流被当正文存成二进制乱码（334 字节 / 312 字符）。
+        var body = Encoding.UTF8.GetBytes("<html><body>" + new string('r', 4000) + "</body></html>");
+        await using var server = new MiniHttpServer(body, "text/html") { Brotli = true };
+        var downloader = this.CreateDownloader();
+
+        var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+
+        Assert.True(result.IsSuccess);
+        Assert.Contains("rrrrr", result.Content);
+        Assert.DoesNotContain('\u0013', result.Content);
+        Assert.Equal(body.Length, result.ContentLength);
+    }
+
+    [Fact]
+    public async Task TextResponse_MultipleContentEncodings_UnwrappedInReverseOrder()
+    {
+        var body = Encoding.UTF8.GetBytes("<html><body>" + new string('m', 4000) + "</body></html>");
+        await using var server = new MiniHttpServer(body, "text/html") { GzipOverBrotli = true };
+        var downloader = this.CreateDownloader();
+
+        var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+
+        Assert.True(result.IsSuccess);
+        Assert.Contains("mmmmm", result.Content);
+        Assert.Equal(body.Length, result.ContentLength);
+    }
+
+    [Fact]
+    public async Task TextResponse_UnsupportedEncoding_FailsLoudlyInsteadOfStoringGarbage()
+    {
+        // zstd 这类当前不支持的编码：必须显式失败（错误信息里带编码名），不能静默入库成乱码
+        var body = Encoding.UTF8.GetBytes("<html><body>zstd body</body></html>");
+        await using var server = new MiniHttpServer(body, "text/html") { ForcedContentEncoding = "zstd" };
+        var downloader = this.CreateDownloader();
+
+        var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url });
+
+        Assert.False(result.IsSuccess);
+        Assert.Contains("zstd", result.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.True(string.IsNullOrEmpty(result.Content));
+    }
+
+    [Fact]
     public async Task TextResponse_OverInlineLimit_SpillsToBlobAndKeepsContent()
     {
         var body = Encoding.UTF8.GetBytes("<html><body>" + new string('b', 5000) + "</body></html>");
@@ -388,6 +434,21 @@ internal sealed class MiniHttpServer : IAsyncDisposable
     /// </summary>
     public bool Gzip { get; set; }
 
+    /// <summary>
+    /// Gets or sets a value indicating whether 响应体用 brotli 压缩并带 Content-Encoding: br.
+    /// </summary>
+    public bool Brotli { get; set; }
+
+    /// <summary>
+    /// Gets or sets 先 brotli 再 gzip（对应 Content-Encoding: gzip, br 的多段编码）.
+    /// </summary>
+    public bool GzipOverBrotli { get; set; }
+
+    /// <summary>
+    /// Gets or sets 强行声明一个下载器不负责解的编码，正文原样发出——用来盯住"解不了就报错，而不是把压缩流当正文存".
+    /// </summary>
+    public string? ForcedContentEncoding { get; set; }
+
     public IReadOnlyList<string> Requests
     {
         get
@@ -459,7 +520,27 @@ internal sealed class MiniHttpServer : IAsyncDisposable
 
                 if (this.Gzip)
                 {
-                    await WriteGzipAsync(stream, this.body, this.contentType);
+                    await WriteEncodedAsync(stream, Compress(this.body, "gzip"), "gzip", this.contentType);
+                    return;
+                }
+
+                if (this.Brotli)
+                {
+                    await WriteEncodedAsync(stream, Compress(this.body, "br"), "br", this.contentType);
+                    return;
+                }
+
+                if (this.GzipOverBrotli)
+                {
+                    // 服务端语义：先 gzip 压一次，再 br 压一次 → 声明顺序 "gzip, br"，解码必须从后往前
+                    var payload = Compress(Compress(this.body, "gzip"), "br");
+                    await WriteEncodedAsync(stream, payload, "gzip, br", this.contentType);
+                    return;
+                }
+
+                if (this.ForcedContentEncoding != null)
+                {
+                    await WriteEncodedAsync(stream, this.body, this.ForcedContentEncoding, this.contentType);
                     return;
                 }
 
@@ -538,23 +619,33 @@ internal sealed class MiniHttpServer : IAsyncDisposable
         }
     }
 
-    private static async Task WriteGzipAsync(NetworkStream stream, byte[] body, string contentType)
+    private static byte[] Compress(byte[] body, string encoding)
     {
         using var buffer = new MemoryStream();
-        await using (var gzip = new System.IO.Compression.GZipStream(buffer, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+        using (Stream compressor = encoding switch
         {
-            await gzip.WriteAsync(body);
+            "gzip" => new System.IO.Compression.GZipStream(buffer, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true),
+            "br" => new System.IO.Compression.BrotliStream(buffer, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true),
+            "deflate" => new System.IO.Compression.DeflateStream(buffer, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true),
+            _ => throw new ArgumentOutOfRangeException(nameof(encoding)),
+        })
+        {
+            compressor.Write(body);
         }
 
-        var compressed = buffer.ToArray();
+        return buffer.ToArray();
+    }
+
+    private static async Task WriteEncodedAsync(NetworkStream stream, byte[] payload, string contentEncoding, string contentType)
+    {
         var header = new StringBuilder();
         header.Append("HTTP/1.1 200 OK\r\n");
         header.Append($"Content-Type: {contentType}\r\n");
-        header.Append("Content-Encoding: gzip\r\n");
-        header.Append($"Content-Length: {compressed.Length}\r\n");
+        header.Append($"Content-Encoding: {contentEncoding}\r\n");
+        header.Append($"Content-Length: {payload.Length}\r\n");
         header.Append("Connection: close\r\n\r\n");
         await stream.WriteAsync(Encoding.ASCII.GetBytes(header.ToString()));
-        await stream.WriteAsync(compressed);
+        await stream.WriteAsync(payload);
         await stream.FlushAsync();
     }
 

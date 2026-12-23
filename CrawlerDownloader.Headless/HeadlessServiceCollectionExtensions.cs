@@ -42,10 +42,20 @@ public static class HeadlessServiceCollectionExtensions
             provider.GetService<ILogger<HeadlessDownloader>>(),
             provider.GetRequiredService<HeadlessOptions>()));
 
-        services.AddSingleton<IDownloader>(provider => new HeadlessFallbackDownloader(
-            primaryFactory(provider),
-            provider.GetRequiredService<HeadlessDownloader>(),
-            provider.GetService<ILogger<HeadlessFallbackDownloader>>()));
+        services.AddSingleton<IDownloader>(provider =>
+        {
+            var decorated = new HeadlessFallbackDownloader(
+                primaryFactory(provider),
+                provider.GetRequiredService<HeadlessDownloader>(),
+                provider.GetService<ILogger<HeadlessFallbackDownloader>>())
+            {
+                FallbackTimeout = options.FallbackTimeout,
+                QuarantineThreshold = options.FallbackQuarantineThreshold,
+                QuarantineDuration = options.FallbackQuarantineDuration,
+            };
+
+            return decorated;
+        });
 
         return services;
     }

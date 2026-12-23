@@ -301,6 +301,16 @@ internal class Program
                     options.CaptureApiResponses = !bool.TryParse(headless["captureApiResponses"], out var capture) || capture;
                     options.MaxCapturedResponses = int.TryParse(headless["maxCapturedResponses"], out var maxResponses) ? maxResponses : 20;
                     options.MaxCapturedResponseChars = int.TryParse(headless["maxCapturedResponseChars"], out var maxChars) ? maxChars : 32768;
+
+                    // 墙钟上限可调：浏览器卡死时靠它把控制权交回抓取线程，
+                    // 别让一个 hung 的驱动把 worker 永久占住（页面既不入库也不记错）
+                    options.FallbackTimeout = int.TryParse(headless["fallbackTimeoutSeconds"], out var fallbackTimeout) && fallbackTimeout > 0
+                        ? TimeSpan.FromSeconds(fallbackTimeout)
+                        : TimeSpan.FromSeconds(45);
+                    options.FallbackQuarantineThreshold = int.TryParse(headless["fallbackQuarantineThreshold"], out var threshold) ? threshold : 2;
+                    options.FallbackQuarantineDuration = int.TryParse(headless["fallbackQuarantineSeconds"], out var quarantineSeconds) && quarantineSeconds > 0
+                        ? TimeSpan.FromSeconds(quarantineSeconds)
+                        : TimeSpan.FromMinutes(5);
                 });
             }
 

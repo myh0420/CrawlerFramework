@@ -109,7 +109,15 @@ public partial class CrawlerEngine
                 request.CancellationToken = cancellationToken;
 
                 // 处理请求
-                await this.ProcessRequestAsync(request, cancellationToken);
+                Interlocked.Increment(ref this.inFlightRequests);
+                try
+                {
+                    await this.ProcessRequestAsync(request, cancellationToken);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref this.inFlightRequests);
+                }
             }
         }
         catch (OperationCanceledException)
@@ -1023,7 +1031,11 @@ public partial class CrawlerEngine
                 // 自动停止逻辑
                 if (this.enableAutoStop)
                 {
-                    if (queueLength == 0)
+                    // "队列空"要连同"在途页面"一起看：最后一个页面往往已经在下载/渲染，
+                    // 队列这时必然为空，单看队列会把 autoStopTimeout 一到就停机、
+                    // 把还在渲染的整页连同 headless 兜底一起取消（实测 example.com 就这样被截成壳页）。
+                    int inFlight = Volatile.Read(ref this.inFlightRequests);
+                    if (queueLength == 0 && inFlight == 0)
                     {
                         // 任务队列为空，记录起始时间
                         if (this.queueEmptyStartTime == null)
@@ -1053,11 +1065,20 @@ public partial class CrawlerEngine
                     }
                     else
                     {
-                        // 任务队列不为空，重置计时器
+                        // 队列不为空，或有页面还在处理：自动停止计时器归零
                         if (this.queueEmptyStartTime != null)
                         {
                             this.queueEmptyStartTime = null;
-                            this.logger.LogInformation("Task queue is no longer empty. Auto-stop timer reset.");
+                            if (inFlight > 0)
+                            {
+                                this.logger.LogInformation(
+                                    "Task queue is empty but {InFlight} request(s) still in flight. Auto-stop timer reset.",
+                                    inFlight);
+                            }
+                            else
+                            {
+                                this.logger.LogInformation("Task queue is no longer empty. Auto-stop timer reset.");
+                            }
                         }
                     }
                 }

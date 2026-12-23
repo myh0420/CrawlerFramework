@@ -366,8 +366,135 @@ public class HeadlessFallbackDownloaderTests
     }
 
     [Fact]
-    public async Task Lifecycle_InitializesPrimaryAndShutdownsBoth()
+    public async Task DownloadAsync_FallbackHangs_TimesOutAndKeepsHttpResult()
     {
+        var primary = new Mock<IDownloader>();
+        var fallback = new Mock<IDownloader>();
+
+        // 直连只拿到 312 字符的静态小页（实测 example.com 就是这个量级），判定为壳页面
+        primary.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult { Url = "https://example.com/", IsSuccess = true, Content = "<html><body>hi</body></html>", StatusCode = 200 });
+
+        // 浏览器通路卡死：任务永不完成（复现 Playwright 首次启动时 CreateAsync/LaunchAsync 不返回）
+        fallback.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .Returns(new TaskCompletionSource<DownloadResult>().Task);
+
+        var decorator = new HeadlessFallbackDownloader(primary.Object, fallback.Object)
+        {
+            FallbackTimeout = TimeSpan.FromMilliseconds(200),
+            QuarantineThreshold = 100,
+        };
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var result = await decorator.DownloadAsync(CreateRequest());
+        stopwatch.Stop();
+
+        Assert.Equal(200, result.StatusCode);
+        Assert.Equal("<html><body>hi</body></html>", result.Content);
+        Assert.Equal(CrawlerFramework.CrawlerEntity.Enums.ContentQuality.ShellOnly, result.ContentQuality);
+
+        // 关键：不能把抓取线程永久留在浏览器上
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5), $"耗时 {stopwatch.Elapsed} 超过上限");
+    }
+
+    [Fact]
+    public async Task DownloadAsync_ConsecutiveTimeouts_QuarantinesFallback()
+    {
+        var primary = new Mock<IDownloader>();
+        var fallback = new Mock<IDownloader>();
+
+        primary.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult { Url = "https://example.com/dynamic", IsSuccess = true, Content = "<html></html>", StatusCode = 200 });
+
+        fallback.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .Returns(new TaskCompletionSource<DownloadResult>().Task);
+
+        var decorator = new HeadlessFallbackDownloader(primary.Object, fallback.Object)
+        {
+            FallbackTimeout = TimeSpan.FromMilliseconds(100),
+            QuarantineThreshold = 2,
+            QuarantineDuration = TimeSpan.FromMinutes(5),
+        };
+
+        await decorator.DownloadAsync(CreateRequest());
+        await decorator.DownloadAsync(CreateRequest());
+
+        // 第三次不该再进浏览器：坏掉的通路不能每页都白等一个超时
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var third = await decorator.DownloadAsync(CreateRequest());
+        stopwatch.Stop();
+
+        fallback.Verify(d => d.DownloadAsync(It.IsAny<CrawlRequest>()), Times.Exactly(2));
+        Assert.Equal("<html></html>", third.Content);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromMilliseconds(500), "隔离期间应立刻返回");
+    }
+
+    [Fact]
+    public async Task DownloadAsync_QuarantineExpired_TriesFallbackAgain()
+    {
+        var primary = new Mock<IDownloader>();
+        var fallback = new Mock<IDownloader>();
+
+        primary.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult { Url = "https://example.com/dynamic", IsSuccess = true, Content = "<html></html>", StatusCode = 200 });
+
+        fallback.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .Returns(new TaskCompletionSource<DownloadResult>().Task);
+
+        var decorator = new HeadlessFallbackDownloader(primary.Object, fallback.Object)
+        {
+            FallbackTimeout = TimeSpan.FromMilliseconds(100),
+            QuarantineThreshold = 2,
+            QuarantineDuration = TimeSpan.Zero,
+        };
+
+        await decorator.DownloadAsync(CreateRequest());
+        await decorator.DownloadAsync(CreateRequest());
+        await decorator.DownloadAsync(CreateRequest());
+
+        fallback.Verify(d => d.DownloadAsync(It.IsAny<CrawlRequest>()), Times.Exactly(3));
+    }
+
+    [Fact]
+    public async Task DownloadAsync_TimeoutThenSuccess_ResetsCounter()
+    {
+        var primary = new Mock<IDownloader>();
+        var fallback = new Mock<IDownloader>();
+
+        primary.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult { Url = "https://example.com/dynamic", IsSuccess = true, Content = "<html></html>", StatusCode = 200 });
+
+        var calls = 0;
+        fallback.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .Returns(() =>
+            {
+                calls++;
+
+                // 第 1、3 次卡死，第 2 次成功：带"成功即清零"的话第 3 次之后还不该隔离
+                return calls == 2
+                    ? Task.FromResult(new DownloadResult { IsSuccess = true, StatusCode = 200, Content = "<html><body>rendered</body></html>" })
+                    : new TaskCompletionSource<DownloadResult>().Task;
+            });
+
+        var decorator = new HeadlessFallbackDownloader(primary.Object, fallback.Object)
+        {
+            FallbackTimeout = TimeSpan.FromMilliseconds(100),
+            QuarantineThreshold = 2,
+            QuarantineDuration = TimeSpan.FromMinutes(5),
+        };
+
+        await decorator.DownloadAsync(CreateRequest());
+        await decorator.DownloadAsync(CreateRequest());
+        await decorator.DownloadAsync(CreateRequest());
+        await decorator.DownloadAsync(CreateRequest());
+
+        // 4 次里第 2 次成功清零，第 3、4 次才是"连续两次"：第 4 次照常进浏览器、结束后才隔离，
+        // 所以真正进入浏览器的是 4 次；若没清零，第 3 次就该被隔离、只会有 3 次
+        fallback.Verify(d => d.DownloadAsync(It.IsAny<CrawlRequest>()), Times.Exactly(4));
+    }
+
+    [Fact]
+    public async Task Lifecycle_InitializesPrimaryAndShutdownsBoth()    {
         var primary = new Mock<IDownloader>();
         var fallback = new Mock<IDownloader>();
 

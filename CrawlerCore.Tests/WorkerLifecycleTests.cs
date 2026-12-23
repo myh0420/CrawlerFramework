@@ -76,4 +76,76 @@ public class WorkerLifecycleTests
 
         await engine.DisposeAsync();
     }
+
+    [Fact]
+    public async Task AutoStop_DoesNotFireWhileLastPageIsStillInFlight()
+    {
+        // 队列空 ≠ 干完了：只抓一个页面时，出队那一刻队列就空了，
+        // 而这一页可能还在下载/渲染。以前 auto-stop 只看队列，超时一到就停机，
+        // 在途页面连同 headless 兜底一起被取消（实测把 example.com 截成壳页）。
+        var scheduler = new Mock<IScheduler>();
+        var request = new CrawlRequest { Url = "https://example.com/" };
+        scheduler.SetupSequence(s => s.GetNextAsync())
+            .ReturnsAsync(request)
+            .ReturnsAsync((CrawlRequest?)null);
+        scheduler.Setup(s => s.QueuedCount).Returns(0);
+
+        var downloader = new Mock<IDownloader>();
+        downloader
+            .Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .Returns(async () =>
+            {
+                // 模拟"页面还在渲染"：比 autoStopTimeout 长得多，跨过两个监控周期（5s / 10s）
+                await Task.Delay(TimeSpan.FromSeconds(30));
+                return new DownloadResult { Url = request.Url, IsSuccess = true, Content = "<html><body>x</body></html>" };
+            });
+
+        var engine = new CrawlerEngine(
+            scheduler.Object,
+            downloader.Object,
+            new Mock<IParser>().Object,
+            new Mock<IStorageProvider>().Object,
+            new Mock<ILogger<CrawlerEngine>>().Object,
+            enableAutoStop: true,
+            autoStopTimeout: TimeSpan.FromMilliseconds(200));
+
+        await engine.StartAsync(1);
+
+        // 老逻辑会在第二个监控周期（约 10s）判定"空队列超时"并停机
+        await Task.Delay(TimeSpan.FromSeconds(11));
+
+        Assert.True(engine.IsRunning);
+
+        var stats = await engine.GetStatisticsAsync();
+        Assert.Equal(1, Convert.ToInt32(stats["InFlight"]));
+
+        await engine.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task AutoStop_StillFiresWhenNothingIsInFlight()
+    {
+        // 对照：真的没活干时，自动停止必须照旧触发，不能因为新加的 in-flight 判断卡死
+        var scheduler = new Mock<IScheduler>();
+        scheduler.Setup(s => s.GetNextAsync()).ReturnsAsync((CrawlRequest?)null);
+        scheduler.Setup(s => s.QueuedCount).Returns(0);
+
+        var engine = new CrawlerEngine(
+            scheduler.Object,
+            new Mock<IDownloader>().Object,
+            new Mock<IParser>().Object,
+            new Mock<IStorageProvider>().Object,
+            new Mock<ILogger<CrawlerEngine>>().Object,
+            enableAutoStop: true,
+            autoStopTimeout: TimeSpan.FromMilliseconds(200));
+
+        await engine.StartAsync(1);
+
+        // 第一个周期（5s）起计时、第二个周期（10s）判定超时
+        await Task.Delay(TimeSpan.FromSeconds(11));
+
+        Assert.False(engine.IsRunning);
+
+        await engine.DisposeAsync();
+    }
 }
