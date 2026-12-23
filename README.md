@@ -308,9 +308,12 @@ await crawler.StartAsync(config);
 "Basic": {
   "maxConcurrentTasks": 10,
   "perDomainMaxConcurrency": 2,
-  "requestDelay": "00:00:00.5000000"
+  "requestDelay": "00:00:00.5000000",
+  "conditionalRequests": true
 }
 ```
+
+`Basic.conditionalRequests`（默认 `true`）＝ 重抓时先问服务端"变了吗"，304 就跳过整条链路，见 7.11。
 
 两个值都支持配置热更新：`crawlerConfig` 文件变更后，下一次出队即按新值执行。
 
@@ -1371,6 +1374,46 @@ Invoke-RestMethod 'http://127.0.0.1:5391/api/Monitor/diagnostics/thin?top=20'
 长度按**非空白字符**计（满页缩进不能把短页面撑过阈值）；阈值 `0` 或读不到配置 = **不判**（刻意不给 100 的默认兜底，免得所有站点突然开始刷标记）；命中只打 Debug 日志。`POST /api/Monitor/diagnostics/thin/reset`（仅回环）改完阈值后清零重测。
 
 > **边界**：① 只在解析成功后判，下载失败或不经高级解析器的内容类型不记；② 只统计"短于阈值"，不统计长正文分布（回答不了"这个站平均多长"）；③ 内存态、重启归零，每域名上限 200；④ 诊断只帮忙定位，**不改阈值、不做按站点覆盖**。
+
+### 7.11 条件请求：304 让"没变"不再重下载
+
+定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。
+
+现在重抓会先问服务端：
+
+```json
+"Basic": {
+  "conditionalRequests": true
+}
+```
+
+前提是**上次抓成功了，并且存下了校验器**（`ETag` 或 `Last-Modified`）。命中时服务端回 `304 Not Modified`，这条 URL 就只做三件事：刷新"最后确认时间"、计数、结束出队；**不下载正文、不解析、不重写内容文件**。
+
+```powershell
+# 每轮的确认次数在统计快照里（文件后端：<fileSystemPath>/metadata/statistics.json）
+(Get-Content .\crawler_data\metadata\statistics.json -Raw | ConvertFrom-Json).NotModifiedCount
+```
+
+**为什么 304 必须单独接住**：`HttpResponseMessage.IsSuccessStatusCode` 对 304 返回 **false**（它属于 3xx）。不单独判断就会被当成下载失败，重试策略看到的是"服务端给了个 3xx"，重试三轮后把这条 URL 判成永久失败。实测一个"永远回 304"的站点在修前打了 **10 次**请求并以 `URL failed permanently after 3 retries` 收场，修后 **1 次**、成功跳过。
+
+**什么情况下不发条件头**（比"能发"更重要）——上一次满足任一条件就退化为全量抓：
+
+1. 上次没成功（失败页要重抓）；
+2. 上次状态码不在 2xx；
+3. 上次内容被截断（`maxContentBytes` 上限）：只存了前半段的页一旦被 304 锁住，永远没有补全机会；
+4. 上次正文被判为"壳"（`ContentQuality.ShellOnly`）：这种页正是最需要重抓渲染的；
+5. 上次没拿到任何校验器。
+
+**请求头优先级**：调用方 `CrawlRequest.AdditionalHeaders` > 下载器内置默认值。挂上 `AdditionalHeaders` 的头会先 `Remove` 再写入，不会出现 `Accept-Encoding: gzip, gzip` 这种多值。三个头不允许覆盖：
+
+| 头 | 为什么 |
+|---|---|
+| `Range` / `If-Range` | 续传语义。覆盖会把"从断点追加"变成"从偏移 0 追加"，拼出来的文件看着完整、内容错位 |
+| `Host` | 连 A 报到 B，等于让服务端把请求路由到另一个虚拟主机——"看着通、其实打错站" |
+
+被忽略时记 `Warning`（不静默），其他头照常发出。
+
+> **边界**：① 默认开，但只在上述五个前提都满足时才发，首次抓站与失败页不受影响；② 304 的页在 `SuccessCount` 里，`NotModifiedCount` 是它的**子集**——想知道"这轮真正抓到多少新内容"用 `success - notModified`；③ 304 不触发 `OnCrawlCompleted`（那事件代表"抓到了一页内容"，混进 304 会让按事件数统计的消费方虚高）；④ 只存了"最后确认时间"（`ProcessedAt`），内容本身是哪一轮抓的没有单独字段——想看"内容版本时间"只能看内容文件的 mtime；⑤ 只在 `GET` 上发条件头，`POST/PUT` 语义不同；⑥ 调用方显式设置了 `If-None-Match`/`If-Modified-Since` 时引擎不覆盖（自定义增量场景）。
 
 ## 8. Web监控界面
 

@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 644 个测试
+    ├── CrawlerCore.Tests                     # 651 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -785,3 +785,18 @@ CrawlerMonitor
      修后正向（白名单改 127.0.0.1:5413）: success=1 fetched=1，5413 收到 GET /list（功能未被过度收紧）
    - 边界: 只写 host 仍是任意端口（兼容旧配置）；通配条目不带端口=该域名所有子域所有端口（OR 语义，有单测钉住）；IPv6 字面量不支持；不设"只允许 80/443"策略
    - 计数: 单测 623 → 644（+21）
+53. **条件请求：304 让"没变"不再重下载**
+   - 问题: 定时重抓整站时绝大多数页没变，却每轮重下全文、重解析、重写内容文件（字节/CPU/磁盘写三笔全付）；`CrawlRequest.AdditionalHeaders` 全仓零使用（只有 span 遍历打标签），`GetUrlStateAsync`/`SaveUrlStateAsync` 在引擎层零调用点（每页写状态小文件却从不回读）
+   - 数据模型: UrlState 增 ETag / LastModified / IsTruncated；DownloadResult 增 NotModified（标注 304 时 IsSuccess=true）；CrawlStatistics 增 NotModifiedCount（SuccessCount 的子集，不改 SuccessCount 公式）；CrawlConfiguration 增 ConditionalRequests（默认 true）
+   - 校验器提取: FileSystemStorage.CreateUrlState 用 GetHeader（大小写不敏感）取 ETag/Last-Modified，原样保留 W/ 前缀
+   - 304 必须前置: AdvancedDownloader 在 !IsSuccessStatusCode **之前**判断 HttpStatusCode.NotModified（IsSuccessStatusCode 对 304 返回 false，属 3xx）；否则被当成下载失败重试三轮后判永久失败
+   - 引擎接线: ApplyConditionalHeadersAsync 在下载前注入 If-None-Match / If-Modified-Since（仅 GET；调用方已设则不覆盖）；HandleNotModifiedAsync 只刷 ProcessedAt、计数、scheduler.CompleteAsync —— 不解析、不重写内容文件、不触发 OnCrawlCompleted
+   - 请求头优先级: 调用方 AdditionalHeaders > 下载器内置默认值；先 Remove 再 TryAddWithoutValidation（避免 gzip/identity 拼成多值）；Range/If-Range/Host 三个头不可覆盖，被拒记 Warning
+   - 响应头缺漏: DownloadResult.Headers 原来只取 response.Headers，而 Last-Modified 挂在 response.Content.Headers → E2E 第一轮 UrlState 里 LastModified 为空；改为 CollectResponseHeaders 合并两处
+   - 实测（假站 TcpListener 5396，200 回 ETag "v1"+Last-Modified，带 If-None-Match 回 304；两轮=两个独立进程+同一 data 目录）:
+     修前: 15:30:54 inm= / 15:31:10 inm=（第二轮仍无条件头），内容文件 9255B→9254B 被重写
+     修后: 15:42:29 inm= / 15:44:35 inm="v1"，日志 "Not modified (304) … 本轮累计 1 页"，内容文件 mtime 未变
+     修后 UrlState: ETag="v1" LastModified="Tue, 01 Dec 2026 08:00:00 GMT"
+   - 实测二（假站 5398 无条件回 304）: 修前 10 次请求 + "URL failed permanently after 3 retries, reason: HTTP 304"；修后 1 次请求 + Not modified 日志，无错误
+   - 边界: 默认开但只在"上次成功+2xx+未截断+正文不是壳+有校验器"时发；304 算在 SuccessCount 内（NotModifiedCount 是子集，新内容量用 success-notModified）；不触发 OnCrawlCompleted；只存最后确认时间（内容版本时间只能看文件 mtime）；仅在 GET 上发；壳页/截断页不发（否则永久锁在半份内容上）
+   - 计数: 单测 644 → 651（+7：304 成功无正文/条件头真上线/受保护头被忽略/Accept-Encoding 替换非追加/Last-Modified 不丢/W 前缀原样/截断页打标）
