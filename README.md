@@ -509,8 +509,8 @@ public CrawlerEngine(
 - `robotsTxtParser`: Robots.txt解析器，用于遵守网站的爬取规则（可选）
 - `metrics`: 指标服务，用于收集和报告爬取性能数据（可选）
 - `pluginLoader`: 插件加载器，用于加载和管理爬虫插件（可选）
-- `enableAutoStop`: 是否启用自动停止功能，当任务队列为空时自动停止（默认：true）
-- `autoStopTimeout`: 自动停止超时时间，当任务队列为空超过此时间时自动停止（默认：30秒）
+- `enableAutoStop`: 是否启用自动停止功能（默认：true）
+- `autoStopTimeout`: 空闲多久自动停止（默认：30秒）。**空闲 = 队列为空且没有在途页面**：还在下载/渲染的那一页不算空闲，否则最后一个页面会被自己的停机逻辑取消
 
 #### 核心方法
 
@@ -990,6 +990,14 @@ public class CustomDownloader : IDownloader
 }
 ```
 
+#### 响应体编码：只解 gzip / deflate / br，解不了就显式报错
+
+内置 `AdvancedDownloader` 会声明 `Accept-Encoding: gzip, deflate, br`，并按响应的 `Content-Encoding` 反向解压（`Content-Encoding: gzip, br` 表示先 gzip 后 br，解码要倒着来）。三条规则值得记住：
+
+- **协商不等于现实**。真实站点/中间层会无视你声明的编码直接回 `Content-Encoding: br`：实测 `example.com` 经当前网络链路回来就是 br，直连 PowerShell 测三种声明都是 `ce=[]`、577 字节未压缩，而列表里的下载器拿到的是 br 压缩流；
+- **解不了就不要入库**。原来 `GetContentStream` 只认 `gzip`/`deflate`，其它编码被原样当正文读，结果是 `content` 变成二进制乱码（334 字节 / 312 字符）、`ContentSha256` 却是"乱码的指纹"，下游抽取全废。现在未知编码直接抛 `DownloadException`，错误信息里带编码名——**报错比乱码可诊断**；
+- **zstd 暂不支持**：.NET 9 内置解压没有 zstd，遇到会走上面那条"显式失败"。要支持需引第三方包；自己实现 `IDownloader` 时同理，最简单是给 `SocketsHttpHandler` 设 `AutomaticDecompression`，别再手写一半的编码判断。
+
 ### 7.4 动态页面渲染（无头浏览器兜底）
 
 有些站点首屏 HTML 只有一个空壳（`<div id="app"></div>`），正文由 JS 渲染后再请求接口填充，直连抓取只能拿到几百字节的空页面。`CrawlerDownloader.Headless` 用 Playwright 补上这一段：**直连优先，内容判定为壳页面时才启动浏览器**。
@@ -1046,6 +1054,37 @@ var engine = new CrawlerEngine(scheduler, downloader, parser, storage, logger);
 - `MaxConcurrentPages` 用信号量限制并行页面数，超出的请求排队；
 - 渲染失败时返回直连的原始结果，由引擎的失败重投与死信逻辑接管，不会因为浏览器崩溃而丢 URL；
 - 注意引擎的插件链优先于构造注入的下载器：若把 `HeadlessDownloader` 纯当插件注册（优先级 5），它会先于默认下载器执行，反而变成"浏览器优先"，所以推荐上面的装饰器写法。
+
+#### 兜底必须带墙钟上限：`FallbackTimeout` 与超时隔离
+
+`Playwright.CreateAsync()` / `Chromium.LaunchAsync()` 在首次启动时要拉起浏览器进程并解压运行时，**实测可耗几十秒，而且取消令牌对它无效**。原实现直接 `await` 这条初始化链，没有任何时间上限，后果是 worker 被永久占住：页面既不入库也不记错误，界面表现为"跑完了但 0 条"。
+
+现在的兜底调用有明确截止时间：
+
+```csharp
+options.FallbackTimeout = TimeSpan.FromSeconds(45);            // 单次兜底（含浏览器初始化）的墙钟上限
+options.FallbackQuarantineThreshold = 2;                       // 连续超时多少次后隔离
+options.FallbackQuarantineDuration = TimeSpan.FromMinutes(5);  // 隔离时长
+```
+
+- 超时后**不再等**：返回原本直连的 HTTP 结果并标 `ContentQuality = ShellOnly`，页面照常入库（宁可留壳页，也不丢 URL）；
+- 超时任务里的浏览器调用由链接 CTS 取消，但那个 CTS **刻意不 `using`**——超时瞬间渲染任务可能仍在跑，`Dispose` 会把它炸掉；只在渲染真正结束时释放，否则 `Cancel()` 之后交给 GC；
+- 连续超时达阈值后进入隔离期，期内直接跳过浏览器，避免每个页面都去撞一次"起不来的浏览器"。
+
+对应配置文件（`crawlerConfig:Headless` 段）：
+
+```json
+{
+  "Headless": {
+    "enabled": true,
+    "fallbackTimeoutSeconds": 45,
+    "fallbackQuarantineThreshold": 2,
+    "fallbackQuarantineSeconds": 300
+  }
+}
+```
+
+> **和自动停止的关系**：兜底一跑就是十几秒到几十秒，而引擎的自动停止只按"队列空 30s"计时。单页爬取在出队那一刻队列就空了，渲染稍慢就会被自己的停机逻辑取消（实测 `total=36874ms` 的页面被截成壳页）。所以自动停止的判定已改为**队列空且无在途页面**（`InFlight` 计数，同时暴露在 `statistics` 里）。两者必须一起看：只加超时上限，页面仍可能被停机掐掉。
 
 可选的真实浏览器冒烟测试（默认跳过，避免 CI 缺浏览器失败）：
 
@@ -1349,7 +1388,7 @@ Hub 地址 `/crawlerHub`。事件订阅只发生一次（单例 `CrawlerEventBro
 | 载荷来源 | 形态 | 例子 |
 |---|---|---|
 | 匿名对象 / 类型化对象（MVC 默认 `CamelCase` 策略） | **camelCase** | `/api/monitor/errors/statistics` 的 `totalErrors`；SignalR 外层 `status`、`crawlState.totalUrlsProcessed` |
-| `Dictionary<string,object>` 直接 `Ok(...)` | **PascalCase**（键原样输出） | `/api/export/statistics` 的 `Status` / `Uptime` / `ProcessedCount`；SignalR 的 `statistics` 段 |
+| `Dictionary<string,object>` 直接 `Ok(...)` | **PascalCase**（键原样输出） | `/api/export/statistics` 的 `Status` / `Uptime` / `ProcessedCount` / `InFlight`；SignalR 的 `statistics` 段 |
 | `enum` 数字 | **整数** | `StatusChanged` 的 `status`：`0 Idle / 1 Running / 2 Paused / 3 Stopping / 4 Stopped / 5 Completed / 6 Error` |
 
 修前三个页面全部按 PascalCase 读，结果是静默失效：错误统计页恒 0、饼图与最近错误表永远为空，配置页 `Storage.Type` 读不到（真实键是 `type`），仪表盘 `status` 恒显示 `Unknown`、进度恒 0。现在三处页面各有 `pick(obj, 'camelName', 'PascalName')`，枚举走 `statusName()` 映射后再显示；`Config/Index` 的 `config.CrawlerConfig.*` 外层保持 PascalCase 是对的——那是 `AppCrawlerConfig` 的属性名，`POST /api/config` 按它绑定。
@@ -1475,6 +1514,18 @@ HTTP 入口的同一个能力走的是"两步确认令牌"，两者不共用参�
    config.ProxySettings.Enabled = true;
    config.RequestDelay = TimeSpan.FromSeconds(2);
    ```
+
+4. **加了种子、跑完却是 0 条**
+
+   按这个顺序看日志和三处读数：
+
+   - `/api/Monitor/statistics` 的 `QueueLength` 降到 0、`ProcessedCount` 仍是 0 → 页面卡在处理中而非没入队；
+   - 日志里出现 `falling back to headless` 之后长时间没有下文 → 浏览器初始化卡住，`FallbackTimeout` 会兜底（见 7.4）；
+   - 日志里有 `Task queue became empty` 后紧接着 `Worker was canceled` → 被自动停止掐掉，检查 `autoStopTimeout` 与在途页面的渲染耗时。
+
+5. **正文入库是乱码 / `content` 是二进制**
+
+   查日志里的 `Response <url> declared Content-Encoding: ...`。出现 `br` 而入库仍是乱码，说明还在跑旧版本（只认 gzip/deflate）；出现 `zstd` 或其它编码，会看到明确的下载失败记录——这是预期行为，见 7.3。
 
 ### 10.2 日志配置
 

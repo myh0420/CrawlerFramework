@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 433 个测试
+    ├── CrawlerCore.Tests                     # 442 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -618,3 +618,15 @@ CrawlerMonitor
    - 实测（FileSystem、5390）: 真实 SignalR 帧喂脚本，HEAD 版 statusText=Unknown / uptime 与 totalUrls 空串；工作区版 Idle / 0.0 / 0 / 0%，StatusChanged 后也 Idle。ErrorStats 用按后端字段名构造的非零样本: HEAD 全 0、饼图空、0 行；工作区 9/2/3、7.50%、labels=[Network,ContentInsufficient]、2 行
    - 验证边界: 没有真浏览器（DOM stub + 页面源码原样执行）；ErrorStats 非零值是按字段名构造，非真实库数据（种子跑 20~25s 仍 totalProcessed=0、QueueLength 停在 1，原因未查明）
    - 计数: 单测仍 433（只改控制器与视图）
+39. **一个种子零结果的真相：兜底墙钟 + br 解码 + 自动停止不掐在途页**
+   - 问题: 15.51 留的待办"种子入队但从未被消费"。查明是三层故障串联，单修任何一层都不出数据
+   - 层一（worker 被永久占住）: Playwright InitializeAsync（CreateAsync/LaunchAsync）实测几十秒且取消无效，原兜底调用零墙钟约束——日志 07:25:05.793 falling back 之后彻底静默，totalProcessed 恒 0、页面不入库也不记错误。另一轮 07:32:52 falling back → 07:33:03 timed out(11604ms) → 07:33:48 才 initialized（超时后 45s）
+   - 层一改法: HeadlessFallbackDownloader.RenderWithDeadlineAsync（WaitAsync + 链接 CTS，CTS 刻意不 using——超时后渲染仍在跑，只在 settled 时 Dispose）+ OnFallbackTimeout 连续超时达阈值隔离（期内跳过浏览器直接走 HTTP 结果、标 ShellOnly）；HeadlessOptions 新增 FallbackTimeout=45s / FallbackQuarantineThreshold=2 / FallbackQuarantineDuration=5min；Program.cs 接 fallbackTimeoutSeconds / fallbackQuarantineThreshold / fallbackQuarantineSeconds
+   - 层二（正文入库是压缩流）: 入库 334 字节二进制乱码（312 字符、contentSha256 有值、contentType text/html）。诊断日志取得真值 "declared Content-Encoding: br"——中间层无视协商直接回 br，而 GetContentStream 只认 gzip/deflate
+   - 层二改法: GetContentStream 支持 br；Content-Encoding 自行按逗号切（.NET 不保证拆开 "gzip, br"）+ 逆序解多层；未知编码抛 DownloadException（不再原样入库）；Accept-Encoding 补 br（Range 续传仍不带）
+   - 层三（自己把唯一那页停了）: 自动停止只看 queueLength==0，单页爬取出队即空，30s 一到 StopAsync → 日志 "Worker 1 was canceled" + "Headless fallback threw TaskCanceledException" + PAGE_TIMING total=36874ms，落库的是 577 字符壳页
+   - 层三改法: CrawlerEngine 新增 inFlightRequests（Interlocked，ProcessRequestAsync 前后增减），自动停止条件改为"队列空且无在途页面"，在途时计时器归零并打日志；InFlight 进 GetStatisticsAsync（statistics 段 PascalCase）
+   - 实测三连（同一 seed https://example.com/、FileSystem、5391、File 日志 Debug）: ① 仅修墙钟（8s）→ totalProcessed=1 / totalErrors=1 / shellOnlyPages=1 / errorRate=100、正文 334 字节乱码；② 修编码未修自动停止（45s）→ totalErrors=1 / shellOnlyPages=1、正文 577 字符壳页；③ 三层全修 → totalErrors=0 / shellOnlyPages=0 / errorRate=0、正文 1989 字符渲染后 DOM、contentQuality=0，/status 随后 isRunning=false（按 30s 空闲自己停）
+   - 单测: +3 编码（br 解码 / gzip+br 多段逆序 / zstd 显式失败，局部 MiniHttpServer 走真 socket）+2 自动停止（11s 观察窗：在途不停、真空闲照停）+4 兜底墙钟（超时上限、阈值隔离、隔离期 Zero 仍重试、成功清零计数）
+   - 边界: 无真浏览器观感验证；② 那次被截的日志在已删除的临时夹具里，同机理由两单测确定性覆盖；渲染耗时与 30s 停机线同量级（27s vs 36.9s），故表现为"有时成、有时壳页"；HeadlessRenderPolicy 的 2048 阈值未动；zstd 需第三方包，暂显式失败
+   - 计数: 单测 433 → 442
