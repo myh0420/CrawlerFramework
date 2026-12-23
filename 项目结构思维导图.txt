@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 621 个测试
+    ├── CrawlerCore.Tests                     # 623 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -762,3 +762,14 @@ CrawlerMonitor
    - 踩坑: E2E 脚本 -Hosts 'a','b' 传给 pwsh -File 被拍平成 "a,b"，TryNormalize 因逗号拒绝 → 白名单静默为空 → allowlistEnforced=false 全放行；这一轮反而证明了"空白名单 = 只校验协议、不查地址"，以及"白名单静默失效时只剩一行提示"
    - 边界: 精确点名的域名解析到内网仍放行（有意取舍，反转需"允许内网"开关）；不做端口限制；不校验 TLS 证书/SNI 与白名单一致；**通配 + 内网是行为变化**，升级前能拉的通配内网供应商需改成精确主机名
    - 计数: 单测 584 → 621（+37：地址段 17 私网/保留 + 7 公网、Match 四态/精确优先/通配不覆盖裸域、Check 六种判定、3 个真 socket 集成用例——TcpListener 最简 HTTP + 注入 resolver，断言服务端 0 次连接 / 连到 127.0.0.1 / 字面量不查 DNS）
+51. **凭据不跟重定向走：鉴权头按同源判定**
+   - 问题: Authorization / X-Api-Key 原先挂在 HttpClient.DefaultRequestHeaders 上，对这个 client 的每个请求都生效；手动跟重定向的每一跳都是新请求，A 主机 302 到白名单内 B 主机（通配子域/备用域名/CDN）时 Key 一起过去。白名单管"允许访问哪"，不等于"允许把密钥交给谁"
+   - 改法: 鉴权头从默认头移除，逐跳构造 HttpRequestMessage，只有 target.GetLeftPart(UriPartial.Authority) 与初始地址一致时才加 Authorization / X-Api-Key；UA 仍留默认头（不是凭据）
+   - 为什么用 authority 而不是 host: 同主机不同端口是另一个服务，凭据不该跟过去；第一版只比 Host，E2E 后改成 authority 并补跨端口用例
+   - 为什么不是"只在第一跳带": /list → /api/list 是供应商常态，只在第一跳带会让每次换路径都 401，人会去关掉校验
+   - 实测 J（修前/修后对照，同机同配置同假供应商，只换二进制）:
+     修前 GET /list host=127.0.0.1.nip.io:5412 auth=yes apikey=yes → GET /list2 host=127.0.0.1.sslip.io:5412 auth=yes apikey=yes（Key 跨主机）
+     修后 同两跳，第二跳 auth=no apikey=no；两次都 success=1 redirects=1 fetched=2（功能不变，只丢凭据）
+   - 实测 K（同主机跨端口 = 不同源，白名单 ["127.0.0.1"]，5412 → 302 → 5413）: run=1 success=1 fetched=1 redirects=1；5412 GET /list auth=yes，5413 GET /list2 auth=no
+   - 边界: 供应商跳到另一个需要鉴权的域会 401（宁可 401 不可泄露）；本链路 UseCookies=false 不带 cookie；不校验 Location 里的 query 是否含 token
+   - 计数: 单测 621 → 623（+2：跨白名单主机重定向丢 Key、同主机换路径保留 Key）

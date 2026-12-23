@@ -1292,6 +1292,8 @@ $env:CRAWLER_PROXY_SUPPLIER_KEY = 'your-key'
 
 **解析与连接是同一次**：用 `SocketsHttpHandler.ConnectCallback` 自己解析、自己连，校验过的 IP 就是实际连的 IP。若先 `Dns.GetHostAddresses` 校验、再交给 handler 自行解析连接，两次解析之间的窗口足以把地址换掉（TOCTOU）。IP 字面量不查 DNS（`127.0.0.1` 不会走解析器）。`/proxies` 的 `lastAddresses` 回显"实际连到了哪个 IP"。
 
+**Key 只在同源跳上带**：鉴权头**不**放在 `HttpClient.DefaultRequestHeaders` 里——那会让每一跳都带，白名单里 A 主机 302 到 B 主机就等于把自己的 Key 送出去。现在逐跳构造请求，只在 `scheme+host+port` 与初始地址一致时才加 `Authorization`/`X-Api-Key`：同主机换路径（`/list → /api/list`）照常带，跨主机、跨端口都丢。代价是供应商若跳到另一个需要鉴权的 CDN 域名，第二跳会 401——宁可 401，不可泄露。
+
 **重定向自己跟**：`SocketsHttpHandler.AllowAutoRedirect` 被关掉，改为手动跟随（最多 3 跳），**每一跳都重新校验协议、白名单与解析地址**。原因很直接：handler 层的自动跟随发生在这套校验之外，一个 `302 Location: http://10.0.0.5/` 就能全绕过。跨主机重定向被拒时，错误只报主机名（URL 可能带 token），`lastRedirects` 记的是已跟成功的跳数（第二跳被地址校验拦下时是 1，不是 0）。
 
 **支持的列表格式**（这是假设，不是标准）：JSON 数组、JSON 信封（`proxies`/`data`/`list`/`items`/`result`，最多钻 3 层）、或纯文本行（跳过空行与 `#`，取第一个空格/制表/逗号/分号/竖线/`#` 之前的内容）；字段名认 `proxy`/`address`/`server`/`url`/`host`/`ip`，`host`/`ip` 会自动拼 `port`。单次最多 500 条、响应体最多 256 KiB。
