@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 484 个测试
+    ├── CrawlerCore.Tests                     # 510 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -673,3 +673,16 @@ CrawlerMonitor
    - 实测（假代理 5401 记 PROXY-HIT / 源站 5399 记 DIRECT-HIT / Monitor 5391）: 改前 origin.log 有 DIRECT-HIT GET /robots.txt；改后同一场景变成 PROXY-HIT 绝对 URI 且 origin.log 为空；停掉代理后源站仍可达但抓取失败、origin.log 仍为空；连续 5 次失败自动禁用后新 URL 得到"没有可用代理…已拒绝直连"并被调度器 2/3 重排
    - 边界: Playwright 兜底独立网络栈（SPA 出口 IP 不受此配置影响）；仅 HTTP/HTTPS 代理（socks5 解析后 WebProxy 失败）；testIntervalMinutes 仍未接线（只有手动探测，无定时探测/自动复活）
    - 计数: 单测 467 → 484（+17 例：binder 读取与降级、四策略映射、轮询首项、延迟平均、byLatency、sticky、ReplaceProxies、空列表 fail-closed 且源站 0 请求、allowDirectFallback 直连、配置代理后请求行是绝对 URI、robots 走工厂客户端、工厂异常按无 robots）
+
+44. **代理健康巡检：定时探测、自动复活、探测口径与流量口径分开**
+   - 问题: testIntervalMinutes 只是字段——没有代码读它；代理被自动禁用 (FailCount>=5 && 成功率<0.2) 后只能重启或手工 POST /proxies/test
+   - 巡检器: ProxyHealthMonitor（库内纯逻辑）Configure(enabled, testUrl, intervalMinutes, timeoutSeconds) + RunOnceAsync；clamp 1~1440 分钟 / 1~120 秒；并发上限 8
+   - 宿主: ProxyHealthHostedService，启动后立刻跑一轮，之后按间隔；每轮重读 crawlerConfig:Proxy（改间隔/testUrl/proxyUrls 不用重启），地址列表没变不重建池子（否则清成败计数与延迟样本）
+   - 跳过理由必答: 代理未启用 / testIntervalMinutes<=0 / 没有探测 URL / 代理列表为空 / 上一轮还没结束，全写进 SkipReason，回给 /status 与 /proxies
+   - 口径分离: SuccessCount/FailCount/SuccessRate 只由真实抓取写；LastProbeAt/LastProbeSuccess/ProbeFailCount/LastProbeError 只由探测写；延迟样本两者都写。手动 /proxies/test 也不再让 successCount 涨
+   - 复活语义: 探测成功且已禁用 → IsEnabled=true + ReviveCount++ + FailCount=0（不清失败窗口的话，复活后第一次失败会立刻再被禁用）。存活代理探测失败只记 ProbeFailCount，不禁用
+   - 附带修 1: rotationStrategy 写成 "roundRobin" 使整份 appsettings 反序列化抛异常 → GET /api/config 退回默认值（文件里配着代理、接口说没配，再保存就抹掉）→ LenientEnumJsonConverter<T>（读收名字与数字，非法降级，写仍是数字）
+   - 附带修 2: ProxyManager 构造参数是非泛型 ILogger?，容器只注册 ILogger<T> → 一直注入 null，Added proxy / Disabled proxy / 巡检汇总 / 重新启用 全都不落日志 → 改成显式 ILogger<ProxyManager>
+   - 实测（testIntervalMinutes=1）: 启动即 /ping 探测（PROXY-HIT，源站 0 命中，successCount=0）；抓取打到 failCount=6 → Disabled；重启代理 → 下一轮 复活 1 个、reviveCount=1、failCount=0、7 个失败 seed 全部抓通；改 interval 1→2 后 nextRunAt 间隔真变 2 分钟
+   - 边界: 复活无迟滞（抖动代理会反复上下线）；探测是真实出站请求（testUrl 别指向有配额/计费接口）；探不过≠抓不通；默认 enabled=false 或 testUrl 空则巡检不跑
+   - 计数: 单测 484 → 510（+26 例：三条跳过理由、clamp、未启用零请求、探测不改流量计数、复活清窗口、超时文案、仍死不复活、空列表、预取消、NoteReport、binder 读间隔、ApplyToManager 幂等与重建、枚举四种读法+写数字）
