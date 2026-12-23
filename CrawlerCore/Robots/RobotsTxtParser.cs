@@ -5,10 +5,12 @@
 namespace  CrawlerFramework.CrawlerCore.Robots
 {
     using System;
+    using System.Collections.Concurrent;
     using System.Collections.Generic;
     using System.IO;
     using System.Linq;
     using System.Net.Http;
+    using System.Threading;
     using System.Threading.Tasks;
     using CrawlerFramework.CrawlerInterFaces.Interfaces;
     using Microsoft.Extensions.Logging;
@@ -30,9 +32,14 @@ using Microsoft.Extensions.Logging.Abstractions;
         private readonly HttpClient httpClient;
 
         /// <summary>
-        /// 缓存的robots.txt内容，键为域名，值为解析后的RobotsTxt对象.
+        /// 缓存的robots.txt内容，键为域名（含端口），值为"只加载一次"的惰性任务.
         /// </summary>
-        private readonly Dictionary<string, RobotsTxt> cache = [];
+        /// <remarks>
+        /// 用 <see cref="Lazy{T}"/> + <see cref="ConcurrentDictionary{TKey,TValue}"/> 而不是普通字典：
+        /// 多个工作线程同时抓到同域的第一页时，普通字典会各 miss 一次、各下一份 robots.txt（N 个请求），
+        /// 并发写同一个 Dictionary 还可能直接抛异常（被 catch 吞成"允许"）。
+        /// </remarks>
+        private readonly ConcurrentDictionary<string, Lazy<Task<RobotsTxt>>> cache = new(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
         /// 表示是否内部创建了 HTTP 客户端.
@@ -87,17 +94,15 @@ using Microsoft.Extensions.Logging.Abstractions;
                 // 内网/测试环境（非 80/443）每次都要等满超时，整个域名跟着卡住
                 var domain = uri.GetLeftPart(UriPartial.Authority);
 
-                if (!this.cache.ContainsKey(domain))
-                {
-                    await this.LoadRobotsTxtAsync(domain);
-                }
+                // 同域只加载一次：第二个到达的线程拿到的是同一份 Lazy，不会再发请求
+                var entry = this.cache.GetOrAdd(
+                    domain,
+                    d => new Lazy<Task<RobotsTxt>>(
+                        () => this.LoadRobotsTxtAsync(d),
+                        LazyThreadSafetyMode.ExecutionAndPublication));
 
-                if (this.cache.TryGetValue(domain, out var robotsTxt))
-                {
-                    return robotsTxt.IsAllowed(url, userAgent);
-                }
-
-                return true; // 如果没有 robots.txt，默认允许
+                var robotsTxt = await entry.Value.ConfigureAwait(false);
+                return robotsTxt.IsAllowed(url, userAgent);
             }
             catch (Exception ex)
             {
@@ -120,6 +125,9 @@ using Microsoft.Extensions.Logging.Abstractions;
         /// </summary>
         public Task InitializeAsync()
         {
+            // 每次初始化都清：这是"新一轮运行"的入口，robots 规则应重新拉（站点会改规则）
+            this.ClearCache();
+
             if (!this.isInitialized)
             {
                 this.isInitialized = true;
@@ -155,8 +163,14 @@ using Microsoft.Extensions.Logging.Abstractions;
         /// <summary>
         /// 异步加载 robots.txt 内容.
         /// </summary>
-        /// <param name="domain">域名.</param>
-        private async Task LoadRobotsTxtAsync(string domain)
+        /// <param name="domain">域名（含端口）.</param>
+        /// <returns>解析后的 robots 规则；取不到时返回空规则（全部允许）.</returns>
+        /// <remarks>
+        /// 这里不写缓存：写入由调用方的 <see cref="ConcurrentDictionary{TKey,TValue}.GetOrAdd"/> 负责，
+        /// 保证同域只执行一次。失败也返回空规则并被同一份 Lazy 记住——否则每个页面都要重下一次 robots、
+        /// 各等一次超时，一个 robots 挂掉的站点会把整站拖成"每页 30 秒"。
+        /// </remarks>
+        private async Task<RobotsTxt> LoadRobotsTxtAsync(string domain)
         {
             HttpClient client = this.httpClient;
             HttpClient? rented = null;
@@ -173,32 +187,30 @@ using Microsoft.Extensions.Logging.Abstractions;
                 catch (Exception ex)
                 {
                     this.logger.LogWarning(ex, "Skip robots.txt for {Domain}: no usable proxy client", domain);
-                    this.cache[domain] = new RobotsTxt(string.Empty); // 取不到就按"无 robots.txt"处理
-                    return;
+                    return new RobotsTxt(string.Empty); // 取不到就按"无 robots.txt"处理
                 }
             }
 
             try
             {
                 var robotsUrl = $"{domain}/robots.txt";
-                var response = await client.GetAsync(robotsUrl);
+                var response = await client.GetAsync(robotsUrl).ConfigureAwait(false);
 
                 if (response.IsSuccessStatusCode)
                 {
-                    var content = await response.Content.ReadAsStringAsync();
-                    this.cache[domain] = new RobotsTxt(content);
+                    var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
                     this.logger.LogDebug("Loaded robots.txt for {Domain}", domain);
+                    return new RobotsTxt(content);
                 }
-                else
-                {
-                    this.cache[domain] = new RobotsTxt(string.Empty); // 空的 robots.txt
-                    this.logger.LogDebug("No robots.txt found for {Domain}", domain);
-                }
+
+                this.logger.LogDebug("No robots.txt found for {Domain}", domain);
+                return new RobotsTxt(string.Empty);
             }
             catch (Exception ex)
             {
-                this.logger.LogWarning(ex, "Failed to load robots.txt for {Domain}", domain);
-                this.cache[domain] = new RobotsTxt(string.Empty); // 出错时创建空的
+                // 一次失败只付一次代价：这份空规则会被本轮缓存住，不会再按页重试
+                this.logger.LogWarning(ex, "Failed to load robots.txt for {Domain}（本轮按无规则处理，不再重试）", domain);
+                return new RobotsTxt(string.Empty);
             }
             finally
             {
