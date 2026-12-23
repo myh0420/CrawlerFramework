@@ -537,6 +537,52 @@ public partial class CrawlerEngine
     }
 
     /// <summary>
+    /// 把 robots.txt 声明的 Crawl-delay 应用到该域名的限速上.
+    /// </summary>
+    /// <param name="domain">域名（与调度器限速用的键一致，即 <see cref="Uri.Host"/>）.</param>
+    /// <param name="url">当前 URL，用来命中 robots 缓存.</param>
+    /// <remarks>
+    /// 取值规则是"配置值与站点声明取大"：站点说别快过 5 秒、配置写 0 时按 5 秒走；
+    /// 反过来配置 10 秒、站点说 2 秒时仍按 10 秒——用户的保守设置不该被站点声明"放宽"。
+    /// </remarks>
+    private void ApplyRobotsCrawlDelay(string domain, string url)
+    {
+        if (!(this.currentConfig?.RespectCrawlDelay ?? true) || this.robotsTxtParser == null)
+        {
+            return;
+        }
+
+        if (!this.robotsTxtParser.TryGetCrawlDelay(url, out var crawlDelay) || !crawlDelay.HasValue)
+        {
+            return;
+        }
+
+        var siteDelay = crawlDelay.Value;
+        if (siteDelay <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        var configured = this.currentConfig?.RequestDelay ?? TimeSpan.Zero;
+        var effective = siteDelay > configured ? siteDelay : configured;
+
+        // 每域只写一次：反爬可能已经把间隔放大，这里重复写会把放大后的值打回原样
+        if (!this.crawlDelayApplied.TryAdd(domain, effective))
+        {
+            return;
+        }
+
+        this.scheduler.SetDomainDelay(domain, effective);
+
+        this.logger.LogInformation(
+            "robots.txt 声明 Crawl-delay={Site}s，域名 {Domain} 的最小请求间隔按 {Effective}s 生效（配置值 {Configured}s）",
+            siteDelay.TotalSeconds,
+            domain,
+            effective.TotalSeconds,
+            configured.TotalSeconds);
+    }
+
+    /// <summary>
     /// 下载内容.
     /// </summary>
     /// <param name="request">要下载的爬取请求.</param>
@@ -563,23 +609,28 @@ public partial class CrawlerEngine
             // 于是 respectRobotsTxt=false 时仍然会去抓 /robots.txt（还会因此拦 URL）——
             // 既违背配置，又多了一次本不该发生的直连请求。
             if (this.robotsTxtParser != null
-                && (this.currentConfig?.RespectRobotsTxt ?? true)
-                && !await this.robotsTxtParser.IsAllowedAsync(request.Url))
+                && (this.currentConfig?.RespectRobotsTxt ?? true))
             {
-                var robotsEx = new RobotsTxtException(request.Url, $"URL {request.Url} is disallowed by robots.txt");
-                this.logger.LogDebug("URL {Url} is disallowed by robots.txt", request.Url);
+                if (!await this.robotsTxtParser.IsAllowedAsync(request.Url).ConfigureAwait(false))
+                {
+                    var robotsEx = new RobotsTxtException(request.Url, $"URL {request.Url} is disallowed by robots.txt");
+                    this.logger.LogDebug("URL {Url} is disallowed by robots.txt", request.Url);
 
-                // 使用错误处理服务处理robots.txt禁止访问的情况
-                if (this.errorHandlingService != null)
-                {
-                    return this.errorHandlingService.HandleDownloadException(request.Url, robotsEx);
+                    // 使用错误处理服务处理robots.txt禁止访问的情况
+                    if (this.errorHandlingService != null)
+                    {
+                        return this.errorHandlingService.HandleDownloadException(request.Url, robotsEx);
+                    }
+                    else
+                    {
+                        // 回退处理
+                        this.metrics?.RecordUrlFailed(domain, "robots_txt_disallowed");
+                        return null;
+                    }
                 }
-                else
-                {
-                    // 回退处理
-                    this.metrics?.RecordUrlFailed(domain, "robots_txt_disallowed");
-                    return null;
-                }
+
+                // 允许之后再问节奏：robots 这时已经加载好，这里只是读缓存，不会再发一次请求
+                this.ApplyRobotsCrawlDelay(domain, request.Url);
             }
 
             // 防机器人检查

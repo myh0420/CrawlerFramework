@@ -89,6 +89,7 @@ namespace  CrawlerFramework.CrawlerEntity.Configuration
                 RequestDelay = this.Basic.RequestDelay,
                 TimeoutSeconds = this.Basic.TimeoutSeconds,
                 RespectRobotsTxt = this.Basic.RespectRobotsTxt,
+                RespectCrawlDelay = this.Basic.RespectCrawlDelay,
                 FollowRedirects = this.Basic.FollowRedirects,
                 AllowedDomains = this.Domains.AllowedDomains,
                 BlockedPatterns = this.Domains.BlockedPatterns,

@@ -55,6 +55,15 @@ namespace CrawlerFramework.CrawlerEntity.Configuration
         public bool RespectRobotsTxt { get; set; } = true;
 
         /// <summary>
+        /// Gets or sets a value indicating whether 是否遵守 robots.txt 里的 Crawl-delay.
+        /// </summary>
+        /// <remarks>
+        /// 开启时，该域名的最小请求间隔取 <see cref="RequestDelay"/> 与站点声明值中的较大者。
+        /// 关掉它等于"我不管站点要求的节奏"，只有在自己已经把 requestDelay 调到足够慢时才该这么做。
+        /// </remarks>
+        public bool RespectCrawlDelay { get; set; } = true;
+
+        /// <summary>
         /// Gets or sets a value indicating whether 是否遵循重定向.
         /// </summary>
         public bool FollowRedirects { get; set; } = true;

@@ -105,6 +105,13 @@ public interface IScheduler : ICrawlerComponent
     /// </summary>
     /// <param name="domain">域名</param>
     void ReportDomainSuccess(string domain);
+
+    /// <summary>
+    /// 为某个域名设置最小请求间隔（覆盖默认 requestDelay）
+    /// </summary>
+    /// <param name="domain">域名</param>
+    /// <param name="delay">最小间隔</param>
+    void SetDomainDelay(string domain, TimeSpan delay);
     /// <summary>
     /// 等待队列中的请求数量
     /// </summary>

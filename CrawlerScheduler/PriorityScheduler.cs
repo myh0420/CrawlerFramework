@@ -726,6 +726,25 @@ public class PriorityScheduler : IScheduler
     }
 
     /// <summary>
+    /// 为某个域名设置最小请求间隔（robots.txt 的 Crawl-delay 由引擎解析后交到这里）
+    /// </summary>
+    /// <param name="domain">域名</param>
+    /// <param name="delay">最小间隔</param>
+    /// <remarks>
+    /// 这是**覆盖默认值**，不是"再等一会儿"：设置后该域名的节奏就按这个值走。
+    /// 调用方负责把配置里的 requestDelay 与站点声明合成一个值再传进来。
+    /// </remarks>
+    public void SetDomainDelay(string domain, TimeSpan delay)
+    {
+        if (string.IsNullOrEmpty(domain))
+        {
+            return;
+        }
+
+        _delayManager.SetDelay(domain, delay);
+    }
+
+    /// <summary>
     /// 标记请求处理失败，未超过重试上限时自动回到队列
     /// </summary>
     /// <param name="request">失败的请求</param>

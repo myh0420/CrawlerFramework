@@ -88,20 +88,7 @@ using Microsoft.Extensions.Logging.Abstractions;
         {
             try
             {
-                var uri = new Uri(url);
-
-                // 必须带上端口：只用 Scheme+Host 拼，访问 http://host:8080 时 robots.txt 会被请求到 80 端口，
-                // 内网/测试环境（非 80/443）每次都要等满超时，整个域名跟着卡住
-                var domain = uri.GetLeftPart(UriPartial.Authority);
-
-                // 同域只加载一次：第二个到达的线程拿到的是同一份 Lazy，不会再发请求
-                var entry = this.cache.GetOrAdd(
-                    domain,
-                    d => new Lazy<Task<RobotsTxt>>(
-                        () => this.LoadRobotsTxtAsync(d),
-                        LazyThreadSafetyMode.ExecutionAndPublication));
-
-                var robotsTxt = await entry.Value.ConfigureAwait(false);
+                var robotsTxt = await this.GetRobotsAsync(url).ConfigureAwait(false);
                 return robotsTxt.IsAllowed(url, userAgent);
             }
             catch (Exception ex)
@@ -109,6 +96,70 @@ using Microsoft.Extensions.Logging.Abstractions;
                 this.logger.LogWarning(ex, "Failed to check robots.txt for {Url}", url);
                 return true; // 出错时默认允许
             }
+        }
+
+        /// <summary>
+        /// 取已加载的 robots.txt 里声明的 Crawl-delay（同步，不触发下载）.
+        /// </summary>
+        /// <param name="url">要查询的 URL.</param>
+        /// <param name="crawlDelay">站点声明的两次请求最小间隔；未声明为 <c>null</c>.</param>
+        /// <param name="userAgent">用户代理. 默认值为 "*".</param>
+        /// <returns>该域名的 robots.txt 已经加载成功时为 true；尚未加载或仍在下载中为 false.</returns>
+        /// <remarks>
+        /// 调用方（引擎）在 <see cref="IsAllowedAsync"/> 之后紧接着问一次，此时缓存里那份
+        /// <see cref="Lazy{T}"/> 必然已完成，所以这里是纯字典命中，不会多一次网络请求。
+        /// 之所以做成同步：限速必须在"发请求前"确定，再套一层 await 只会把判断点推后。
+        /// </remarks>
+        public bool TryGetCrawlDelay(string url, out TimeSpan? crawlDelay, string userAgent = "*")
+        {
+            crawlDelay = null;
+
+            try
+            {
+                var domain = new Uri(url).GetLeftPart(UriPartial.Authority);
+
+                if (!this.cache.TryGetValue(domain, out var entry) || !entry.IsValueCreated)
+                {
+                    return false;
+                }
+
+                var loadTask = entry.Value;
+                if (!loadTask.IsCompletedSuccessfully)
+                {
+                    return false;
+                }
+
+                crawlDelay = loadTask.Result.GetCrawlDelay(userAgent);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogDebug(ex, "Failed to read Crawl-delay for {Url}", url);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 取该 URL 所属域名的 robots.txt（每个域只真正下载一次）.
+        /// </summary>
+        /// <param name="url">要查询的 URL.</param>
+        /// <returns>解析后的 robots 规则.</returns>
+        private Task<RobotsTxt> GetRobotsAsync(string url)
+        {
+            var uri = new Uri(url);
+
+            // 必须带上端口：只用 Scheme+Host 拼，访问 http://host:8080 时 robots.txt 会被请求到 80 端口，
+            // 内网/测试环境（非 80/443）每次都要等满超时，整个域名跟着卡住
+            var domain = uri.GetLeftPart(UriPartial.Authority);
+
+            // 同域只加载一次：第二个到达的线程拿到的是同一份 Lazy，不会再发请求
+            var entry = this.cache.GetOrAdd(
+                domain,
+                d => new Lazy<Task<RobotsTxt>>(
+                    () => this.LoadRobotsTxtAsync(d),
+                    LazyThreadSafetyMode.ExecutionAndPublication));
+
+            return entry.Value;
         }
 
         /// <summary>

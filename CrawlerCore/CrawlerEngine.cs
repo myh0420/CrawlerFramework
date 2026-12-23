@@ -74,6 +74,15 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
     private readonly ConcurrentDictionary<string, int> duplicatesByGroup = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// 已经按 robots.txt 的 Crawl-delay 调过速的域名 → 生效的间隔.
+    /// </summary>
+    /// <remarks>
+    /// 只在每域第一次成功读取 robots 后写一次：之后若因反爬被动态加大间隔，
+    /// 再重复写会把人家加上去的值打回原样。
+    /// </remarks>
+    private readonly ConcurrentDictionary<string, TimeSpan> crawlDelayApplied = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// 去重策略解析器：把全局设置与站点例外规则解析成每个 URL 适用的参数.
     /// </summary>
     private DedupPolicyResolver dedupPolicyResolver = new(null);

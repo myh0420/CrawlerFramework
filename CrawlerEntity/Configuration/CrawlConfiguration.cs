@@ -37,6 +37,16 @@ public class CrawlConfiguration
     public bool RespectRobotsTxt { get; set; } = true;
 
     /// <summary>
+    /// 是否遵守 robots.txt 里的 <c>Crawl-delay</c>（站点声明的两次请求最小间隔），默认开启.
+    /// </summary>
+    /// <remarks>
+    /// 开启后该域名的最小间隔取 <see cref="RequestDelay"/> 与站点声明值的较大者——站点说"别快过 5 秒"
+    /// 而配置写 0 时，按 5 秒走。关掉等于无视站点声明的节奏，只有在自己已经把
+    /// <see cref="RequestDelay"/> 调到足够慢时才该这么做。
+    /// </remarks>
+    public bool RespectCrawlDelay { get; set; } = true;
+
+    /// <summary>
     /// 是否对"上次成功抓到过"的地址发条件请求（<c>If-None-Match</c> / <c>If-Modified-Since</c>），默认开启.
     /// </summary>
     /// <remarks>
