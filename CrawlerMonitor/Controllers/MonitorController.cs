@@ -1227,6 +1227,10 @@ public class MonitorController : ControllerBase
                 p.Error,
                 p.WasDisabled,
                 p.Revived,
+
+                // 迟滞的可见面：成功但没复活时，这两个数字就是"还差几轮"的答案
+                p.SuccessStreak,
+                p.RequiredSuccesses,
             }),
             proxies = this.BuildProxyPayload(),
         });
@@ -1269,6 +1273,10 @@ public class MonitorController : ControllerBase
                 p.ProbeFailCount,
                 p.ReviveCount,
                 p.LastProbeError,
+
+                // 复活迟滞：已经连续成功几轮 / 这一刻要几轮才回池（越复活越难）
+                p.ProbeSuccessStreak,
+                p.ReviveRequiredSuccesses,
             }),
             Health = this.BuildProxyHealthPayload(),
             Hint = all.Count == 0
@@ -1306,6 +1314,9 @@ public class MonitorController : ControllerBase
             LastDurationMs = monitor.LastDurationMs.HasValue ? Math.Round(monitor.LastDurationMs.Value, 1) : (double?)null,
             monitor.NextRunAt,
 
+            // 复活门槛（基础值）：同一个代理每复活一次门槛再 +1，封顶 5
+            ReviveAfterSuccesses = this.proxyManager?.ReviveAfterSuccesses ?? 0,
+
             // 为什么没在巡检：空串表示"正常开着"。这一条是整套巡检里最容易被忽略的部分——
             // 巡检没开和巡检开了但每次都跳过，在日志里长得一样，在响应里必须分开
             monitor.SkipReason,
@@ -1320,6 +1331,7 @@ public class MonitorController : ControllerBase
                     last.Working,
                     last.Revived,
                     last.StillDisabled,
+                    last.PendingRevive,
                 },
         };
     }

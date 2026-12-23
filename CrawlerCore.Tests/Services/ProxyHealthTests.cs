@@ -137,12 +137,14 @@ public sealed class ProxyHealthTests
     /// <remarks>
     /// 失败窗口必须清：自动禁用条件是 FailCount&gt;=5 且成功率&lt;0.2，只翻 IsEnabled 的话，
     /// 复活后第一次失败会立刻再被禁用，复活等于装饰。
+    /// 这里把门槛压到 1 轮，专门测"复活动作本身"；门槛 &gt;1 的迟滞行为见
+    /// <see cref="RunOnce_DisabledProxyNeedsConsecutiveSuccessesBeforeRevive"/>。
     /// </remarks>
     [Fact]
     public async Task RunOnce_DisabledProxyIsRevivedAfterSuccessfulProbe()
     {
         await using var proxy = new MiniHttpServer(Encoding.UTF8.GetBytes("ok"), "text/plain");
-        var manager = new ProxyManager(null);
+        var manager = new ProxyManager(null) { ReviveAfterSuccesses = 1 };
         manager.AddProxyFromString($"http://127.0.0.1:{proxy.Port}");
 
         var entry = Assert.Single(manager.GetAllProxies());
@@ -224,6 +226,213 @@ public sealed class ProxyHealthTests
         Assert.Equal(1, report.StillDisabled);
         Assert.False(entry.IsEnabled);
         Assert.True(entry.ProbeFailCount >= 1);
+    }
+
+    /// <summary>
+    /// 迟滞：默认要连续 2 轮探测成功才回池；只成功 1 轮时保持禁用并计进 PendingRevive.
+    /// </summary>
+    /// <remarks>
+    /// 这条是本轮的核心断言。没有迟滞时，"时好时坏"的代理会按巡检间隔稳定上下线：
+    /// 复活→几个请求→又被禁用→下一轮又复活，日志刷满、成功率来回跳，运维看到的是一池子"看起来可用"的代理。
+    /// </remarks>
+    [Fact]
+    public async Task RunOnce_DisabledProxyNeedsConsecutiveSuccessesBeforeRevive()
+    {
+        await using var proxy = new MiniHttpServer(Encoding.UTF8.GetBytes("ok"), "text/plain");
+        var manager = new ProxyManager(null);
+        manager.AddProxyFromString($"http://127.0.0.1:{proxy.Port}");
+        var entry = Assert.Single(manager.GetAllProxies());
+        for (var i = 0; i < 5; i++)
+        {
+            manager.RecordFailure(entry, "boom");
+        }
+
+        Assert.False(entry.IsEnabled);
+        Assert.Equal(ProxyManager.DefaultReviveSuccesses, manager.ReviveAfterSuccesses);
+
+        var monitor = CreateEnabledMonitor(manager, proxy.Url);
+
+        var first = await monitor.RunOnceAsync();
+
+        Assert.NotNull(first);
+        Assert.Equal(1, first!.Working);
+        Assert.Equal(0, first.Revived);
+        Assert.Equal(1, first.PendingRevive);
+        Assert.Equal(1, first.StillDisabled);
+        Assert.False(entry.IsEnabled);
+        Assert.Equal(1, entry.ProbeSuccessStreak);
+        Assert.Equal(2, entry.ReviveRequiredSuccesses);
+        Assert.Equal(1, first.Probes[0].SuccessStreak);
+        Assert.Equal(2, first.Probes[0].RequiredSuccesses);
+
+        var second = await monitor.RunOnceAsync();
+
+        Assert.NotNull(second);
+        Assert.Equal(1, second!.Revived);
+        Assert.Equal(0, second.PendingRevive);
+        Assert.True(entry.IsEnabled);
+        Assert.Equal(1, entry.ReviveCount);
+
+        // 复活后连胜清零：下一轮的成败要重新从零开始算，不能接着上一段连胜
+        Assert.Equal(0, entry.ProbeSuccessStreak);
+    }
+
+    /// <summary>
+    /// 连胜被任何一次失败打断就重新计数：成功—失败—成功 只算 1 轮，不够回池.
+    /// </summary>
+    /// <remarks>
+    /// 失败必须真的从代理上失败：把探测目标换成一个关掉的端口是**没用**的——
+    /// 探测请求是发给代理的绝对 URI，代理还活着就照样回 200，探测会被判成功（本轮踩过一次）。
+    /// 所以这里用可开关的假代理，让"代理本身不可达"来制造失败。
+    /// </remarks>
+    [Fact]
+    public async Task Probe_FailureResetsSuccessStreak()
+    {
+        await using var proxy = new SwitchableTcpProxy();
+        var manager = new ProxyManager(null);
+        manager.AddProxyFromString($"http://127.0.0.1:{proxy.Port}");
+        var entry = Assert.Single(manager.GetAllProxies());
+        manager.DisableProxy(entry);
+
+        await manager.ProbeAsync(entry, SwitchableTcpProxy.TestUrl, timeoutSeconds: 2);
+        Assert.Equal(1, entry.ProbeSuccessStreak);
+
+        proxy.Up = false;
+        var failed = await manager.ProbeAsync(entry, SwitchableTcpProxy.TestUrl, timeoutSeconds: 2);
+        Assert.False(failed.Success);
+        Assert.Equal(0, entry.ProbeSuccessStreak);
+        Assert.False(entry.IsEnabled);
+
+        proxy.Up = true;
+        var result = await manager.ProbeAsync(entry, SwitchableTcpProxy.TestUrl, timeoutSeconds: 2);
+        Assert.True(result.Success);
+        Assert.False(result.Revived);
+        Assert.Equal(1, result.SuccessStreak);
+        Assert.False(entry.IsEnabled);
+    }
+
+    /// <summary>
+    /// 代理健康跑了很久之后被流量打到禁用：那时攒的连胜不能算数，必须从禁用之后重新数.
+    /// </summary>
+    /// <remarks>
+    /// 不清零的话迟滞等于没做：历史连胜早就超过门槛，禁用后第一轮探测一成功就立刻复活。
+    /// </remarks>
+    [Fact]
+    public async Task RecordFailure_DisablingProxyResetsSuccessStreak()
+    {
+        await using var proxy = new MiniHttpServer(Encoding.UTF8.GetBytes("ok"), "text/plain");
+        var manager = new ProxyManager(null);
+        manager.AddProxyFromString($"http://127.0.0.1:{proxy.Port}");
+        var entry = Assert.Single(manager.GetAllProxies());
+
+        for (var i = 0; i < 3; i++)
+        {
+            await manager.ProbeAsync(entry, proxy.Url, timeoutSeconds: 2);
+        }
+
+        Assert.Equal(3, entry.ProbeSuccessStreak);
+        Assert.True(entry.IsEnabled);
+
+        for (var i = 0; i < 5; i++)
+        {
+            manager.RecordFailure(entry, "boom");
+        }
+
+        Assert.False(entry.IsEnabled);
+        Assert.Equal(0, entry.ProbeSuccessStreak);
+
+        var result = await manager.ProbeAsync(entry, proxy.Url, timeoutSeconds: 2);
+        Assert.False(result.Revived);
+        Assert.False(entry.IsEnabled);
+    }
+
+    /// <summary>
+    /// 越复活越难复活：门槛 = 基础值 + 已复活次数，封顶 5；反复上下线的代理最终会被留在池外.
+    /// </summary>
+    [Fact]
+    public async Task ReviveRequirement_GrowsWithReviveCountAndCapsAtMax()
+    {
+        await using var proxy = new MiniHttpServer(Encoding.UTF8.GetBytes("ok"), "text/plain");
+        var manager = new ProxyManager(null) { ReviveAfterSuccesses = 1 };
+        manager.AddProxyFromString($"http://127.0.0.1:{proxy.Port}");
+        var entry = Assert.Single(manager.GetAllProxies());
+
+        var requiredPerCycle = new List<int>();
+        for (var cycle = 0; cycle < 6; cycle++)
+        {
+            manager.DisableProxy(entry);
+            requiredPerCycle.Add(manager.ReviveRequirement(entry));
+
+            var successes = 0;
+            ProxyProbeResult? last = null;
+            while (!entry.IsEnabled && successes < ProxyManager.MaxReviveSuccesses + 1)
+            {
+                last = await manager.ProbeAsync(entry, proxy.Url, timeoutSeconds: 2);
+                successes++;
+            }
+
+            Assert.True(entry.IsEnabled);
+            Assert.NotNull(last);
+            Assert.Equal(requiredPerCycle[cycle], successes);
+        }
+
+        Assert.Equal([1, 2, 3, 4, 5, 5], requiredPerCycle);
+        Assert.Equal(6, entry.ReviveCount);
+    }
+
+    /// <summary>
+    /// 复活门槛从配置读出来：0/负数按 1 处理，超过上限按 5，写错回落默认 2.
+    /// </summary>
+    /// <param name="raw">配置值.</param>
+    /// <param name="expected">期望值.</param>
+    [Theory]
+    [InlineData("1", 1)]
+    [InlineData("3", 3)]
+    [InlineData("0", 1)]
+    [InlineData("-2", 1)]
+    [InlineData("9", 5)]
+    [InlineData("abc", 2)]
+    [InlineData(null, 2)]
+    public void Binder_ReadsReviveAfterSuccesses(string? raw, int expected)
+    {
+        var settings = new Dictionary<string, string?>
+        {
+            ["crawlerConfig:Proxy:enabled"] = "true",
+        };
+        if (raw != null)
+        {
+            settings["crawlerConfig:Proxy:reviveAfterSuccesses"] = raw;
+        }
+
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
+        var options = ProxyOptionsBinder.Read(configuration.GetSection("crawlerConfig:Proxy"));
+
+        Assert.NotNull(options);
+        Assert.Equal(expected, options.ReviveAfterSuccesses);
+    }
+
+    /// <summary>
+    /// 配置里的门槛要同步到管理器；每轮巡检都读配置，所以必须幂等且不重建池子.
+    /// </summary>
+    [Fact]
+    public void ApplyToManager_SyncsReviveThreshold()
+    {
+        var manager = new ProxyManager(null);
+        manager.AddProxyFromString("http://127.0.0.1:8080");
+        var entry = Assert.Single(manager.GetAllProxies());
+        manager.RecordSuccess(entry, 10);
+
+        var options = new ProxyOptions
+        {
+            Enabled = true,
+            ProxyUrls = ["http://127.0.0.1:8080"],
+            ReviveAfterSuccesses = 4,
+        };
+        ProxyOptionsBinder.ApplyToManager(manager, options);
+
+        Assert.Equal(4, manager.ReviveAfterSuccesses);
+        Assert.Same(entry, Assert.Single(manager.GetAllProxies()));
+        Assert.Equal(1, entry.SuccessCount);
     }
 
     /// <summary>
@@ -443,6 +652,111 @@ public sealed class ProxyHealthTests
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         listener.Stop();
         return port;
+    }
+
+    /// <summary>
+    /// 可开关的假代理：<c>Up=true</c> 时按 200 回包，<c>Up=false</c> 时立刻断开连接.
+    /// </summary>
+    /// <remarks>
+    /// 需要它是因为"把探测目标指向一个关掉的端口"不能制造失败：HttpClient 走代理时
+    /// 发给代理的是绝对 URI，代理活着就照样回 200，探测被记成成功。要测"探测失败"，
+    /// 必须让**代理本身**不可用。
+    /// </remarks>
+    private sealed class SwitchableTcpProxy : IAsyncDisposable
+    {
+        public const string TestUrl = "http://127.0.0.1:1/ping";
+
+        private readonly TcpListener listener;
+        private readonly CancellationTokenSource cts = new();
+        private readonly Task acceptLoop;
+
+        public SwitchableTcpProxy()
+        {
+            this.listener = new TcpListener(IPAddress.Loopback, 0);
+            this.listener.Start();
+            this.Port = ((IPEndPoint)this.listener.LocalEndpoint).Port;
+            this.acceptLoop = Task.Run(this.AcceptLoopAsync);
+        }
+
+        public int Port { get; }
+
+        public bool Up { get; set; } = true;
+
+        public async ValueTask DisposeAsync()
+        {
+            await this.cts.CancelAsync();
+            this.listener.Stop();
+            try
+            {
+                await this.acceptLoop;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            this.cts.Dispose();
+        }
+
+        private async Task AcceptLoopAsync()
+        {
+            while (!this.cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await this.listener.AcceptTcpClientAsync(this.cts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return;
+                }
+
+                _ = Task.Run(() => this.HandleAsync(client));
+            }
+        }
+
+        private async Task HandleAsync(TcpClient client)
+        {
+            using (client)
+            {
+                try
+                {
+                    var stream = client.GetStream();
+
+                    // 先把请求头读掉再决定：直接断开时对端会看到"连接被重置/对端关闭"
+                    var buffer = new byte[1024];
+                    _ = await stream.ReadAsync(buffer, this.cts.Token);
+
+                    if (!this.Up)
+                    {
+                        return;
+                    }
+
+                    var response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"u8.ToArray();
+                    await stream.WriteAsync(response, this.cts.Token);
+                    await stream.FlushAsync(this.cts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (IOException)
+                {
+                }
+                catch (SocketException)
+                {
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
     }
 
     /// <summary>

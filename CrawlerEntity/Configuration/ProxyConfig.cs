@@ -60,5 +60,15 @@ namespace CrawlerFramework.CrawlerEntity.Configuration
         /// Gets or sets 单个代理探测的超时（秒）.
         /// </summary>
         public int TestTimeoutSeconds { get; set; } = 8;
+
+        /// <summary>
+        /// Gets or sets 复活所需的连续探测成功轮数（迟滞；默认 2，范围 1~5）.
+        /// </summary>
+        /// <remarks>
+        /// 探测成功一次就回池，会让"时好时坏"的代理按巡检间隔稳定上下线：每轮都复活、几个请求后又被打回禁用。
+        /// 要求连续 N 轮成功，等价于要求它至少稳定一个完整的巡检周期以上；
+        /// 同一个代理复活过几次后再想回池，门槛会按次数递增（见 <c>ProxyManager.ReviveRequirement</c>）。
+        /// </remarks>
+        public int ReviveAfterSuccesses { get; set; } = 2;
     }
 }

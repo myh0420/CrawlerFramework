@@ -92,6 +92,20 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         public int ProbeFailCount { get; private set; }
 
         /// <summary>
+        /// 连续探测成功次数（自上次失败/禁用/复活起）.
+        /// </summary>
+        /// <remarks>
+        /// 复活看的是"连续成功几轮"而不是"这一轮成功"：单次成功就放回池子是抖动代理的温床，
+        /// 会出现"禁用—复活—禁用"每分钟循环一次，日志被刷满、抓取成功率来回跳。
+        /// </remarks>
+        public int ProbeSuccessStreak { get; private set; }
+
+        /// <summary>
+        /// 当前这一刻复活需要连续成功几轮（由 <see cref="ProxyManager"/> 按复活次数递增算出来）.
+        /// </summary>
+        public int ReviveRequiredSuccesses { get; private set; }
+
+        /// <summary>
         /// 被巡检复活（重新启用）的次数.
         /// </summary>
         public int ReviveCount { get; private set; }
@@ -137,14 +151,38 @@ namespace CrawlerFramework.CrawlerDownloader.Services
             if (success)
             {
                 this.ProbeFailCount = 0;
+                this.ProbeSuccessStreak++;
                 this.LastProbeError = string.Empty;
                 return;
             }
 
             this.ProbeFailCount++;
+            this.ProbeSuccessStreak = 0;
             this.LastProbeError = string.IsNullOrEmpty(error)
                 ? string.Empty
                 : (error.Length <= 200 ? error : error[..200]);
+        }
+
+        /// <summary>
+        /// 把"连续成功"重新计数（被真实抓取打到禁用时调用）.
+        /// </summary>
+        /// <remarks>
+        /// 不清零会出大问题：一个代理健康跑了很久，<see cref="ProbeSuccessStreak"/> 早就攒到几十，
+        /// 之后被流量打到禁用，下一轮探测一成功就立刻满足门槛被复活——迟滞等于没做。
+        /// 迟滞的语义必须是"**禁用之后**连续成功几轮"，不是"历史上总共成功过多少轮"。
+        /// </remarks>
+        internal void ResetProbeStreak()
+        {
+            this.ProbeSuccessStreak = 0;
+        }
+
+        /// <summary>
+        /// 设置当前复活门槛（由 <see cref="ProxyManager"/> 算，便于 <c>/proxies</c> 如实回答"还差几次"）.
+        /// </summary>
+        /// <param name="required">需要的连续成功轮数.</param>
+        internal void SetReviveRequirement(int required)
+        {
+            this.ReviveRequiredSuccesses = required < 1 ? 1 : required;
         }
 
         /// <summary>
@@ -160,6 +198,7 @@ namespace CrawlerFramework.CrawlerDownloader.Services
             this.ReviveCount++;
             this.FailCount = 0;
             this.ProbeFailCount = 0;
+            this.ProbeSuccessStreak = 0;
             this.LastProbeError = string.Empty;
             this.IsEnabled = true;
         }
@@ -262,6 +301,24 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         /// Gets or sets a value indicating whether 代理不可用时放行直连（默认 false）.
         /// </summary>
         public bool AllowDirectFallback { get; set; }
+
+        /// <summary>
+        /// Gets or sets 复活所需的连续探测成功轮数（基础值，clamp 到 1~<see cref="MaxReviveSuccesses"/>）.
+        /// </summary>
+        /// <remarks>
+        /// 默认 2：单轮成功就复活等于没有迟滞，抖动代理会把"禁用—复活"刷成周期性事件。
+        /// </remarks>
+        public int ReviveAfterSuccesses { get; set; } = DefaultReviveSuccesses;
+
+        /// <summary>
+        /// 复活门槛的上限：连续成功这么多次还没回池，说明它本来就不该回池.
+        /// </summary>
+        public const int MaxReviveSuccesses = 5;
+
+        /// <summary>
+        /// 复活门槛的默认基础值.
+        /// </summary>
+        public const int DefaultReviveSuccesses = 2;
 
         /// <summary>
         /// 添加代理服务器
@@ -477,6 +534,10 @@ namespace CrawlerFramework.CrawlerDownloader.Services
                     if (proxy.IsEnabled && proxy.FailCount >= 5 && proxy.SuccessRate < 0.2)
                     {
                         proxy.IsEnabled = false;
+
+                        // 迟滞的起点是"被禁用那一刻"：历史上攒的连续成功次数必须清零，
+                        // 否则下一轮探测一成功就直接满足门槛，迟滞等于没做
+                        proxy.ResetProbeStreak();
                         _logger?.LogWarning("Disabled proxy due to poor performance: {Proxy}", proxy.Address);
                     }
 
@@ -509,6 +570,11 @@ namespace CrawlerFramework.CrawlerDownloader.Services
             if (proxy != null)
             {
                 proxy.IsEnabled = false;
+
+                // 手工禁用同样从零开始算连续成功：否则"探测里攒的连胜"会让它在下一轮就被自动复活，
+                // 运维手动关掉一个坏代理，几分钟后它自己回来了
+                proxy.ResetProbeStreak();
+
                 if (ReferenceEquals(this._stickyProxy, proxy))
                 {
                     this._stickyProxy = null;
@@ -705,15 +771,22 @@ namespace CrawlerFramework.CrawlerDownloader.Services
             watch.Stop();
             var latencyMs = watch.Elapsed.TotalMilliseconds;
             var revived = false;
+            var required = this.ReviveRequirement(proxy);
+            var streak = 0;
 
             lock (_lockObject)
             {
                 proxy.RecordProbe(success, error);
+                proxy.SetReviveRequirement(required);
+                streak = proxy.ProbeSuccessStreak;
 
                 if (success)
                 {
                     proxy.RecordLatency(latencyMs);
-                    if (!proxy.IsEnabled)
+
+                    // 迟滞：禁用之后必须"连续 required 轮"探测成功才回池。
+                    // 单轮成功就复活会让抖动代理每分钟上线——日志刷满、成功率来回跳。
+                    if (!proxy.IsEnabled && streak >= required)
                     {
                         proxy.Revive();
                         revived = true;
@@ -723,7 +796,18 @@ namespace CrawlerFramework.CrawlerDownloader.Services
 
             if (revived)
             {
-                _logger?.LogInformation("代理健康探测成功，重新启用：{Proxy}", proxy.Address);
+                _logger?.LogInformation(
+                    "代理健康探测连续 {Streak} 轮成功，重新启用：{Proxy}",
+                    streak,
+                    proxy.Address);
+            }
+            else if (success && wasDisabled)
+            {
+                _logger?.LogInformation(
+                    "代理探测成功但仍在观察期：{Proxy}，连续成功 {Streak}/{Required} 轮",
+                    proxy.Address,
+                    streak,
+                    required);
             }
             else if (!success)
             {
@@ -738,7 +822,27 @@ namespace CrawlerFramework.CrawlerDownloader.Services
                 Error = error,
                 WasDisabled = wasDisabled,
                 Revived = revived,
+                SuccessStreak = streak,
+                RequiredSuccesses = required,
             };
+        }
+
+        /// <summary>
+        /// 算这个代理这一轮复活需要连续成功几次：基础值 + 已复活次数，封顶 <see cref="MaxReviveSuccesses"/>.
+        /// </summary>
+        /// <remarks>
+        /// 越复活越难复活，是给"反复上下线"的代理加的自然惩罚：一个每次都只能撑两分钟的代理，
+        /// 第 4 次想回池要走 5 轮连续成功，期间如果又挂一次就重新计数——它最终会被留在池外，
+        /// 而不是永远占着一个"看起来可用"的位置。
+        /// </remarks>
+        /// <param name="proxy">代理.</param>
+        /// <returns>需要的连续成功轮数（>=1）.</returns>
+        public int ReviveRequirement(ProxyServer proxy)
+        {
+            ArgumentNullException.ThrowIfNull(proxy);
+
+            var baseline = Math.Clamp(this.ReviveAfterSuccesses, 1, MaxReviveSuccesses);
+            return Math.Min(baseline + proxy.ReviveCount, MaxReviveSuccesses);
         }
 
         /// <summary>
@@ -923,6 +1027,16 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         /// Gets or sets a value indicating whether 本次探测把它复活了.
         /// </summary>
         public bool Revived { get; init; }
+
+        /// <summary>
+        /// Gets or sets 本次探测之后它的连续成功轮数.
+        /// </summary>
+        public int SuccessStreak { get; init; }
+
+        /// <summary>
+        /// Gets or sets 本次探测时"回池需要连续成功几轮"（含复活次数递增）.
+        /// </summary>
+        public int RequiredSuccesses { get; init; }
     }
 
     /// <summary>
@@ -974,6 +1088,11 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         /// Gets 探测前已禁用、本轮仍不可用的数量（复活失败的那些）.
         /// </summary>
         public int StillDisabled => this.Probes.Count(p => p.WasDisabled && !p.Revived);
+
+        /// <summary>
+        /// Gets 已禁用、探测成功但还在观察期（连续成功未达门槛）的数量.
+        /// </summary>
+        public int PendingRevive => this.Probes.Count(p => p.WasDisabled && !p.Revived && p.Success);
     }
 
     /// <summary>

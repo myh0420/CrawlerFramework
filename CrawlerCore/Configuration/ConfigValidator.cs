@@ -125,9 +125,16 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
                 }
             }
 
-            if (crawlerConfig.Proxy.TestIntervalMinutes <= 0)
+            // 巡检间隔允许 0：0 是"关掉巡检"的合法写法（README 7.7 与实际行为一致），
+            // 旧规则要求 >0，导致手改文件能关、POST /api/config 关不掉——同一条规则两套口径
+            if (crawlerConfig.Proxy.TestIntervalMinutes < 0)
             {
-                result.Errors.Add("TestIntervalMinutes must be greater than 0");
+                result.Errors.Add("TestIntervalMinutes must be 0 (disabled) or greater");
+            }
+
+            if (crawlerConfig.Proxy.ReviveAfterSuccesses is < 1 or > 5)
+            {
+                result.Errors.Add("ReviveAfterSuccesses must be between 1 and 5");
             }
 
             // 种子URL验证

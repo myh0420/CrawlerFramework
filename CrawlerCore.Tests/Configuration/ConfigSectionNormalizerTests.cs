@@ -185,4 +185,45 @@ public sealed class ConfigSectionNormalizerTests
         Assert.True(result.IsValid, string.Join("; ", result.Errors));
         Assert.NotNull(config.CrawlerConfig.Proxy);
     }
+
+    /// <summary>
+    /// <c>testIntervalMinutes = 0</c> 是"关掉巡检"的合法写法：手改文件能关，接口也必须能关.
+    /// </summary>
+    /// <remarks>
+    /// 旧规则要求 &gt;0，于是同一个值出现两套口径：binder 认 0 表示关闭、校验器把 0 判成非法，
+    /// 结果 <c>POST /api/config</c> 关不掉巡检，只能去改文件。现在负数才报错。
+    /// </remarks>
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    [InlineData(-1, false)]
+    public void Validate_TestIntervalMinutes_AllowsZeroButNotNegative(int interval, bool expectedValid)
+    {
+        var config = new AppCrawlerConfig();
+        config.CrawlerConfig.Proxy.TestIntervalMinutes = interval;
+
+        var result = new ConfigValidator().Validate(config);
+
+        Assert.Equal(expectedValid, result.IsValid);
+    }
+
+    /// <summary>
+    /// 复活门槛越界要报错：1~5 之外的值会让迟滞失去意义（0 等于没迟滞，太大等于永不复活）.
+    /// </summary>
+    /// <param name="value">门槛值.</param>
+    /// <param name="expectedValid">是否应通过.</param>
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(5, true)]
+    [InlineData(0, false)]
+    [InlineData(6, false)]
+    public void Validate_ReviveAfterSuccesses_ChecksRange(int value, bool expectedValid)
+    {
+        var config = new AppCrawlerConfig();
+        config.CrawlerConfig.Proxy.ReviveAfterSuccesses = value;
+
+        var result = new ConfigValidator().Validate(config);
+
+        Assert.Equal(expectedValid, result.IsValid);
+    }
 }

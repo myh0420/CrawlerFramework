@@ -73,6 +73,11 @@ public static class ProxyOptionsBinder
             TestIntervalMinutes = int.TryParse(section["testIntervalMinutes"], NumberStyles.Integer, CultureInfo.InvariantCulture, out var interval)
                 ? interval
                 : 30,
+
+            // 复活迟滞：写 0 / 负数就按 1 处理（"至少一轮"），非法值才回落默认 2
+            ReviveAfterSuccesses = int.TryParse(section["reviveAfterSuccesses"], NumberStyles.Integer, CultureInfo.InvariantCulture, out var revive)
+                ? Math.Clamp(revive, 1, ProxyManager.MaxReviveSuccesses)
+                : ProxyManager.DefaultReviveSuccesses,
         };
 
         return options;
@@ -101,6 +106,7 @@ public static class ProxyOptionsBinder
         manager.Strategy = MapStrategy(options.RotationStrategy);
         manager.ProxyUsageEnabled = options.Enabled;
         manager.AllowDirectFallback = options.AllowDirectFallback;
+        manager.ReviveAfterSuccesses = Math.Clamp(options.ReviveAfterSuccesses, 1, ProxyManager.MaxReviveSuccesses);
 
         var desired = options.ProxyUrls
             .Select(ProxyManager.NormalizeProxyAddress)
@@ -179,13 +185,14 @@ public static class ProxyOptionsBinder
         }
 
         logger.LogInformation(
-            "代理配置：启用={Enabled}，地址={Count} 个，策略={Strategy}，代理不可用时={Policy}，探测 URL={TestUrl}，健康巡检={Interval}",
+            "代理配置：启用={Enabled}，地址={Count} 个，策略={Strategy}，代理不可用时={Policy}，探测 URL={TestUrl}，健康巡检={Interval}，复活门槛={Revive} 轮连续成功",
             options.Enabled,
             effectiveCount,
             options.RotationStrategy,
             options.AllowDirectFallback ? "直连" : "拒绝直连",
             string.IsNullOrEmpty(options.TestUrl) ? "未配置（不探测）" : options.TestUrl,
-            options.TestIntervalMinutes <= 0 ? "关闭" : $"每 {options.TestIntervalMinutes} 分钟");
+            options.TestIntervalMinutes <= 0 ? "关闭" : $"每 {options.TestIntervalMinutes} 分钟",
+            Math.Clamp(options.ReviveAfterSuccesses, 1, ProxyManager.MaxReviveSuccesses));
     }
 
     private static bool ReadBool(string? raw, bool fallback)
@@ -247,4 +254,9 @@ public sealed class ProxyOptions
     /// Gets or sets 健康巡检间隔（分钟）；&lt;=0 表示关掉巡检.
     /// </summary>
     public int TestIntervalMinutes { get; set; } = 30;
+
+    /// <summary>
+    /// Gets or sets 复活所需的连续探测成功轮数（基础值，clamp 到 1~5；越大越不容易抖动）.
+    /// </summary>
+    public int ReviveAfterSuccesses { get; set; } = ProxyManager.DefaultReviveSuccesses;
 }
