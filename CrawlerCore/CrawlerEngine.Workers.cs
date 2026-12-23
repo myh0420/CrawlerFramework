@@ -424,8 +424,9 @@ public partial class CrawlerEngine
     /// <returns>任务.</returns>
     /// <remarks>
     /// <para>
-    /// 只在四个条件同时满足时才带：配置开关打开、方法为 GET、上次成功、且内容没被截断。
-    /// 截断这条最容易漏：一旦把"只存了前半段"的页标成 304，它永远不会有补全的机会。
+    /// 只在五个条件同时满足时才带：配置开关打开、方法为 GET、上次成功、内容没被截断、正文不算"壳"。
+    /// 后两条最容易漏：一旦把"只存了前半段"或"只拿到一个空壳"的页标成 304，它就永远没有补全的机会——
+    /// 而这两种页恰恰是最需要重抓的。
     /// </para>
     /// <para>
     /// 读状态失败一律退化为全量抓——条件请求是优化，不能让一次元数据读取失败把整页搞挂。
@@ -462,6 +463,7 @@ public partial class CrawlerEngine
             if (state == null ||
                 state.IsSuccess != true ||
                 state.IsTruncated ||
+                state.IsContentInsufficient ||
                 state.StatusCode is < 200 or >= 300)
             {
                 return;
