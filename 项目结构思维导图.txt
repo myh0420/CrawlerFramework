@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 623 个测试
+    ├── CrawlerCore.Tests                     # 644 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -760,7 +760,7 @@ CrawlerMonitor
    - 实测 H（对照：url=http://1.1.1.1.nip.io:5412/list，白名单仍 ["*.nip.io"]，超时 3s）: failure=1 lastError="拉取超时（3s）"——同样通配，解析到私网报地址判定、解析到公网走到连接阶段
    - 实测 I（重定向第二跳：白名单=["127.0.0.1.nip.io","*.nip.io"]，/to-private → 302 http://127.0.0.2.nip.io:5412/list2）: failure=1 redirects=1 addresses=127.0.0.1，lastError="供应商主机 127.0.0.2.nip.io 解析到非公网地址 127.0.0.2（…）"，供应商日志只有 GET /to-private，没有 /list2
    - 踩坑: E2E 脚本 -Hosts 'a','b' 传给 pwsh -File 被拍平成 "a,b"，TryNormalize 因逗号拒绝 → 白名单静默为空 → allowlistEnforced=false 全放行；这一轮反而证明了"空白名单 = 只校验协议、不查地址"，以及"白名单静默失效时只剩一行提示"
-   - 边界: 精确点名的域名解析到内网仍放行（有意取舍，反转需"允许内网"开关）；不做端口限制；不校验 TLS 证书/SNI 与白名单一致；**通配 + 内网是行为变化**，升级前能拉的通配内网供应商需改成精确主机名
+   - 边界: 精确点名的域名解析到内网仍放行（有意取舍，反转需"允许内网"开关）；端口限制见功能点 52；不校验 TLS 证书/SNI 与白名单一致；**通配 + 内网是行为变化**，升级前能拉的通配内网供应商需改成精确主机名
    - 计数: 单测 584 → 621（+37：地址段 17 私网/保留 + 7 公网、Match 四态/精确优先/通配不覆盖裸域、Check 六种判定、3 个真 socket 集成用例——TcpListener 最简 HTTP + 注入 resolver，断言服务端 0 次连接 / 连到 127.0.0.1 / 字面量不查 DNS）
 51. **凭据不跟重定向走：鉴权头按同源判定**
    - 问题: Authorization / X-Api-Key 原先挂在 HttpClient.DefaultRequestHeaders 上，对这个 client 的每个请求都生效；手动跟重定向的每一跳都是新请求，A 主机 302 到白名单内 B 主机（通配子域/备用域名/CDN）时 Key 一起过去。白名单管"允许访问哪"，不等于"允许把密钥交给谁"
@@ -773,3 +773,15 @@ CrawlerMonitor
    - 实测 K（同主机跨端口 = 不同源，白名单 ["127.0.0.1"]，5412 → 302 → 5413）: run=1 success=1 fetched=1 redirects=1；5412 GET /list auth=yes，5413 GET /list2 auth=no
    - 边界: 供应商跳到另一个需要鉴权的域会 401（宁可 401 不可泄露）；本链路 UseCookies=false 不带 cookie；不校验 Location 里的 query 是否含 token
    - 计数: 单测 621 → 623（+2：跨白名单主机重定向丢 Key、同主机换路径保留 Key）
+52. **白名单按主机+端口判定（`host:port`）**
+   - 问题: 白名单只比主机名，端口不参与判定；同机上的 :9200（Elasticsearch）/ :2375（Docker API）/ :10250（kubelet）都是 HTTP，一个域名指过来就全部进了白名单范围
+   - 更糟的一层: 修前条目校验不放行 ":"，`["127.0.0.1:5412"]` 被判非法后静默丢弃；只剩这一条时名单变空 = 任意主机任意端口（E2E 修前实测 allowedHosts= 空、allowlistEnforced=false）
+   - 改法: TryParseEntry 支持可选 :port（取最后一个冒号、1..65535、多冒号即 IPv6 显式拒绝）；Match(host,port,allowlist) 条目无端口=任意端口、有端口=必须相等；新增 SupplierHostMatch.PortMismatch 第四态
+   - 默认端口: 用 Uri.Port 实际值比较，https://a.com 的端口就是 443，所以 a.com:443 命中、a.com:8443 不命中；不给不带端口的条目隐式补 443
+   - 三个判定点都要过: TryValidateUrl(uri.Port) / ConnectAsync(DnsEndPoint.Port) / SupplierAddressGuard.Check（必须把 PortMismatch 显式 Deny，否则会掉进"通配命中+公网校验"分支被放行）
+   - 实测（TcpListener 假供应商 5413，白名单 127.0.0.1:5412）:
+     修前旧 bin: success=1 fetched=1 allowedHosts= enforced=False; 5413 收到 GET /list host=127.0.0.1:5413
+     修后同配置: success=0 failure=1 lastError="供应商端口 5413 不在白名单内"; allowedHosts=127.0.0.1:5412 enforced=True; hits.log 未生成（没发请求）
+     修后正向（白名单改 127.0.0.1:5413）: success=1 fetched=1，5413 收到 GET /list（功能未被过度收紧）
+   - 边界: 只写 host 仍是任意端口（兼容旧配置）；通配条目不带端口=该域名所有子域所有端口（OR 语义，有单测钉住）；IPv6 字面量不支持；不设"只允许 80/443"策略
+   - 计数: 单测 623 → 644（+21）
