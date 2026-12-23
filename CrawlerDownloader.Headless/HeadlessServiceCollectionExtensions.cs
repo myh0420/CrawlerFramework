@@ -52,6 +52,7 @@ public static class HeadlessServiceCollectionExtensions
                 FallbackTimeout = options.FallbackTimeout,
                 QuarantineThreshold = options.FallbackQuarantineThreshold,
                 QuarantineDuration = options.FallbackQuarantineDuration,
+                MinVisibleTextLength = options.MinVisibleTextLength,
             };
 
             return decorated;

@@ -311,6 +311,12 @@ internal class Program
                     options.FallbackQuarantineDuration = int.TryParse(headless["fallbackQuarantineSeconds"], out var quarantineSeconds) && quarantineSeconds > 0
                         ? TimeSpan.FromSeconds(quarantineSeconds)
                         : TimeSpan.FromMinutes(5);
+
+                    // 判"壳页"看可见文字而不是 HTML 长度：577 字节的完整静态页曾被判成壳页，
+                    // 每抓一次白起一次浏览器（单页 20~27 秒）。这里可调，调大 = 更多页面走浏览器。
+                    options.MinVisibleTextLength = int.TryParse(headless["minVisibleTextLength"], out var minText) && minText >= 0
+                        ? minText
+                        : HeadlessRenderPolicy.DefaultMinVisibleTextLength;
                 });
             }
 

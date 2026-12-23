@@ -77,6 +77,15 @@ public class HeadlessOptions
     public TimeSpan FallbackQuarantineDuration { get; set; } = TimeSpan.FromMinutes(5);
 
     /// <summary>
+    /// Gets or sets 可见文字阈值：低于该长度的页面才视为壳页面并交给浏览器。
+    /// </summary>
+    /// <remarks>
+    /// 不用 HTML 原始长度做判据：577 字节的完整静态页会被误判成壳页（每抓一次白起一次浏览器），
+    /// 而 SPA 壳页的 HTML 可能很长（内联 bundle）。调大 = 更多页面走浏览器，调小 = 更省时间。
+    /// </remarks>
+    public int MinVisibleTextLength { get; set; } = HeadlessRenderPolicy.DefaultMinVisibleTextLength;
+
+    /// <summary>
     /// Gets or sets 单页最多保留多少条 API 响应。
     /// </summary>
     public int MaxCapturedResponses { get; set; } = 20;

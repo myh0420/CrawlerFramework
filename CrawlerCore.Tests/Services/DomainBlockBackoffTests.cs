@@ -203,7 +203,7 @@ public class DomainBlockBackoffTests
         fallback.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
             .ReturnsAsync(new DownloadResult { Url = "https://limited.example.com/page", IsSuccess = true, StatusCode = 200, Content = "<html>渲染出来的</html>" });
 
-        var downloader = new HeadlessFallbackDownloader(primary.Object, fallback.Object, minContentLength: 300);
+        var downloader = new HeadlessFallbackDownloader(primary.Object, fallback.Object, minVisibleTextLength: 300);
         var result = await downloader.DownloadAsync(new CrawlRequest { Url = "https://limited.example.com/page" });
 
         Assert.False(result.IsSuccess);

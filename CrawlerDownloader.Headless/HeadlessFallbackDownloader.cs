@@ -34,9 +34,9 @@ public class HeadlessFallbackDownloader : IDownloader
     private readonly ILogger<HeadlessFallbackDownloader> logger;
 
     /// <summary>
-    /// 判定为"内容过短"的阈值。
+    /// 判定为"几乎没有可见文字"的阈值。
     /// </summary>
-    private readonly int minContentLength;
+    private int minVisibleTextLength;
 
     /// <summary>
     /// 连续超时次数；成功一次即归零.
@@ -54,17 +54,26 @@ public class HeadlessFallbackDownloader : IDownloader
     /// <param name="primary">主下载器，负责常规直连抓取。</param>
     /// <param name="fallback">兜底下载器，负责动态页面渲染。</param>
     /// <param name="logger">日志记录器。</param>
-    /// <param name="minContentLength">内容长度阈值，低于该值视为壳页面。</param>
+    /// <param name="minVisibleTextLength">可见文字阈值，低于该值视为壳页面。</param>
     public HeadlessFallbackDownloader(
         IDownloader primary,
         IDownloader fallback,
         ILogger<HeadlessFallbackDownloader>? logger = null,
-        int minContentLength = HeadlessRenderPolicy.DefaultMinContentLength)
+        int minVisibleTextLength = HeadlessRenderPolicy.DefaultMinVisibleTextLength)
     {
         this.primary = primary ?? throw new ArgumentNullException(nameof(primary));
         this.fallback = fallback ?? throw new ArgumentNullException(nameof(fallback));
         this.logger = logger ?? NullLogger<HeadlessFallbackDownloader>.Instance;
-        this.minContentLength = minContentLength;
+        this.minVisibleTextLength = minVisibleTextLength;
+    }
+
+    /// <summary>
+    /// Gets or sets 可见文字阈值：低于该长度的页面才交给浏览器（调大 = 更多页面走浏览器）.
+    /// </summary>
+    public int MinVisibleTextLength
+    {
+        get => this.minVisibleTextLength;
+        set => this.minVisibleTextLength = value;
     }
 
     /// <summary>
@@ -131,14 +140,15 @@ public class HeadlessFallbackDownloader : IDownloader
             return httpResult;
         }
 
-        if (!HeadlessRenderPolicy.ShouldRender(httpResult, this.minContentLength))
+        if (!HeadlessRenderPolicy.ShouldRender(httpResult, this.minVisibleTextLength))
         {
             return httpResult;
         }
 
         this.logger.LogInformation(
-            "Content looks JS-rendered ({Length} chars), falling back to headless: {Url}",
+            "Content looks JS-rendered (html {HtmlChars} chars, visible text {TextChars} chars), falling back to headless: {Url}",
             httpResult?.Content?.Length ?? 0,
+            HeadlessRenderPolicy.VisibleTextLength(httpResult?.Content),
             request.Url);
 
         // 浏览器通路被隔离时跳过调用，直接落到下面"兜底失败"的处理：坏掉的浏览器

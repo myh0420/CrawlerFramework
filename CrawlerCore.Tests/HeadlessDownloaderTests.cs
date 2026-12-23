@@ -117,6 +117,89 @@ public class HeadlessRenderPolicyTests
 
         Assert.True(HeadlessRenderPolicy.ShouldRender(result));
     }
+
+    [Fact]
+    public void ShouldRender_CompleteSmallStaticPage_ReturnsFalse()
+    {
+        // 回归：example.com 是 577 字节的完整静态页（可见文字约 160 字），
+        // 旧的"HTML < 2048 就当壳页"规则会让它每次抓取都白起一次浏览器（实测 20~27s/页）
+        const string html = "<!doctype html><html lang=en><head><meta charset=utf-8>"
+            + "<title>Example Domain</title><style>html{color-scheme:light dark}</style></head>"
+            + "<body><p>This domain is for use in documentation examples without needing permission. "
+            + "This is not a service; avoid relying on it for testing and monitoring purposes.</p>"
+            + "<script src=/s.js></script></body></html>";
+
+        var result = new DownloadResult { IsSuccess = true, StatusCode = 200, Content = html };
+
+        Assert.True(html.Length < 1024);
+        Assert.True(HeadlessRenderPolicy.VisibleTextLength(html) > HeadlessRenderPolicy.DefaultMinVisibleTextLength);
+        Assert.False(HeadlessRenderPolicy.ShouldRender(result));
+    }
+
+    [Fact]
+    public void ShouldRender_EmptyRootWithAttributes_ReturnsTrue()
+    {
+        // 挂载节点常带 class/data 等属性，旧实现按精确串匹配（<div id="root"></div>）会漏掉
+        var result = new DownloadResult
+        {
+            IsSuccess = true,
+            StatusCode = 200,
+            Content = "<html><body><div class=\"app\" id=\"root\" data-version=\"2\">   </div><script src=/bundle.js></script></body></html>",
+        };
+
+        Assert.True(HeadlessRenderPolicy.ShouldRender(result));
+    }
+
+    [Fact]
+    public void ShouldRender_TextlessPageWithoutKnownRootMarker_ReturnsTrue()
+    {
+        var result = new DownloadResult
+        {
+            IsSuccess = true,
+            StatusCode = 200,
+            Content = "<html><body><div class=\"mount-point\"></div><script src=/static/js/main.8f2c.js></script></body></html>",
+        };
+
+        Assert.True(HeadlessRenderPolicy.ShouldRender(result));
+    }
+
+    [Fact]
+    public void ShouldRender_TextInsideScriptsDoesNotCount()
+    {
+        var filler = new string('文', 5000);
+        var result = new DownloadResult
+        {
+            IsSuccess = true,
+            StatusCode = 200,
+            Content = $"<html><body><div class=\"mount-point\"></div><script>window.__DATA__ = \"{filler}\";</script></body></html>",
+        };
+
+        Assert.Equal(0, HeadlessRenderPolicy.VisibleTextLength(result.Content));
+        Assert.True(HeadlessRenderPolicy.ShouldRender(result));
+    }
+
+    [Fact]
+    public void ShouldRender_ThresholdIsConfigurable()
+    {
+        var result = new DownloadResult
+        {
+            IsSuccess = true,
+            StatusCode = 200,
+            Content = "<html><body><p>" + new string('a', 160) + "</p></body></html>",
+        };
+
+        Assert.False(HeadlessRenderPolicy.ShouldRender(result));
+        Assert.True(HeadlessRenderPolicy.ShouldRender(result, minVisibleTextLength: 200));
+    }
+
+    [Fact]
+    public void VisibleTextLength_IgnoresMarkupScriptsStylesAndComments()
+    {
+        const string html = "<html><head><style>body{color:red}</style></head><body>"
+            + "<!-- 注释不算 --><h1>标题</h1><p>正文内容</p><script>var x = 1;</script></body></html>";
+
+        Assert.Equal("标题 正文内容".Length, HeadlessRenderPolicy.VisibleTextLength(html));
+    }
 }
 
 public class HeadlessServiceCollectionExtensionsTests

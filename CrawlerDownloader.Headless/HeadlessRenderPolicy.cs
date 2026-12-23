@@ -1,4 +1,5 @@
 // CrawlerDownloader.Headless/HeadlessRenderPolicy.cs
+using System.Text.RegularExpressions;
 using CrawlerFramework.CrawlerEntity.Models;
 
 namespace CrawlerFramework.CrawlerDownloader.Headless;
@@ -7,25 +8,34 @@ namespace CrawlerFramework.CrawlerDownloader.Headless;
 /// 判定一次 HTTP 抓取结果是否需要交给无头浏览器重新渲染。
 /// </summary>
 /// <remarks>
-/// 判定目标是把"服务端直出页面"和"JS 渲染壳页面"区分开，避免整站都走浏览器。
-/// 规则全部基于可观察特征，便于单元测试与按站点调参。
+/// <para>判定目标是把"服务端直出页面"和"JS 渲染壳页面"区分开，避免整站都走浏览器。</para>
+/// <para>
+/// 判定依据是**可见文字**加结构性标记，而不是 HTML 的原始长度：一个 577 字节的静态页
+/// （<c>example.com</c>）已经是完整内容，长度规则却会把它判成壳页，于是每抓一次就白起一次
+/// Chromium（实测单页 20~27 秒）。反过来，SPA 壳页的 HTML 也可能很长（内联 bundle、样式），
+/// 长度同样说明不了问题。
+/// </para>
+/// <para>
+/// 因此现在的口径是：**几乎没有可见文字**、或者**空挂载节点且没有服务端注入数据**、
+/// 或者**明说需要启用 JS**，才交给浏览器；有正文的页面一律用直连结果。
+/// </para>
 /// </remarks>
 public static class HeadlessRenderPolicy
 {
     /// <summary>
-    /// 低于该长度的 HTML 通常只是壳页面（主体由 JS 注入）。
+    /// 可见文字少于该长度即视为壳页面（脚本、样式、注释、标签都不算文字）。
     /// </summary>
-    public const int DefaultMinContentLength = 2048;
+    /// <remarks>
+    /// 取值偏小是有意的：这里只负责识别"什么都没有"的页面，宁可漏判让个别薄页面走直连，
+    /// 也不要因为阈值偏高把完整的小静态页整批丢进浏览器。需要按站点收紧时用
+    /// <c>minVisibleTextLength</c> 调大即可（调大 = 更多页面走浏览器）。
+    /// </remarks>
+    public const int DefaultMinVisibleTextLength = 60;
 
     /// <summary>
-    /// 空根节点标记，命中说明页面结构存在但内容尚未注入。
+    /// 空挂载节点的 id 名单：命中且节点内没有子节点，说明内容要靠 JS 注入。
     /// </summary>
-    private static readonly string[] EmptyRootMarkers =
-    [
-        "<div id=\"app\"></div>",
-        "<div id=\"root\"></div>",
-        "<div id=\"___gatsby\"></div>",
-    ];
+    private const string EmptyRootIdPattern = "app|root|__next|___gatsby|nuxt|svelte";
 
     /// <summary>
     /// 服务端注入数据的脚本标记，命中说明 HTML 里已有内容，无需再渲染。
@@ -47,15 +57,51 @@ public static class HeadlessRenderPolicy
         "请启用 javascript",
         "请启用javascript",
         "enable javascript to continue",
+        "you need to enable javascript",
     ];
+
+    /// <summary>
+    /// 空挂载节点：允许 id 前后带其它属性（<c>&lt;div id="root" class="x"&gt;&lt;/div&gt;</c> 也算）。
+    /// </summary>
+    private static readonly Regex EmptyRootRegex = new(
+        $@"<div\b[^>]*\bid\s*=\s*[""'](?:{EmptyRootIdPattern})[""'][^>]*>\s*</div\s*>",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// <c>&lt;script&gt;</c> / <c>&lt;style&gt;</c> 整块，含内容。
+    /// </summary>
+    private static readonly Regex ScriptOrStyleRegex = new(
+        @"<(script|style)\b[^>]*>.*?</\1\s*>",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+
+    /// <summary>
+    /// HTML 注释。
+    /// </summary>
+    private static readonly Regex CommentRegex = new(
+        @"<!--.*?-->",
+        RegexOptions.Singleline | RegexOptions.Compiled);
+
+    /// <summary>
+    /// 任意标签。
+    /// </summary>
+    private static readonly Regex TagRegex = new(
+        @"<[^>]+>",
+        RegexOptions.Compiled);
+
+    /// <summary>
+    /// 连续空白。
+    /// </summary>
+    private static readonly Regex WhitespaceRegex = new(
+        @"\s+",
+        RegexOptions.Compiled);
 
     /// <summary>
     /// 判断是否需要用无头浏览器重新渲染。
     /// </summary>
     /// <param name="httpResult">HTTP 直连抓取结果；为 null 表示未抓到。</param>
-    /// <param name="minContentLength">判定为"内容过短"的阈值。</param>
+    /// <param name="minVisibleTextLength">可见文字低于该长度才算壳页面。</param>
     /// <returns>true 表示应改用无头浏览器渲染。</returns>
-    public static bool ShouldRender(DownloadResult? httpResult, int minContentLength = DefaultMinContentLength)
+    public static bool ShouldRender(DownloadResult? httpResult, int minVisibleTextLength = DefaultMinVisibleTextLength)
     {
         if (httpResult == null)
         {
@@ -79,25 +125,41 @@ public static class HeadlessRenderPolicy
             return true;
         }
 
-        if (content.Length < minContentLength)
-        {
-            return true;
-        }
-
+        // 页面自己说"要开 JS"是最强的信号，不必再算文字
         if (ContainsAny(content, NoScriptMarkers))
         {
             return true;
         }
 
-        // 有空的挂载节点，且没有服务端注入的数据，说明内容要靠 JS 拉取
-        var hasEmptyRoot = ContainsAny(content, EmptyRootMarkers);
-        var hasHydration = ContainsAny(content, HydrationMarkers);
-        if (hasEmptyRoot && !hasHydration)
+        // 有空的挂载节点：没有服务端注入数据就得让浏览器填；有注入数据的交给解析器从 JSON 里取
+        if (EmptyRootRegex.IsMatch(content))
         {
-            return true;
+            return !ContainsAny(content, HydrationMarkers);
         }
 
-        return false;
+        return VisibleTextLength(content) < minVisibleTextLength;
+    }
+
+    /// <summary>
+    /// 统计 HTML 的可见文字长度：去掉脚本/样式/注释/标签后按空白折叠的长度。
+    /// </summary>
+    /// <param name="html">HTML 文本。</param>
+    /// <returns>可见文字长度（字符数）。</returns>
+    /// <remarks>
+    /// 只做长度估算，不做实体解码：<c>&amp;nbsp;</c> 会占几个字符，但这不影响"有没有正文"的判断。
+    /// </remarks>
+    public static int VisibleTextLength(string? html)
+    {
+        if (string.IsNullOrEmpty(html))
+        {
+            return 0;
+        }
+
+        var text = ScriptOrStyleRegex.Replace(html, " ");
+        text = CommentRegex.Replace(text, " ");
+        text = TagRegex.Replace(text, " ");
+        text = WhitespaceRegex.Replace(text, " ").Trim();
+        return text.Length;
     }
 
     /// <summary>
