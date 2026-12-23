@@ -1,6 +1,8 @@
 namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection;
 
+using System;
 using System.Globalization;
+using System.Linq;
 using CrawlerFramework.CrawlerDownloader;
 using CrawlerFramework.CrawlerDownloader.Services;
 using CrawlerFramework.CrawlerEntity.Configuration;
@@ -66,9 +68,58 @@ public static class ProxyOptionsBinder
             AllowDirectFallback = ReadBool(section["allowDirectFallback"], false),
             TestUrl = section["testUrl"]?.Trim() ?? string.Empty,
             TestTimeoutSeconds = (int)Math.Clamp(ReadPositiveInt(section["testTimeoutSeconds"], 8), 1, 120),
+
+            // 巡检间隔：写 0 / 负数就表示"关掉巡检"，不能用"非法即默认 30"把它偷偷打开
+            TestIntervalMinutes = int.TryParse(section["testIntervalMinutes"], NumberStyles.Integer, CultureInfo.InvariantCulture, out var interval)
+                ? interval
+                : 30,
         };
 
         return options;
+    }
+
+    /// <summary>
+    /// 只把配置应用到 <see cref="ProxyManager"/>（不碰下载器）.
+    /// </summary>
+    /// <remarks>
+    /// 健康巡检每轮都读一次配置，所以这里必须是幂等的：地址列表没变就不重建池子——
+    /// <see cref="ProxyManager.ReplaceProxies"/> 会清空成功/失败计数，每轮重建等于把
+    /// 自动禁用判据和延迟样本一起抹零，"巡检"反而会让坏代理永远禁不掉。
+    /// </remarks>
+    /// <param name="manager">代理管理器.</param>
+    /// <param name="options">配置，null 时不动.</param>
+    /// <returns>池子里的代理数量.</returns>
+    public static int ApplyToManager(ProxyManager manager, ProxyOptions? options)
+    {
+        ArgumentNullException.ThrowIfNull(manager);
+
+        if (options == null)
+        {
+            return manager.GetAllProxies().Count;
+        }
+
+        manager.Strategy = MapStrategy(options.RotationStrategy);
+        manager.ProxyUsageEnabled = options.Enabled;
+        manager.AllowDirectFallback = options.AllowDirectFallback;
+
+        var desired = options.ProxyUrls
+            .Select(ProxyManager.NormalizeProxyAddress)
+            .Where(address => !string.IsNullOrEmpty(address))
+            .Select(address => address!)
+            .OrderBy(address => address, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        var current = manager.GetAllProxies()
+            .Select(proxy => proxy.Address)
+            .OrderBy(address => address, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        if (!desired.SequenceEqual(current, StringComparer.OrdinalIgnoreCase))
+        {
+            return manager.ReplaceProxies(options.ProxyUrls);
+        }
+
+        return current.Length;
     }
 
     /// <summary>
@@ -128,12 +179,13 @@ public static class ProxyOptionsBinder
         }
 
         logger.LogInformation(
-            "代理配置：启用={Enabled}，地址={Count} 个，策略={Strategy}，代理不可用时={Policy}，探测 URL={TestUrl}",
+            "代理配置：启用={Enabled}，地址={Count} 个，策略={Strategy}，代理不可用时={Policy}，探测 URL={TestUrl}，健康巡检={Interval}",
             options.Enabled,
             effectiveCount,
             options.RotationStrategy,
             options.AllowDirectFallback ? "直连" : "拒绝直连",
-            string.IsNullOrEmpty(options.TestUrl) ? "未配置（不探测）" : options.TestUrl);
+            string.IsNullOrEmpty(options.TestUrl) ? "未配置（不探测）" : options.TestUrl,
+            options.TestIntervalMinutes <= 0 ? "关闭" : $"每 {options.TestIntervalMinutes} 分钟");
     }
 
     private static bool ReadBool(string? raw, bool fallback)
@@ -190,4 +242,9 @@ public sealed class ProxyOptions
     /// Gets or sets 单项探测超时（秒）.
     /// </summary>
     public int TestTimeoutSeconds { get; set; } = 8;
+
+    /// <summary>
+    /// Gets or sets 健康巡检间隔（分钟）；&lt;=0 表示关掉巡检.
+    /// </summary>
+    public int TestIntervalMinutes { get; set; } = 30;
 }

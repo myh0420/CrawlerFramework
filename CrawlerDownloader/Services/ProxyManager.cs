@@ -76,6 +76,31 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         /// </summary>
         public int LatencySamples => this.latencySamples;
 
+        /// <summary>
+        /// 上次健康探测时间（UTC）；从未探测为 <see cref="DateTime.MinValue"/>.
+        /// </summary>
+        public DateTime LastProbeAt { get; private set; }
+
+        /// <summary>
+        /// 上次探测是否成功；null 表示从未探测过（≠失败）.
+        /// </summary>
+        public bool? LastProbeSuccess { get; private set; }
+
+        /// <summary>
+        /// 连续探测失败次数；探测成功清零. 用来区分"这次刚好被限流"和"这个代理彻底死了".
+        /// </summary>
+        public int ProbeFailCount { get; private set; }
+
+        /// <summary>
+        /// 被巡检复活（重新启用）的次数.
+        /// </summary>
+        public int ReviveCount { get; private set; }
+
+        /// <summary>
+        /// 上次探测的失败原因（截断到 200 字符）；探测成功清空.
+        /// </summary>
+        public string LastProbeError { get; private set; } = string.Empty;
+
         private double latencySumMs;
         private int latencySamples;
         private readonly Lock latencyLock = new();
@@ -97,6 +122,46 @@ namespace CrawlerFramework.CrawlerDownloader.Services
                 this.latencySumMs += elapsedMs;
                 this.latencySamples++;
             }
+        }
+
+        /// <summary>
+        /// 记一次探测结果（只动探测状态，不碰流量计数）.
+        /// </summary>
+        /// <param name="success">是否成功.</param>
+        /// <param name="error">失败原因，成功时忽略.</param>
+        internal void RecordProbe(bool success, string? error)
+        {
+            this.LastProbeAt = DateTime.UtcNow;
+            this.LastProbeSuccess = success;
+
+            if (success)
+            {
+                this.ProbeFailCount = 0;
+                this.LastProbeError = string.Empty;
+                return;
+            }
+
+            this.ProbeFailCount++;
+            this.LastProbeError = string.IsNullOrEmpty(error)
+                ? string.Empty
+                : (error.Length <= 200 ? error : error[..200]);
+        }
+
+        /// <summary>
+        /// 探测成功后复活：重新启用并清掉失败窗口.
+        /// </summary>
+        /// <remarks>
+        /// 必须清 <see cref="FailCount"/>：自动禁用条件是 <c>FailCount&gt;=5 &amp;&amp; SuccessRate&lt;0.2</c>，
+        /// 只把 <c>IsEnabled</c> 翻回 true 的话，复活后第一次失败就会立刻再被禁用，复活等于装饰。
+        /// 历史并没有被抹掉——<see cref="ReviveCount"/> 记着复活过几次，<see cref="SuccessCount"/> 也保留。
+        /// </remarks>
+        internal void Revive()
+        {
+            this.ReviveCount++;
+            this.FailCount = 0;
+            this.ProbeFailCount = 0;
+            this.LastProbeError = string.Empty;
+            this.IsEnabled = true;
         }
 
         /// <summary>
@@ -406,8 +471,10 @@ namespace CrawlerFramework.CrawlerDownloader.Services
                         this._stickyProxy = null;
                     }
 
-                    // 如果连续失败次数过多，暂时禁用代理
-                    if (proxy.FailCount >= 5 && proxy.SuccessRate < 0.2)
+                    // 如果连续失败次数过多，暂时禁用代理。
+                    // 必须判 IsEnabled：条件一旦成立会一直成立，每次失败都打一遍"已禁用"，
+                    // 日志里看着像反复禁用了好几次，实际只发生过一次
+                    if (proxy.IsEnabled && proxy.FailCount >= 5 && proxy.SuccessRate < 0.2)
                     {
                         proxy.IsEnabled = false;
                         _logger?.LogWarning("Disabled proxy due to poor performance: {Proxy}", proxy.Address);
@@ -513,9 +580,23 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         }
 
         /// <summary>
+        /// 把配置里的代理地址归一化成池子里用的地址（<c>协议://主机:端口</c>，不含凭据）.
+        /// </summary>
+        /// <remarks>
+        /// 给"配置里的地址和池子里的是不是同一批"这类比较用：归一化口径必须和真正建池子的地方一致，
+        /// 否则巡检每轮都会误判成"列表变了"而重建池子（清掉成败计数与延迟样本）。
+        /// </remarks>
+        /// <param name="proxyUrl">配置里的地址.</param>
+        /// <returns>归一化地址；解析不出时 null.</returns>
+        public static string? NormalizeProxyAddress(string proxyUrl)
+        {
+            return ParseProxyString(proxyUrl, null, null)?.Address;
+        }
+
+        /// <summary>
         /// 解析代理字符串
         /// </summary>
-        private static ProxyServer? ParseProxyString(string proxyString, string? username, string? password)
+        internal static ProxyServer? ParseProxyString(string proxyString, string? username, string? password)
         {
             if (string.IsNullOrWhiteSpace(proxyString))
                 return null;
@@ -560,6 +641,176 @@ namespace CrawlerFramework.CrawlerDownloader.Services
 
             return handler;
         }
+
+        /// <summary>
+        /// 健康探测单个代理：不污染流量计数，成功时复活被自动禁用的代理.
+        /// </summary>
+        /// <remarks>
+        /// 与 <see cref="TestProxyAsync"/> 的区别是口径：探测是"我们主动去问它还活着吗"，
+        /// 不是一次抓取。以前探测会把一次 GET 记成 SuccessCount++，成功率被自己的体检抬高，
+        /// 自动禁用判据跟着失真。现在流量计数只由真实抓取写入。
+        /// </remarks>
+        /// <param name="proxy">要探测的代理（可以是已禁用的——复活就靠这个）.</param>
+        /// <param name="testUrl">探测 URL.</param>
+        /// <param name="timeoutSeconds">超时（秒），clamp 到 1~120.</param>
+        /// <param name="cancellationToken">取消令牌.</param>
+        /// <returns>单个代理的探测结果.</returns>
+        public async Task<ProxyProbeResult> ProbeAsync(
+            ProxyServer proxy,
+            string testUrl,
+            int timeoutSeconds = 8,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(proxy);
+
+            var wasDisabled = !proxy.IsEnabled;
+            var timeout = Math.Clamp(timeoutSeconds, 1, 120);
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var success = false;
+            string? error = null;
+
+            try
+            {
+                using var handler = this.CreateHttpClientHandler(proxy);
+                using var client = new HttpClient(handler)
+                {
+                    Timeout = TimeSpan.FromSeconds(timeout),
+                };
+                client.DefaultRequestHeaders.Add("User-Agent", ProbeUserAgent);
+
+                using var response = await client
+                    .GetAsync(testUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                    .ConfigureAwait(false);
+
+                success = response.IsSuccessStatusCode;
+                if (!success)
+                {
+                    error = $"HTTP {(int)response.StatusCode}";
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                // HttpClient.Timeout 抛的是 TaskCanceledException：报成"超时"比抛原始英文有用
+                error = $"探测超时（{timeout}s）";
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+            }
+
+            watch.Stop();
+            var latencyMs = watch.Elapsed.TotalMilliseconds;
+            var revived = false;
+
+            lock (_lockObject)
+            {
+                proxy.RecordProbe(success, error);
+
+                if (success)
+                {
+                    proxy.RecordLatency(latencyMs);
+                    if (!proxy.IsEnabled)
+                    {
+                        proxy.Revive();
+                        revived = true;
+                    }
+                }
+            }
+
+            if (revived)
+            {
+                _logger?.LogInformation("代理健康探测成功，重新启用：{Proxy}", proxy.Address);
+            }
+            else if (!success)
+            {
+                _logger?.LogDebug("代理健康探测失败：{Proxy}，{Error}", proxy.Address, error ?? "Unknown");
+            }
+
+            return new ProxyProbeResult
+            {
+                Address = proxy.Address,
+                Success = success,
+                LatencyMs = latencyMs,
+                Error = error,
+                WasDisabled = wasDisabled,
+                Revived = revived,
+            };
+        }
+
+        /// <summary>
+        /// 巡检整个代理池（含已被自动禁用的），并发上限 8，避免一次体检把自己打成小规模压测.
+        /// </summary>
+        /// <param name="testUrl">探测 URL.</param>
+        /// <param name="timeoutSeconds">单个代理超时（秒）.</param>
+        /// <param name="cancellationToken">取消令牌.</param>
+        /// <returns>本轮巡检报告.</returns>
+        public async Task<ProxyHealthReport> HealthCheckAsync(
+            string testUrl,
+            int timeoutSeconds = 8,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(testUrl);
+
+            var proxies = this.GetAllProxies();
+            var startedAt = DateTime.UtcNow;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var results = new ProxyProbeResult[proxies.Count];
+
+            using (var gate = new SemaphoreSlim(MaxProbeParallelism))
+            {
+                var tasks = proxies.Select(async (proxy, index) =>
+                {
+                    await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        results[index] = await this
+                            .ProbeAsync(proxy, testUrl, timeoutSeconds, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                });
+
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+            }
+
+            watch.Stop();
+            var report = new ProxyHealthReport
+            {
+                StartedAt = startedAt,
+                DurationMs = watch.Elapsed.TotalMilliseconds,
+                TestUrl = testUrl,
+                TimeoutSeconds = Math.Clamp(timeoutSeconds, 1, 120),
+                Probes = results.Where(r => r != null).ToArray(),
+            };
+
+            _logger?.LogInformation(
+                "代理健康巡检：{Working}/{Total} 可用，复活 {Revived} 个，仍不可用 {Down} 个，耗时 {Ms}ms",
+                report.Working,
+                report.Total,
+                report.Revived,
+                report.StillDisabled,
+                (int)report.DurationMs);
+
+            return report;
+        }
+
+        /// <summary>
+        /// 探测用的 User-Agent（与抓取用同一族，免得"探测能过、抓取被拦"）.
+        /// </summary>
+        private const string ProbeUserAgent =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+        /// <summary>
+        /// 一轮巡检的并发上限.
+        /// </summary>
+        public const int MaxProbeParallelism = 8;
 
         /// <summary>
         /// 测试代理是否可用
@@ -636,6 +887,93 @@ namespace CrawlerFramework.CrawlerDownloader.Services
 
             return workingProxies;
         }
+    }
+
+    /// <summary>
+    /// 单个代理的探测结果.
+    /// </summary>
+    public sealed class ProxyProbeResult
+    {
+        /// <summary>
+        /// Gets or sets 代理地址（协议 + 主机 + 端口，不含凭据）.
+        /// </summary>
+        public string Address { get; init; } = string.Empty;
+
+        /// <summary>
+        /// Gets or sets a value indicating whether 本次探测是否成功.
+        /// </summary>
+        public bool Success { get; init; }
+
+        /// <summary>
+        /// Gets or sets 本次探测耗时（毫秒）.
+        /// </summary>
+        public double LatencyMs { get; init; }
+
+        /// <summary>
+        /// Gets or sets 失败原因；成功为 null.
+        /// </summary>
+        public string? Error { get; init; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether 探测前它是否已被禁用.
+        /// </summary>
+        public bool WasDisabled { get; init; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether 本次探测把它复活了.
+        /// </summary>
+        public bool Revived { get; init; }
+    }
+
+    /// <summary>
+    /// 一轮代理巡检的报告.
+    /// </summary>
+    public sealed class ProxyHealthReport
+    {
+        /// <summary>
+        /// Gets or sets 开始时间（UTC）.
+        /// </summary>
+        public DateTime StartedAt { get; init; }
+
+        /// <summary>
+        /// Gets or sets 总耗时（毫秒）.
+        /// </summary>
+        public double DurationMs { get; init; }
+
+        /// <summary>
+        /// Gets or sets 本轮用的探测 URL.
+        /// </summary>
+        public string TestUrl { get; init; } = string.Empty;
+
+        /// <summary>
+        /// Gets or sets 单个代理的超时（秒）.
+        /// </summary>
+        public int TimeoutSeconds { get; init; }
+
+        /// <summary>
+        /// Gets or sets 每个代理的探测结果.
+        /// </summary>
+        public IReadOnlyList<ProxyProbeResult> Probes { get; init; } = [];
+
+        /// <summary>
+        /// Gets 参检代理数.
+        /// </summary>
+        public int Total => this.Probes.Count;
+
+        /// <summary>
+        /// Gets 探测成功的数量.
+        /// </summary>
+        public int Working => this.Probes.Count(p => p.Success);
+
+        /// <summary>
+        /// Gets 本轮复活的数量.
+        /// </summary>
+        public int Revived => this.Probes.Count(p => p.Revived);
+
+        /// <summary>
+        /// Gets 探测前已禁用、本轮仍不可用的数量（复活失败的那些）.
+        /// </summary>
+        public int StillDisabled => this.Probes.Count(p => p.WasDisabled && !p.Revived);
     }
 
     /// <summary>

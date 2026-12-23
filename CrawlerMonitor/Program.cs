@@ -286,6 +286,17 @@ internal class Program
             // 添加下载器
             services.AddCrawlerDownloader(useProxies: false);
 
+            // 代理健康巡检：把 crawlerConfig:Proxy:testIntervalMinutes 真的接上线。
+            // 以前这个键只在配置页里存在——校验器认、能改、回 200，但没有任何定时探测，
+            // 代理被自动禁用后只能重启或手工 POST /proxies/test 才能回来。
+            // 巡检器同理：构造参数是非泛型 ILogger?，必须显式给 ILogger<ProxyHealthMonitor>，
+            // 否则"为什么没巡检"那条 Debug 永远写不出来
+            services.AddSingleton<CrawlerFramework.CrawlerDownloader.Services.ProxyHealthMonitor>(sp =>
+                new CrawlerFramework.CrawlerDownloader.Services.ProxyHealthMonitor(
+                    sp.GetRequiredService<CrawlerFramework.CrawlerDownloader.Services.ProxyManager>(),
+                    sp.GetService<ILogger<CrawlerFramework.CrawlerDownloader.Services.ProxyHealthMonitor>>()));
+            services.AddHostedService<ProxyHealthHostedService>();
+
             // 动态渲染兜底：默认开启，配 enabled=false 才关；浏览器起不来只在日志里报警，不影响直连抓取。
             // 打开后仅在直连结果是 JS 壳页时才启动浏览器，同时捕获 XHR/fetch 的 JSON 响应。
             var headless = configuration.GetSection("crawlerConfig:Headless");

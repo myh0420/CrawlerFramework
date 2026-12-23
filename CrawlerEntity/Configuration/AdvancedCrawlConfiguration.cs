@@ -1,6 +1,7 @@
 // CrawlerEntity/Configuration/AdvancedCrawlConfiguration.cs
 using System;
 using System.Collections.Generic;
+using System.Text.Json.Serialization;
 
 namespace  CrawlerFramework.CrawlerEntity.Configuration;
 
@@ -228,6 +229,11 @@ public sealed record DedupHostRule(string Host, bool? Enabled, int? MinDuplicate
 /// <summary>
 /// 代理轮换策略
 /// </summary>
+/// <remarks>
+/// 必须带宽松转换器：没有它，配置文件里写 <c>"roundRobin"</c> 会让整份配置反序列化失败，
+/// 配置接口随即退回默认值（代理看着像没配）。详见 <see cref="LenientEnumJsonConverter{TEnum}"/>。
+/// </remarks>
+[JsonConverter(typeof(LenientEnumJsonConverter<ProxyRotationStrategy>))]
 public enum ProxyRotationStrategy
 {
     /// <summary>

@@ -93,6 +93,11 @@ public class MonitorController : ControllerBase
     private readonly CrawlerFramework.CrawlerDownloader.Services.ProxyManager? proxyManager;
 
     /// <summary>
+    /// 代理健康巡检（未注册时为 null，此时不报 health 段）.
+    /// </summary>
+    private readonly CrawlerFramework.CrawlerDownloader.Services.ProxyHealthMonitor? proxyHealthMonitor;
+
+    /// <summary>
     /// 初始化 <see cref="MonitorController"/> 类的新实例.
     /// </summary>
     /// <param name="crawlerEngine">爬虫引擎.</param>
@@ -108,6 +113,7 @@ public class MonitorController : ControllerBase
     /// <param name="shellDiagnostics">壳页按域名诊断.</param>
     /// <param name="antiBotEvasionService">反爬规避服务（会话 Cookie）.</param>
     /// <param name="proxyManager">代理管理器.</param>
+    /// <param name="proxyHealthMonitor">代理健康巡检.</param>
     public MonitorController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider,
         IMetadataStore metadataStore, CapabilityProbe capabilityProbe, ILogger<MonitorController> logger,
         IConfiguration? configuration = null, BlobGarbageCollector? blobGarbageCollector = null,
@@ -116,7 +122,8 @@ public class MonitorController : ControllerBase
         StorageStartupState? storageStartup = null,
         ShellPageDiagnostics? shellDiagnostics = null,
         IAntiBotEvasionService? antiBotEvasionService = null,
-        CrawlerFramework.CrawlerDownloader.Services.ProxyManager? proxyManager = null)
+        CrawlerFramework.CrawlerDownloader.Services.ProxyManager? proxyManager = null,
+        CrawlerFramework.CrawlerDownloader.Services.ProxyHealthMonitor? proxyHealthMonitor = null)
     {
         this.crawlerEngine = crawlerEngine ?? throw new ArgumentNullException(nameof(crawlerEngine), "爬虫引擎参数不能为空");
         this.storageProvider = storageProvider ?? throw new ArgumentNullException(nameof(storageProvider), "存储提供程序参数不能为空");
@@ -131,6 +138,7 @@ public class MonitorController : ControllerBase
         this.shellDiagnostics = shellDiagnostics;
         this.antiBotEvasionService = antiBotEvasionService;
         this.proxyManager = proxyManager;
+        this.proxyHealthMonitor = proxyHealthMonitor;
     }
 
     /// <summary>
@@ -172,6 +180,11 @@ public class MonitorController : ControllerBase
                 // 三个定时维护任务的上次/下次/结果：以前只能翻日志，现在一个接口就能答
                 // "它昨晚跑了吗、跑成没跑成、还欠多少、下次什么时候"
                 Maintenance = this.maintenanceStatus?.Snapshot(),
+
+                // 代理池与巡检：全在内存里，存储没就绪也能答。
+                // "代理开没开、还有几个能用、巡检到底跑没跑"以前只有 /proxies 能答，
+                // 而看板上第一个被打开的是 /status。
+                Proxy = this.BuildProxySummary(),
             };
 
             return this.Ok(status);
@@ -1192,15 +1205,29 @@ public class MonitorController : ControllerBase
                 ? Math.Clamp(configured, 1, 120)
                 : 8);
 
-        var working = await this.proxyManager.TestAllProxiesAsync(url, timeout);
+        // 手工探测走巡检同一条路：不是抓取，所以不记 SuccessCount/FailCount；
+        // 探测成功的已禁用代理会就地复活（否则"测着是好的、抓取还是不用它"）。
+        var report = await this.proxyManager.HealthCheckAsync(url, timeout);
+        this.proxyHealthMonitor?.NoteReport(report);
 
         return this.Ok(new
         {
             success = true,
             testUrl = url,
             timeoutSeconds = timeout,
-            total = proxies.Count,
-            working = working.Count,
+            total = report.Total,
+            working = report.Working,
+            revived = report.Revived,
+            durationMs = Math.Round(report.DurationMs, 1),
+            probes = report.Probes.Select(p => new
+            {
+                p.Address,
+                p.Success,
+                LatencyMs = Math.Round(p.LatencyMs, 1),
+                p.Error,
+                p.WasDisabled,
+                p.Revived,
+            }),
             proxies = this.BuildProxyPayload(),
         });
     }
@@ -1234,13 +1261,88 @@ public class MonitorController : ControllerBase
                 LatencySamples = p.LatencySamples,
                 p.LastUsed,
                 p.LastFailed,
+
+                // 探测口径与流量口径分开：LastProbeSuccess=null 表示"从来没探测过"，
+                // 不能和 false（探测过但失败）混成一个布尔
+                p.LastProbeAt,
+                p.LastProbeSuccess,
+                p.ProbeFailCount,
+                p.ReviveCount,
+                p.LastProbeError,
             }),
+            Health = this.BuildProxyHealthPayload(),
             Hint = all.Count == 0
                 ? "没有代理。crawlerConfig:Proxy:enabled=true 且 proxyUrls 非空才会走代理"
                 : this.proxyManager?.AllowDirectFallback == true
                     ? "代理不可用时会直连（真实出口 IP 会暴露），日志里有一条 Warning"
                     : "代理不可用时拒绝直连（fail-closed）",
             Timestamp = DateTime.UtcNow,
+        };
+    }
+
+    /// <summary>
+    /// 组装巡检状态段.
+    /// </summary>
+    /// <returns>巡检状态；未注册巡检器时 null.</returns>
+    private object? BuildProxyHealthPayload()
+    {
+        var monitor = this.proxyHealthMonitor;
+        if (monitor == null)
+        {
+            return null;
+        }
+
+        var last = monitor.LastReport;
+
+        return new
+        {
+            monitor.Enabled,
+            IntervalMinutes = monitor.Interval > TimeSpan.Zero ? (int)Math.Round(monitor.Interval.TotalMinutes) : 0,
+            monitor.TestUrl,
+            monitor.TimeoutSeconds,
+            monitor.IsRunning,
+            monitor.RunCount,
+            monitor.LastRunAt,
+            LastDurationMs = monitor.LastDurationMs.HasValue ? Math.Round(monitor.LastDurationMs.Value, 1) : (double?)null,
+            monitor.NextRunAt,
+
+            // 为什么没在巡检：空串表示"正常开着"。这一条是整套巡检里最容易被忽略的部分——
+            // 巡检没开和巡检开了但每次都跳过，在日志里长得一样，在响应里必须分开
+            monitor.SkipReason,
+            LastReport = last == null
+                ? null
+                : new
+                {
+                    last.StartedAt,
+                    DurationMs = Math.Round(last.DurationMs, 1),
+                    last.TestUrl,
+                    last.Total,
+                    last.Working,
+                    last.Revived,
+                    last.StillDisabled,
+                },
+        };
+    }
+
+    /// <summary>
+    /// 组装 /status 里的代理摘要（不含每个代理的明细）.
+    /// </summary>
+    /// <returns>代理摘要；未注册代理管理器时 null.</returns>
+    private object? BuildProxySummary()
+    {
+        if (this.proxyManager == null)
+        {
+            return null;
+        }
+
+        return new
+        {
+            Enabled = this.proxyManager.ProxyUsageEnabled,
+            Count = this.proxyManager.GetAllProxies().Count,
+            Available = this.proxyManager.GetAvailableProxyCount(),
+            Strategy = this.proxyManager.Strategy.ToString(),
+            AllowDirectFallback = this.proxyManager.AllowDirectFallback,
+            Health = this.BuildProxyHealthPayload(),
         };
     }
 

@@ -528,7 +528,11 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
         public static IServiceCollection AddCrawlerDownloader(this IServiceCollection services, bool useProxies = false)
         {
             // 注册下载器相关服务
-            services.TryAddSingleton<ProxyManager>();
+            // 代理管理器：构造参数是非泛型 ILogger?，容器里只注册了 ILogger<T>，
+            // 直接 TryAddSingleton<ProxyManager>() 会一路给 null——代理被禁用、巡检复活、
+            // "Added proxy" 这些日志一条都不会出现，运维只能看到 API 里的数字变了却查不到原因。
+            services.TryAddSingleton<ProxyManager>(sp =>
+                new ProxyManager(sp.GetService<ILogger<ProxyManager>>()));
             services.TryAddSingleton<RotatingUserAgentService>();
             
             // 确保AdvancedCrawlConfiguration已注册
