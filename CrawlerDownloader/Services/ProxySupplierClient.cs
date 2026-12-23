@@ -274,14 +274,15 @@ public sealed class ProxySupplierClient
     }
 
     /// <summary>
-    /// 判断主机是否落在白名单内（空名单 = 放行）.
+    /// 判断主机与端口是否落在白名单内（空名单 = 放行）.
     /// </summary>
     /// <param name="host">待判断主机.</param>
+    /// <param name="port">实际端口.</param>
     /// <param name="allowedHosts">白名单.</param>
     /// <returns>是否允许.</returns>
     /// <remarks>规则与配置校验共用 <see cref="CrawlerEntity.Configuration.SupplierHostAllowList"/>，避免"校验一套、运行一套"。</remarks>
-    public static bool IsHostAllowed(string? host, IReadOnlyCollection<string>? allowedHosts)
-        => CrawlerEntity.Configuration.SupplierHostAllowList.IsAllowed(host, allowedHosts);
+    public static bool IsHostAllowed(string? host, int port, IReadOnlyCollection<string>? allowedHosts)
+        => CrawlerEntity.Configuration.SupplierHostAllowList.IsAllowed(host, port, allowedHosts);
 
     /// <summary>
     /// 校验并规范化一条白名单项（去空白、小写、去掉结尾点）.
@@ -368,10 +369,15 @@ public sealed class ProxySupplierClient
             return false;
         }
 
-        if (!IsHostAllowed(uri.Host, allowedHosts))
+        // 端口一起判：白名单管的是"允许访问哪个服务"，同主机换端口就是另一个服务
+        // （:9200 Elasticsearch、:2375 Docker API 都长这样），只比主机名等于把它们全放进来
+        if (!IsHostAllowed(uri.Host, uri.Port, allowedHosts))
         {
-            // 只报主机名，不回显完整 URL：可能带 token
-            error = $"供应商主机 {uri.Host} 不在白名单内（crawlerConfig:Proxy:supplierAllowedHosts）";
+            // 只报主机名/端口，不回显完整 URL：可能带 token
+            error = CrawlerEntity.Configuration.SupplierHostAllowList.Match(uri.Host, uri.Port, allowedHosts)
+                == CrawlerEntity.Configuration.SupplierHostMatch.PortMismatch
+                ? $"供应商端口 {uri.Port} 不在白名单内（条目可写 host:port，crawlerConfig:Proxy:supplierAllowedHosts）"
+                : $"供应商主机 {uri.Host} 不在白名单内（crawlerConfig:Proxy:supplierAllowedHosts）";
             return false;
         }
 
@@ -419,7 +425,13 @@ public sealed class ProxySupplierClient
         var port = context.DnsEndPoint.Port;
 
         // 每一跳（含重定向）都会重新走这里：白名单与地址校验没有"已经查过一次"的豁免
-        var match = SupplierHostAllowList.Match(host, allowedHosts);
+        var match = SupplierHostAllowList.Match(host, port, allowedHosts);
+        if (match == SupplierHostMatch.PortMismatch)
+        {
+            throw new SupplierAddressRejectedException(
+                $"供应商端口 {port} 不在白名单内（条目可写 host:port，crawlerConfig:Proxy:supplierAllowedHosts）");
+        }
+
         if (match == SupplierHostMatch.None)
         {
             throw new SupplierAddressRejectedException(

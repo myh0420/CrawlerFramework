@@ -7,6 +7,7 @@ namespace CrawlerFramework.CrawlerCore.Tests.Services;
 using System.Net;
 using System.Text;
 using CrawlerFramework.CrawlerDownloader.Services;
+using CrawlerFramework.CrawlerEntity.Configuration;
 using Xunit;
 
 /// <summary>
@@ -140,8 +141,8 @@ public sealed class ProxySupplierTests
     [Fact]
     public void IsHostAllowed_EmptyAllowlist_AllowsAnyHost()
     {
-        Assert.True(ProxySupplierClient.IsHostAllowed("127.0.0.1", []));
-        Assert.True(ProxySupplierClient.IsHostAllowed("supplier.test", null));
+        Assert.True(ProxySupplierClient.IsHostAllowed("127.0.0.1", 9200, []));
+        Assert.True(ProxySupplierClient.IsHostAllowed("supplier.test", 443, null));
     }
 
     /// <summary>
@@ -157,24 +158,164 @@ public sealed class ProxySupplierTests
     [InlineData("supplier.test", "evil.test", false)]
     public void IsHostAllowed_MatchRules(string pattern, string host, bool expected)
     {
-        Assert.Equal(expected, ProxySupplierClient.IsHostAllowed(host, [pattern]));
+        // 条目不带端口 = 该主机任意端口，所以这里用 443 与 8443 结果相同
+        Assert.Equal(expected, ProxySupplierClient.IsHostAllowed(host, 443, [pattern]));
+        Assert.Equal(expected, ProxySupplierClient.IsHostAllowed(host, 8443, [pattern]));
     }
 
     /// <summary>
-    /// 白名单条目只接受主机名：协议、端口、路径、裸星号都是"看着配了、实际匹配不上"的写法，必须拒。
+    /// 白名单条目只接受 host 或 host:port：协议、路径、裸星号都是"看着配了、实际匹配不上"的写法，必须拒。
     /// </summary>
     [Theory]
     [InlineData("https://supplier.test", false)]
-    [InlineData("supplier.test:8443", false)]
     [InlineData("supplier.test/api", false)]
     [InlineData("*", false)]
     [InlineData("a..b", false)]
+    [InlineData("supplier.test:", false)]
+    [InlineData("supplier.test:0", false)]
+    [InlineData("supplier.test:65536", false)]
+    [InlineData("supplier.test:abc", false)]
+    [InlineData("[::1]:8080", false)]
     [InlineData("-.test", true)]
     [InlineData("*.supplier.test", true)]
     [InlineData(" supplier.test ", true)]
+    [InlineData("supplier.test:8443", true)]
+    [InlineData("*.supplier.test:8443", true)]
     public void TryNormalizeAllowedHost_RejectsDecoratedEntries(string entry, bool expected)
     {
         Assert.Equal(expected, ProxySupplierClient.TryNormalizeAllowedHost(entry, out _));
+    }
+
+    /// <summary>
+    /// 端口规范化：去前导零、通配保留前缀；不隐式补默认端口（443/80 要自己写）。
+    /// </summary>
+    [Theory]
+    [InlineData("Supplier.Test:08443", "supplier.test:8443")]
+    [InlineData("*.Supplier.Test:443", "*.supplier.test:443")]
+    [InlineData("supplier.test", "supplier.test")]
+    public void TryNormalizeAllowedHost_NormalizesPort(string entry, string expected)
+    {
+        Assert.True(ProxySupplierClient.TryNormalizeAllowedHost(entry, out var normalized));
+        Assert.Equal(expected, normalized);
+    }
+
+    /// <summary>
+    /// 端口必须参与命中判定：同主机换端口就是另一个服务（:9200 / :2375 这类），只比主机名等于全放进来。
+    /// </summary>
+    [Theory]
+    [InlineData("supplier.test", "supplier.test:8443", 8443, SupplierHostMatch.Exact, null)]
+    [InlineData("supplier.test", "supplier.test:8443", 443, SupplierHostMatch.PortMismatch, null)]
+    [InlineData("supplier.test", "supplier.test:443", 443, SupplierHostMatch.Exact, null)]
+    [InlineData("supplier.test", "supplier.test", 9200, SupplierHostMatch.Exact, null)]
+    [InlineData("api.supplier.test", "*.supplier.test:8443", 8443, SupplierHostMatch.Wildcard, null)]
+    [InlineData("api.supplier.test", "*.supplier.test:8443", 443, SupplierHostMatch.None, null)]
+    [InlineData("supplier.test", "supplier.test:8443", 443, SupplierHostMatch.PortMismatch, "other.test:8443")]
+    public void Match_ConsidersPort(string host, string pattern, int port, SupplierHostMatch expected, string? extra)
+    {
+        var allowlist = extra == null ? new[] { pattern } : new[] { pattern, extra };
+
+        Assert.Equal(
+            expected,
+            SupplierHostAllowList.Match(host, port, allowlist));
+    }
+
+    /// <summary>
+    /// 同主机多条端口：命中的那条算数，不在任何一条里的端口报 PortMismatch（不是"主机不在白名单"）。
+    /// </summary>
+    [Fact]
+    public void Match_SameHostMultiplePorts()
+    {
+        string[] allowlist = ["supplier.test:5412", "supplier.test:5413"];
+
+        Assert.Equal(SupplierHostMatch.Exact, SupplierHostAllowList.Match("supplier.test", 5413, allowlist));
+        Assert.Equal(SupplierHostMatch.PortMismatch, SupplierHostAllowList.Match("supplier.test", 5414, allowlist));
+    }
+
+    /// <summary>
+    /// 通配条目不带端口就是"该域名下所有子域的所有端口"——这是 OR 语义的直接后果，写明并用测试钉住，
+    /// 免得有人以为写了 *.a.com 再写 api.a.com:8443 就能把 api 收窄到 8443。
+    /// </summary>
+    [Fact]
+    public void Match_WildcardWithoutPort_StillCoversExplicitPortSibling()
+    {
+        string[] allowlist = ["*.supplier.test", "api.supplier.test:8443"];
+
+        Assert.Equal(
+            SupplierHostMatch.Wildcard,
+            SupplierHostAllowList.Match("api.supplier.test", 9000, allowlist));
+    }
+
+    /// <summary>
+    /// 端口不符要在"发请求之前"就挡住，并且错误信息指向端口而不是主机。
+    /// </summary>
+    [Fact]
+    public async Task FetchAsync_PortNotInAllowlist_FailsBeforeSending()
+    {
+        var calls = 0;
+        var client = new ProxySupplierClient(
+            null,
+            new StubHandler(_ =>
+            {
+                calls++;
+                return Text("10.0.0.1:8080");
+            }));
+
+        var result = await client.FetchAsync(
+            "http://supplier.test:9200/list",
+            null,
+            allowedHosts: ["supplier.test:5412"]);
+
+        Assert.False(result.Success);
+        Assert.Contains("端口", result.Error);
+        Assert.DoesNotContain("主机", result.Error);
+        Assert.Equal(0, calls);
+    }
+
+    /// <summary>
+    /// 显式写 :443 要能匹配 https 的默认端口（Uri.Port 已归一，不做"省略即默认"的另算一套）。
+    /// </summary>
+    [Fact]
+    public async Task FetchAsync_ExplicitDefaultPort_MatchesHttpsDefault()
+    {
+        var client = new ProxySupplierClient(
+            null,
+            new StubHandler(_ => Text("10.0.0.1:8080")));
+
+        var result = await client.FetchAsync(
+            "https://supplier.test/list",
+            null,
+            allowedHosts: ["supplier.test:443"]);
+
+        Assert.True(result.Success);
+        Assert.Single(result.Entries);
+    }
+
+    /// <summary>
+    /// 重定向跨端口也算换服务：白名单只给了 5412，302 到同主机的 5413 必须拒。
+    /// </summary>
+    [Fact]
+    public async Task FetchAsync_RedirectToDisallowedPort_IsRejected()
+    {
+        var calls = 0;
+        var client = new ProxySupplierClient(
+            null,
+            new StubHandler(_ =>
+            {
+                calls++;
+                var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+                redirect.Headers.Location = new Uri("http://supplier.test:5413/list2");
+                return redirect;
+            }));
+
+        var result = await client.FetchAsync(
+            "http://supplier.test:5412/list",
+            null,
+            allowedHosts: ["supplier.test:5412"]);
+
+        Assert.False(result.Success);
+        Assert.Contains("重定向被拒绝", result.Error);
+        Assert.Contains("端口", result.Error);
+        Assert.Equal(1, calls);
     }
 
     /// <summary>

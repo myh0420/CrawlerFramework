@@ -169,6 +169,13 @@ public static class SupplierAddressGuard
             return SupplierAddressDecision.Deny($"供应商主机 {host} 不在白名单内（crawlerConfig:Proxy:supplierAllowedHosts）");
         }
 
+        if (match == SupplierHostMatch.PortMismatch)
+        {
+            // 主机在名单内、端口不对：这是拒绝，不能落到"通配命中 + 公网校验"那条路上
+            return SupplierAddressDecision.Deny(
+                $"供应商主机 {host} 的端口不在白名单允许范围内（条目可写 host:port，crawlerConfig:Proxy:supplierAllowedHosts）");
+        }
+
         if (addresses == null || addresses.Count == 0)
         {
             // 解析不出地址就是不可用：宁可不更新，也别让连接层自己再解析一次（那次解析不受控）

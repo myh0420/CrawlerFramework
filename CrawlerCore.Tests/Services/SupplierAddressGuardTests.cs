@@ -68,10 +68,10 @@ public sealed class SupplierAddressGuardTests
     [Fact]
     public void Match_DistinguishesExactAndWildcard()
     {
-        Assert.Equal(SupplierHostMatch.Any, SupplierHostAllowList.Match("anything.test", []));
-        Assert.Equal(SupplierHostMatch.None, SupplierHostAllowList.Match("anything.test", ["supplier.test"]));
-        Assert.Equal(SupplierHostMatch.Exact, SupplierHostAllowList.Match("supplier.test", ["supplier.test"]));
-        Assert.Equal(SupplierHostMatch.Wildcard, SupplierHostAllowList.Match("api.supplier.test", ["*.supplier.test"]));
+        Assert.Equal(SupplierHostMatch.Any, SupplierHostAllowList.Match("anything.test", 443, []));
+        Assert.Equal(SupplierHostMatch.None, SupplierHostAllowList.Match("anything.test", 443, ["supplier.test"]));
+        Assert.Equal(SupplierHostMatch.Exact, SupplierHostAllowList.Match("supplier.test", 443, ["supplier.test"]));
+        Assert.Equal(SupplierHostMatch.Wildcard, SupplierHostAllowList.Match("api.supplier.test", 443, ["*.supplier.test"]));
     }
 
     /// <summary>
@@ -82,7 +82,7 @@ public sealed class SupplierAddressGuardTests
     {
         Assert.Equal(
             SupplierHostMatch.Exact,
-            SupplierHostAllowList.Match("api.supplier.test", ["*.supplier.test", "api.supplier.test"]));
+            SupplierHostAllowList.Match("api.supplier.test", 443, ["*.supplier.test", "api.supplier.test"]));
     }
 
     /// <summary>
@@ -91,8 +91,8 @@ public sealed class SupplierAddressGuardTests
     [Fact]
     public void Match_WildcardDoesNotCoverBareDomain()
     {
-        Assert.Equal(SupplierHostMatch.None, SupplierHostAllowList.Match("supplier.test", ["*.supplier.test"]));
-        Assert.Equal(SupplierHostMatch.None, SupplierHostAllowList.Match("notsupplier.test", ["*.supplier.test"]));
+        Assert.Equal(SupplierHostMatch.None, SupplierHostAllowList.Match("supplier.test", 443, ["*.supplier.test"]));
+        Assert.Equal(SupplierHostMatch.None, SupplierHostAllowList.Match("notsupplier.test", 443, ["*.supplier.test"]));
     }
 
     /// <summary>
