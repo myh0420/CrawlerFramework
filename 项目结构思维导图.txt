@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 584 个测试
+    ├── CrawlerCore.Tests                     # 621 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -744,3 +744,21 @@ CrawlerMonitor
    - 踩坑: {draft: crawlerConfig子对象} 会让 Draft 绑定成"没有 crawlerConfig 节点"，校验一路绿灯返回 isValid:true——必须 {draft:{crawlerConfig:{...}}}；与第 27 节"写入漏外层覆盖整份配置"是同一条规则的两种错法
    - 边界: 空白名单 = 只校验协议（兼容非安全默认）；DNS rebinding 未覆盖（校验 host 字符串不校验解析后 IP）；端口不限；IPv6 字面量进不了白名单（启用白名单时 IPv6 目标一律不可达）；多供应商需全部列进同一份名单
    - 计数: 单测 561 → 584（+23，含 Theory 展开：空名单放行、精确/通配 7 种边界、TryNormalize 8 种、白名单外 0 请求、跨主机重定向被拒、同主机跟随、超 3 跳、缺 Location、refresher 只留合法条目、空白名单不启用）
+50. **DNS rebinding 收口：解析结果校验 + 解析与连接合一**
+   - 问题: 15.62 的白名单只判主机字符串，判不了"这个名字现在解析到哪"；只把 127.0.0.1 挡在"主机名不在白名单"这一层，通配子域解析到内网照穿（第 28 节自己写下的第一条未解决）
+   - "再查一次 DNS"是假的: 校验用一次 Dns.GetHostAddresses、handler 连接时又解析一次，两次之间的窗口足够换掉 IP（TTL=0 权威应答 / 污染缓存）；判断标准是"校验的对象和连接的对象是不是同一个值"
+   - 连接层: CreateDirectHandler 由 HttpClientHandler 换成 SocketsHttpHandler + ConnectCallback；回调内解析 → 白名单判定 → 地址判定 → Socket.ConnectAsync(校验过的 IPEndPoint) → NetworkStream；TLS 仍由 handler 在流上做，SNI 用原 host
+   - 字面量短路: IPAddress.TryParse 命中就不查 DNS（127.0.0.1 不进解析器，也就没法被 hosts 改写）
+   - 判定语义: SupplierHostAllowList.Match 返回 Any/Exact/Wildcard/None（精确优先）；Any（空名单）不查地址、Exact（点名）不限地址、Wildcard（通配）要求解析结果全是公网
+   - 地址段: 0/8、10/8、100.64/10、127/8、169.254/16（云元数据）、172.16/12、192.168/16、192.0.0/24、192.0.2/24、198.18/15、198.51.100/24、203.0.113/24、224/4、240/4、::1、::、fc00::/7、fe80::/10、ff00::/8、2001:db8::/32；IPv4-mapped 先 MapToIPv4 再判
+   - 混合解析: [公网, 私网] 整体拒绝，不做"挑公网那个连"（rebinding 反复切换图的就是"总有一次被容忍"）
+   - 可观测: ProxySupplierFetchResult.ResolvedAddresses（ConnectCallback 建连成功时回写，仅成功才记）/ refresher.LastAddresses / 成功日志带地址 / /proxies 的 supplier.lastAddresses
+   - 计数修正: redirects 提到 try 外，最外层异常返回也带上（第一跳成功、第二跳被地址判定拒绝时报 1 而不是 0）
+   - 实测 E（url=http://127.0.0.1.nip.io:5412/list，白名单=["*.nip.io"]）: failure=1 fetched=0 redirects=0 addresses=，lastError="供应商主机 127.0.0.1.nip.io 解析到非公网地址 127.0.0.1（通配白名单只允许公网地址；需要访问内网请把该主机精确写进 supplierAllowedHosts）"，池子 0 条，供应商日志 0 请求
+   - 实测 F（同 url，白名单=["127.0.0.1.nip.io"]）: success=1 fetched=3 redirects=1 addresses=127.0.0.1，applied{added:3}，池子 9201/9202/9203 enabled，日志 GET /list → GET /list2
+   - 实测 G（回归：url=http://127.0.0.1:5412/list，白名单=["127.0.0.1"]）: success=1 fetched=3 redirects=1 addresses=127.0.0.1（字面量不查 DNS）
+   - 实测 H（对照：url=http://1.1.1.1.nip.io:5412/list，白名单仍 ["*.nip.io"]，超时 3s）: failure=1 lastError="拉取超时（3s）"——同样通配，解析到私网报地址判定、解析到公网走到连接阶段
+   - 实测 I（重定向第二跳：白名单=["127.0.0.1.nip.io","*.nip.io"]，/to-private → 302 http://127.0.0.2.nip.io:5412/list2）: failure=1 redirects=1 addresses=127.0.0.1，lastError="供应商主机 127.0.0.2.nip.io 解析到非公网地址 127.0.0.2（…）"，供应商日志只有 GET /to-private，没有 /list2
+   - 踩坑: E2E 脚本 -Hosts 'a','b' 传给 pwsh -File 被拍平成 "a,b"，TryNormalize 因逗号拒绝 → 白名单静默为空 → allowlistEnforced=false 全放行；这一轮反而证明了"空白名单 = 只校验协议、不查地址"，以及"白名单静默失效时只剩一行提示"
+   - 边界: 精确点名的域名解析到内网仍放行（有意取舍，反转需"允许内网"开关）；不做端口限制；不校验 TLS 证书/SNI 与白名单一致；**通配 + 内网是行为变化**，升级前能拉的通配内网供应商需改成精确主机名
+   - 计数: 单测 584 → 621（+37：地址段 17 私网/保留 + 7 公网、Match 四态/精确优先/通配不覆盖裸域、Check 六种判定、3 个真 socket 集成用例——TcpListener 最简 HTTP + 注入 resolver，断言服务端 0 次连接 / 连到 127.0.0.1 / 字面量不查 DNS）
