@@ -47,4 +47,23 @@ public interface IAntiBotEvasionService : ICrawlerComponent
     /// <param name="response">HTTP响应消息.</param>
     /// <param name="url">请求的URL.</param>
     void ProcessResponseCookies(HttpResponseMessage response, string url);
+
+    /// <summary>
+    /// 把当前 Cookie 落盘（未开启持久化时为空操作）.
+    /// </summary>
+    /// <returns>表示异步操作的任务.</returns>
+    Task SaveCookiesAsync();
+
+    /// <summary>
+    /// 取 Cookie 的只读快照（**不含值**）.
+    /// </summary>
+    /// <returns>快照.</returns>
+    Task<CookieSessionSnapshot> GetCookieSnapshotAsync();
+
+    /// <summary>
+    /// 清空 Cookie；指定 <paramref name="host"/> 时只清该主机.
+    /// </summary>
+    /// <param name="host">主机名；为空表示全部清空.</param>
+    /// <returns>清空后剩余的主机数.</returns>
+    Task<int> ClearCookiesAsync(string? host);
 }

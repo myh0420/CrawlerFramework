@@ -327,6 +327,24 @@ internal class Program
             // 添加解析器
             services.AddCrawlerParser();
 
+            // 会话 Cookie：初始注入（手工贴登录态）+ 可选落盘（默认关闭——Cookie 往往就是凭据本身）。
+            // 先注册配置对象，AntiBotEvasionService 构造时按可选参数取。
+            var sessionSection = configuration.GetSection("crawlerConfig:Session");
+            var sessionConfig = new CrawlerFramework.CrawlerEntity.Configuration.SessionConfig
+            {
+                PersistCookies = bool.TryParse(sessionSection["persistCookies"], out var persistCookies) && persistCookies,
+                CookieFile = sessionSection["cookieFile"],
+            };
+            foreach (var child in sessionSection.GetSection("seedCookies").GetChildren())
+            {
+                if (!string.IsNullOrWhiteSpace(child.Key) && !string.IsNullOrWhiteSpace(child.Value))
+                {
+                    sessionConfig.SeedCookies[child.Key] = child.Value!;
+                }
+            }
+
+            services.AddSingleton(sessionConfig);
+
             // 添加调度器
             services.AddCrawlerScheduler();
 

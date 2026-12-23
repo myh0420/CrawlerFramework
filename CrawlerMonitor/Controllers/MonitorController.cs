@@ -83,6 +83,11 @@ public class MonitorController : ControllerBase
     private readonly ShellPageDiagnostics? shellDiagnostics;
 
     /// <summary>
+    /// 反爬规避服务（用来读/存会话 Cookie；未注册时为 null）.
+    /// </summary>
+    private readonly IAntiBotEvasionService? antiBotEvasionService;
+
+    /// <summary>
     /// 初始化 <see cref="MonitorController"/> 类的新实例.
     /// </summary>
     /// <param name="crawlerEngine">爬虫引擎.</param>
@@ -96,13 +101,15 @@ public class MonitorController : ControllerBase
     /// <param name="maintenanceStatus">维护任务运行状态.</param>
     /// <param name="storageStartup">存储初始化状态.</param>
     /// <param name="shellDiagnostics">壳页按域名诊断.</param>
+    /// <param name="antiBotEvasionService">反爬规避服务（会话 Cookie）.</param>
     public MonitorController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider,
         IMetadataStore metadataStore, CapabilityProbe capabilityProbe, ILogger<MonitorController> logger,
         IConfiguration? configuration = null, BlobGarbageCollector? blobGarbageCollector = null,
         MaintenanceConfirmationStore? confirmationStore = null,
         MaintenanceStatusRegistry? maintenanceStatus = null,
         StorageStartupState? storageStartup = null,
-        ShellPageDiagnostics? shellDiagnostics = null)
+        ShellPageDiagnostics? shellDiagnostics = null,
+        IAntiBotEvasionService? antiBotEvasionService = null)
     {
         this.crawlerEngine = crawlerEngine ?? throw new ArgumentNullException(nameof(crawlerEngine), "爬虫引擎参数不能为空");
         this.storageProvider = storageProvider ?? throw new ArgumentNullException(nameof(storageProvider), "存储提供程序参数不能为空");
@@ -115,6 +122,7 @@ public class MonitorController : ControllerBase
         this.maintenanceStatus = maintenanceStatus;
         this.storageStartup = storageStartup;
         this.shellDiagnostics = shellDiagnostics;
+        this.antiBotEvasionService = antiBotEvasionService;
     }
 
     /// <summary>
@@ -1056,6 +1064,60 @@ public class MonitorController : ControllerBase
                 : "lastVisibleTextChars 远低于 minVisibleTextLength = 真壳；接近阈值 = 导航文字够、正文靠 JS，按站点上调阈值",
             Timestamp = DateTime.UtcNow,
         };
+    }
+
+    /// <summary>
+    /// 获取会话 Cookie 的只读快照（按主机分组，**不含 Cookie 值**）.
+    /// </summary>
+    /// <returns>快照.</returns>
+    [HttpGet("session/cookies")]
+    public async Task<IActionResult> GetSessionCookies()
+    {
+        if (this.antiBotEvasionService == null)
+        {
+            return this.Ok(new { enabled = false, hint = "反爬规避服务未注册，Cookie 会话不可用" });
+        }
+
+        var snapshot = await this.antiBotEvasionService.GetCookieSnapshotAsync();
+
+        // 只回名字与过期时间：调试"登录态还在不在"不需要值，回显值等于给监控页开个泄密口子
+        return this.Ok(snapshot);
+    }
+
+    /// <summary>
+    /// 把当前 Cookie 立刻落盘（改完配置看不到文件时用）.
+    /// </summary>
+    /// <returns>落盘后的快照.</returns>
+    [HttpPost("session/cookies/save")]
+    [LoopbackOnly]
+    public async Task<IActionResult> SaveSessionCookies()
+    {
+        if (this.antiBotEvasionService == null)
+        {
+            return this.StatusCode(503, new { error = "反爬规避服务未注册" });
+        }
+
+        await this.antiBotEvasionService.SaveCookiesAsync();
+        return this.Ok(await this.antiBotEvasionService.GetCookieSnapshotAsync());
+    }
+
+    /// <summary>
+    /// 清空会话 Cookie（可只清一个主机）.
+    /// </summary>
+    /// <param name="host">主机名；留空清空全部.</param>
+    /// <returns>清理结果.</returns>
+    [HttpDelete("session/cookies")]
+    [LoopbackOnly]
+    public async Task<IActionResult> ClearSessionCookies([FromQuery] string? host = null)
+    {
+        if (this.antiBotEvasionService == null)
+        {
+            return this.StatusCode(503, new { error = "反爬规避服务未注册" });
+        }
+
+        var remainingHosts = await this.antiBotEvasionService.ClearCookiesAsync(host);
+        this.logger.LogInformation("Session cookies cleared (host: {Host}, remaining hosts: {Remaining})", host ?? "all", remainingHosts);
+        return this.Ok(new { success = true, remainingHosts, snapshot = await this.antiBotEvasionService.GetCookieSnapshotAsync() });
     }
 
     /// <summary>
