@@ -449,6 +449,16 @@ internal sealed class MiniHttpServer : IAsyncDisposable
     /// </summary>
     public string? ForcedContentEncoding { get; set; }
 
+    /// <summary>
+    /// Gets or sets 200 响应里带的 Last-Modified（它落在 Content.Headers 上，不在 response.Headers）.
+    /// </summary>
+    public string? LastModified { get; set; } = "Tue, 01 Dec 2026 08:00:00 GMT";
+
+    /// <summary>
+    /// Gets or sets a value indicating whether 一律回 304（带 ETag、无正文）——模拟"服务端确认内容没变".
+    /// </summary>
+    public bool NotModified { get; set; }
+
     public IReadOnlyList<string> Requests
     {
         get
@@ -518,6 +528,17 @@ internal sealed class MiniHttpServer : IAsyncDisposable
                     this.requests.Add(header);
                 }
 
+                if (this.NotModified)
+                {
+                    var notModifiedHeader = new StringBuilder();
+                    notModifiedHeader.Append("HTTP/1.1 304 Not Modified\r\n");
+                    notModifiedHeader.Append($"ETag: {this.ETag}\r\n");
+                    notModifiedHeader.Append("Connection: close\r\n\r\n");
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(notModifiedHeader.ToString()));
+                    await stream.FlushAsync();
+                    return;
+                }
+
                 if (this.Gzip)
                 {
                     await WriteEncodedAsync(stream, Compress(this.body, "gzip"), "gzip", this.contentType);
@@ -566,6 +587,10 @@ internal sealed class MiniHttpServer : IAsyncDisposable
                 headerBuilder.Append(isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
                 headerBuilder.Append($"Content-Type: {this.contentType}\r\n");
                 headerBuilder.Append($"ETag: {this.ETag}\r\n");
+                if (this.LastModified != null)
+                {
+                    headerBuilder.Append($"Last-Modified: {this.LastModified}\r\n");
+                }
                 headerBuilder.Append("Accept-Ranges: bytes\r\n");
                 if (isPartial)
                 {

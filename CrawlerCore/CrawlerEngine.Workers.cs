@@ -213,6 +213,10 @@ public partial class CrawlerEngine
 
             cancellationToken.ThrowIfCancellationRequested();
 
+            // 条件请求：上次成功、内容完整、且拿到过 ETag/Last-Modified 时，带上 If-None-Match / If-Modified-Since。
+            // 服务端回 304 就等于"这一页没变"，后面整条 解析→去重→存储 都可以跳过。
+            await this.ApplyConditionalHeadersAsync(request, crawlConfig).ConfigureAwait(false);
+
             // 下载阶段
             var downloadResult = await this.DownloadContentAsync(request);
             if (downloadResult == null)
@@ -251,6 +255,15 @@ public partial class CrawlerEngine
 
             // 抓成功一次就累计恢复计数，被封过的域名会随成功次数逐级放开
             this.ReportDomainSuccess(request.Url);
+
+            // 304：内容没变。不解析、不重写存储，只把"什么时候确认过"往前推。
+            // 放在解析之前是重点——304 没有正文，交给解析器只会得到一条空结果，
+            // 然后被"解析失败"计数污染，或者更糟：把空内容当成新版本写进库里。
+            if (downloadResult.NotModified)
+            {
+                await this.HandleNotModifiedAsync(request).ConfigureAwait(false);
+                return;
+            }
 
             // 记录域名性能数据用于动态调整任务优先级
             try
@@ -401,6 +414,124 @@ public partial class CrawlerEngine
                 Exception = ex,
             });
         }
+    }
+
+    /// <summary>
+    /// 给"上次抓到过"的地址补上条件请求头.
+    /// </summary>
+    /// <param name="request">当前请求（原地补 <see cref="CrawlRequest.AdditionalHeaders"/>）.</param>
+    /// <param name="config">本次运行配置.</param>
+    /// <returns>任务.</returns>
+    /// <remarks>
+    /// <para>
+    /// 只在四个条件同时满足时才带：配置开关打开、方法为 GET、上次成功、且内容没被截断。
+    /// 截断这条最容易漏：一旦把"只存了前半段"的页标成 304，它永远不会有补全的机会。
+    /// </para>
+    /// <para>
+    /// 读状态失败一律退化为全量抓——条件请求是优化，不能让一次元数据读取失败把整页搞挂。
+    /// </para>
+    /// </remarks>
+    private async Task ApplyConditionalHeadersAsync(CrawlRequest request, CrawlConfiguration? config)
+    {
+        if (config != null && !config.ConditionalRequests)
+        {
+            return;
+        }
+
+        if (request.Method != CrawlMethod.GET)
+        {
+            return;
+        }
+
+        // 调用方显式指定了条件头就尊重它（自定义增量抓取场景）
+        if (request.AdditionalHeaders.ContainsKey("If-None-Match") ||
+            request.AdditionalHeaders.ContainsKey("If-Modified-Since"))
+        {
+            return;
+        }
+
+        var store = this.metadataStore ?? this.storage as IMetadataStore;
+        if (store == null)
+        {
+            return;
+        }
+
+        try
+        {
+            var state = await store.GetUrlStateAsync(request.Url).ConfigureAwait(false);
+            if (state == null ||
+                state.IsSuccess != true ||
+                state.IsTruncated ||
+                state.StatusCode is < 200 or >= 300)
+            {
+                return;
+            }
+
+            var hasETag = !string.IsNullOrEmpty(state.ETag);
+            var hasLastModified = !string.IsNullOrEmpty(state.LastModified);
+            if (!hasETag && !hasLastModified)
+            {
+                return;
+            }
+
+            if (hasETag)
+            {
+                request.AdditionalHeaders["If-None-Match"] = state.ETag;
+            }
+
+            if (hasLastModified)
+            {
+                request.AdditionalHeaders["If-Modified-Since"] = state.LastModified;
+            }
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogDebug(ex, "读取 URL 状态失败，本页按全量抓取处理：{Url}", request.Url);
+        }
+    }
+
+    /// <summary>
+    /// 处理 304（内容没变）：刷新状态时间、计数、结束这一页.
+    /// </summary>
+    /// <param name="request">当前请求.</param>
+    /// <returns>任务.</returns>
+    /// <remarks>
+    /// <para>
+    /// 不重写内容文件：上次那份还在盘上，重写一遍只会得到同样的字节。
+    /// 也不触发 <see cref="OnCrawlCompleted"/>——那事件代表"抓到了一页内容"，304 没有内容；
+    /// 消费方若按事件数统计"抓了多少页"，把 304 混进去会让数字虚高。
+    /// </para>
+    /// </remarks>
+    private async Task HandleNotModifiedAsync(CrawlRequest request)
+    {
+        var total = Interlocked.Increment(ref this.notModifiedCounter);
+
+        // 304 是"省掉一次下载"的直接证据：字节数、解析、存储三笔都省了，值得一条 Information
+        this.logger.LogInformation(
+            "Not modified (304): {Url} 复用上次内容（本轮累计 {Count} 页）",
+            request.Url,
+            total);
+
+        var store = this.metadataStore ?? this.storage as IMetadataStore;
+        if (store != null)
+        {
+            try
+            {
+                var state = await store.GetUrlStateAsync(request.Url).ConfigureAwait(false);
+                if (state != null)
+                {
+                    // 只改"什么时候确认过"：ETag/Last-Modified 保留，下次继续带条件头
+                    state.ProcessedAt = DateTime.UtcNow;
+                    await store.SaveUrlStateAsync(state).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogWarning(ex, "刷新 URL 状态失败（304 后）：{Url}", request.Url);
+            }
+        }
+
+        await this.scheduler.CompleteAsync(request).ConfigureAwait(false);
     }
 
     /// <summary>

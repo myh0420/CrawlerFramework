@@ -63,6 +63,29 @@ namespace  CrawlerFramework.CrawlerEntity.Models
         public bool? IsSuccess { get; set; }
 
         /// <summary>
+        /// Gets or sets 服务端返回的 ETag（原样保存，含 <c>W/</c> 弱校验前缀）.
+        /// </summary>
+        /// <remarks>
+        /// 存它是为了下次带 <c>If-None-Match</c> 做条件请求：内容没变时服务端回 304，
+        /// 这一页就不用再下载正文、解析、重写存储。老数据没有该字段，缺失即"没有校验器"。
+        /// </remarks>
+        public string ETag { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Gets or sets 服务端返回的 Last-Modified（原样保存，直接可作 <c>If-Modified-Since</c>）.
+        /// </summary>
+        /// <remarks>ETag 缺失时退化为它；两者都没有就只能全量重抓。</remarks>
+        public string LastModified { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Gets or sets 上次抓到的内容是否被截断.
+        /// </summary>
+        /// <remarks>
+        /// 截断页不能带条件头：304 会让"只存了前半段"这件事永远修不回来。
+        /// </remarks>
+        public bool IsTruncated { get; set; }
+
+        /// <summary>
         /// Gets or sets a value indicating whether 内容只有空壳（该渲染但没渲染出来）；
         /// 这类记录 HTTP 是成功的，统计上要和真失败分开计数.
         /// </summary>

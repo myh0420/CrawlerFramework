@@ -121,6 +121,10 @@ public partial class CrawlerEngine
             this.currentStatistics.TotalUrlsProcessed = this.scheduler.ProcessedCount;
             this.currentStatistics.ErrorCount = this.scheduler.ErrorCount;
             this.currentStatistics.SuccessCount = this.scheduler.ProcessedCount - this.scheduler.ErrorCount;
+
+            // 304 的页也算"处理完成"，所以它是 SuccessCount 的子集（不是另一类）：
+            // 想知道"这一轮真正抓到了多少新内容"，用 success - notModified
+            this.currentStatistics.NotModifiedCount = Volatile.Read(ref this.notModifiedCounter);
             this.currentStatistics.LastUpdateTime = DateTime.UtcNow;
         }
 

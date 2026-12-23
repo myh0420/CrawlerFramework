@@ -9,6 +9,7 @@ namespace CrawlerFramework.CrawlerDownloader
     using System.Collections.Concurrent;
     using System.IO;
     using System.IO.Compression;
+    using System.Net;
     using System.Net.Http;
     using System.Security.Cryptography;
     using System.Text;
@@ -1035,6 +1036,34 @@ namespace CrawlerFramework.CrawlerDownloader
                     }
                 }
 
+                // 304 必须先接住：HttpResponseMessage.IsSuccessStatusCode 对 304 返回 false（它属于 3xx），
+                // 落到下面的失败分支会被当成错误重试满三轮——每次"确认没变"白打三个请求。
+                // 304 没有正文，所以也不进 BuildDownloadResultAsync（那里会按内容类型走文本/二进制两条路）。
+                if (response.StatusCode == HttpStatusCode.NotModified)
+                {
+                    this.logger.LogDebug("Not modified (304) for {Url}, the stored copy is still current", request.Url);
+
+                    // 304 说明这条链路是通的：代理同样要记一次成功，否则健康巡检会把它算成"没探过"
+                    if (currentProxy != null)
+                    {
+                        this.proxyManager?.RecordSuccess(currentProxy, stopwatch.Elapsed.TotalMilliseconds);
+                    }
+
+                    return new DownloadResult
+                    {
+                        Url = request.Url,
+                        StatusCode = (int)HttpStatusCode.NotModified,
+                        IsSuccess = true,
+                        NotModified = true,
+                        Content = string.Empty,
+                        RawData = [],
+                        ContentLength = 0,
+                        ContentType = response.Content.Headers.ContentType?.MediaType ?? string.Empty,
+                        DownloadTimeMs = stopwatch.ElapsedMilliseconds,
+                        Headers = CollectResponseHeaders(response),
+                    };
+                }
+
                 if (!response.IsSuccessStatusCode)
                 {
                     // 记录代理失败并抛出下载异常
@@ -1151,8 +1180,90 @@ namespace CrawlerFramework.CrawlerDownloader
                 message.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, deflate, br");
             }
 
+            // 调用方显式给的请求头。以前这个字典只在 OpenTelemetry span 里被遍历一遍，
+            // 从来没有真正加进请求——"配了、日志里能看到、抓包却没有"。
+            // 优先级：受保护头（续传/定位）不可改 > 调用方的值 > 下载器内置默认值。
+            if (request.AdditionalHeaders is { Count: > 0 })
+            {
+                foreach (var header in request.AdditionalHeaders)
+                {
+                    if (string.IsNullOrWhiteSpace(header.Key))
+                    {
+                        continue;
+                    }
+
+                    if (ProtectedRequestHeaders.Contains(header.Key))
+                    {
+                        this.logger.LogWarning(
+                            "AdditionalHeaders 中的 {Header} 被忽略：该头由下载器管理（续传/主机定位），覆盖会破坏请求语义",
+                            header.Key);
+                        continue;
+                    }
+
+                    if (message.Headers.Contains(header.Key))
+                    {
+                        // 显式配置覆盖内置默认值，而不是追加成多值（多值会让 Accept-Encoding 之类变成 "gzip, gzip"）
+                        message.Headers.Remove(header.Key);
+                    }
+
+                    if (!message.Headers.TryAddWithoutValidation(header.Key, header.Value))
+                    {
+                        this.logger.LogWarning(
+                            "AdditionalHeaders 中的 {Header} 未能加入请求（请求侧不允许该头，或值不合法）",
+                            header.Key);
+                    }
+                }
+            }
+
             return message;
         }
+
+        /// <summary>
+        /// 收集响应头（含内容头）.
+        /// </summary>
+        /// <param name="response">HTTP 响应.</param>
+        /// <returns>头字典（大小写不敏感）.</returns>
+        /// <remarks>
+        /// <c>Last-Modified</c> / <c>Content-Type</c> / <c>Content-Length</c> 挂在 <c>response.Content.Headers</c> 上，
+        /// 只读 <c>response.Headers</c> 会漏掉它们——而 <c>Last-Modified</c> 正是条件请求的两个校验器之一。
+        /// </remarks>
+        private static Dictionary<string, string> CollectResponseHeaders(HttpResponseMessage response)
+        {
+            var headers = response.Headers.ToDictionary(
+                h => h.Key,
+                h => string.Join(",", h.Value),
+                StringComparer.OrdinalIgnoreCase);
+
+            if (response.Content != null)
+            {
+                foreach (var header in response.Content.Headers)
+                {
+                    headers[header.Key] = string.Join(",", header.Value);
+                }
+            }
+
+            return headers;
+        }
+
+        /// <summary>
+        /// 下载器自己管理、不允许被 <see cref="CrawlRequest.AdditionalHeaders"/> 覆盖的请求头.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// <c>Range</c> / <c>If-Range</c>：续传语义。用户随手配一个会把"从断点追加"变成"从偏移 0 追加"，
+        /// 拼出来的文件看着完整、内容错位，比直接失败难发现得多。
+        /// </para>
+        /// <para>
+        /// <c>Host</c>：连的是 A 站点、报的是 B 的主机名，等于让目标服务端把请求路由到另一个虚拟主机——
+        /// 这类"看着通、其实打错站"的配置一律不接受。
+        /// </para>
+        /// </remarks>
+        private static readonly HashSet<string> ProtectedRequestHeaders = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "Range",
+            "If-Range",
+            "Host",
+        };
 
         /// <summary>
         /// 根据响应内容构造下载结果：文本类读进内存并受上限约束，二进制类流式落盘（支持断点续传）。
@@ -1259,7 +1370,7 @@ namespace CrawlerFramework.CrawlerDownloader
             result.ContentType = mediaType;
             result.StatusCode = (int)response.StatusCode;
             result.DownloadTimeMs = stopwatch.ElapsedMilliseconds;
-            result.Headers = response.Headers.ToDictionary(h => h.Key, h => string.Join(",", h.Value));
+            result.Headers = CollectResponseHeaders(response);
             result.IsSuccess = true;
             return result;
         }

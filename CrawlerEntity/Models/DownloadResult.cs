@@ -82,6 +82,21 @@ public class DownloadResult
     public List<CapturedApiResponse> ApiResponses { get; set; } = [];
 
     /// <summary>
+    /// Gets or sets a value indicating whether 服务端返回 304：内容没变，本次没有正文.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 304 不是失败，也不是"抓到一页新内容"：它只说明"上次那份还是最新的"。
+    /// 单独一个标记而不是靠 <see cref="StatusCode"/> 判断，是因为调用方要据此**跳过解析与存储**，
+    /// 又不能让"Content 为空"被当成下载失败（引擎里确实有这种判断）。
+    /// </para>
+    /// <para>
+    /// <see cref="IsSuccess"/> 同时为 <c>true</c>：从"这次确认过了"的角度它是成功的。
+    /// </para>
+    /// </remarks>
+    public bool NotModified { get; set; }
+
+    /// <summary>
     /// Gets or sets 内容质量：ShellOnly 表示命中了 JS 渲染判定却没拿到渲染结果，
     /// 落库内容只是空壳，统计上必须单独计一笔，不能当成功内容掩盖掉。
     /// </summary>

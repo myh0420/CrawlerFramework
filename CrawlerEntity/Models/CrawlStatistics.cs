@@ -42,6 +42,15 @@ public class CrawlStatistics
     public int SkippedCount { get; set; }
 
     /// <summary>
+    /// 服务端确认"内容没变"（HTTP 304）的URL数量
+    /// </summary>
+    /// <remarks>
+    /// 单独计一笔而不是并进 <see cref="SuccessCount"/>：这一页既没下载正文，也没重新解析，
+    /// 混进成功数会让"这一轮到底抓到了多少新东西"看不出来。
+    /// </remarks>
+    public int NotModifiedCount { get; set; }
+
+    /// <summary>
     /// 平均下载时间（毫秒）
     /// </summary>
     public double AverageDownloadTimeMs { get; set; }

@@ -104,6 +104,11 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
     private readonly IMetadataStore? metadataStore;
 
     /// <summary>
+    /// 本轮"服务端确认内容没变"（304）的页面数.
+    /// </summary>
+    private int notModifiedCounter;
+
+    /// <summary>
     /// 日志记录器，用于记录运行时信息和错误.
     /// </summary>
     private readonly ILogger<CrawlerEngine> logger;

@@ -370,6 +370,42 @@ public sealed class FileSystemStorageTests : IAsyncLifetime
         Assert.Equal(2, result.Remaining);
     }
 
+    [Fact]
+    public async Task SaveAsync_KeepsETagAndLastModified_ForNextConditionalRequest()
+    {
+        // 这两值以前从来没进过 UrlState：每页都写状态文件，却从没把"能用来问服务端有没有变"的凭据存下来
+        var result = BuildResult("https://example.com/etag");
+        result.DownloadResult.Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["etag"] = "W/\"abc123\"",
+            ["last-modified"] = "Tue, 01 Dec 2026 08:00:00 GMT",
+        };
+
+        await this.storage.SaveAsync(result);
+
+        var state = await this.storage.GetUrlStateAsync("https://example.com/etag");
+        Assert.NotNull(state);
+
+        // ETag 的 W/ 前缀必须原样保留：改写后服务端不认，条件请求永远命中不了
+        Assert.Equal("W/\"abc123\"", state!.ETag);
+        Assert.Equal("Tue, 01 Dec 2026 08:00:00 GMT", state.LastModified);
+        Assert.False(state.IsTruncated);
+    }
+
+    [Fact]
+    public async Task SaveAsync_TruncatedPage_IsMarkedSoItIsNeverTreatedAsUnchanged()
+    {
+        // 截断的页只存了前半段：一旦被 304 认定"没变"，它就永远没有补全的机会
+        var result = BuildResult("https://example.com/big");
+        result.DownloadResult.IsTruncated = true;
+
+        await this.storage.SaveAsync(result);
+
+        var state = await this.storage.GetUrlStateAsync("https://example.com/big");
+        Assert.True(state!.IsTruncated);
+        Assert.Equal(string.Empty, state.ETag);
+    }
+
     private List<string> FindTempFiles()
     {
         if (!Directory.Exists(this.root))

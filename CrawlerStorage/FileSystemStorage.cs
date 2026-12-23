@@ -652,7 +652,36 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
         IsSuccess = result.DownloadResult.IsSuccess,
         IsContentInsufficient = result.DownloadResult.ContentQuality == ContentQuality.ShellOnly,
         ErrorMessage = result.DownloadResult.ErrorMessage,
+        IsTruncated = result.DownloadResult.IsTruncated,
+
+        // 条件请求的两个校验器：原样存服务端给的值（ETag 可能带 W/ 前缀，不能改写）
+        ETag = GetHeader(result.DownloadResult.Headers, "ETag"),
+        LastModified = GetHeader(result.DownloadResult.Headers, "Last-Modified"),
     };
+
+    /// <summary>
+    /// 取一个响应头（大小写不敏感；缺失返回空串）.
+    /// </summary>
+    /// <param name="headers">响应头字典.</param>
+    /// <param name="name">头名.</param>
+    /// <returns>头值，缺失为空串.</returns>
+    private static string GetHeader(IDictionary<string, string>? headers, string name)
+    {
+        if (headers == null || headers.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        foreach (var pair in headers)
+        {
+            if (string.Equals(pair.Key, name, StringComparison.OrdinalIgnoreCase))
+            {
+                return pair.Value ?? string.Empty;
+            }
+        }
+
+        return string.Empty;
+    }
 
     /// <summary>
     /// 把一条 URL 状态写入内存索引.

@@ -35,6 +35,21 @@ public class CrawlConfiguration
     /// 是否尊重robots.txt文件，默认值为true
     /// </summary>
     public bool RespectRobotsTxt { get; set; } = true;
+
+    /// <summary>
+    /// 是否对"上次成功抓到过"的地址发条件请求（<c>If-None-Match</c> / <c>If-Modified-Since</c>），默认开启.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 开启后，服务端回 304 时这一页不下载正文、不解析、不重写存储，只刷新"已确认"时间。
+    /// 定时重抓整站是最常见的用法，关掉它等于每次都把没变的页面重新走一遍全链路。
+    /// </para>
+    /// <para>
+    /// 只在"上次成功、内容完整、且拿到了 ETag 或 Last-Modified"时才发条件头；其余情况一律全量抓。
+    /// 无头渲染路径不受影响（那里的内容可能来自 JS/接口，HTML 的 304 不能代表渲染结果没变）。
+    /// </para>
+    /// </remarks>
+    public bool ConditionalRequests { get; set; } = true;
     /// <summary>
     /// 是否遵循重定向，默认值为true
     /// </summary>
