@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 667 个测试
+    ├── CrawlerCore.Tests                     # 687 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -824,3 +824,17 @@ CrawlerMonitor
      5 页那组修后: 1830/2236/2235/2232ms（首轮 1.83s 偏差 = 计时从"出队授予许可"起算，实际发出晚约 170ms）
    - 边界: 触发 robots 加载的那一页本身不受约束；生效值受既有 `[100ms,10s]` 收敛（站点写 30s 按 10s 执行，是偏差不是合规）；每域只调一次；计时口径是出队时刻非发出时刻；不解析 `Sitemap:`；取大合成，站点声明不会放宽用户的保守配置
    - 计数: 单测 654 → 667（+13：RobotsTxtTests 8 条解析用例 / CrawlDelayAppliedTests 4 条引擎接线 / 原 RobotsTxtParserTests 5 条不受影响）
+
+56. **Retry-After 真正生效（429 域名冷却下限 + 可重试状态的重试间隔）**
+   - 问题: 全仓唯一读 `Retry-After` 的 `RateLimitDetector` 只在 `result.IsSuccess` 分支被调用，而 429 是失败响应、在 `!IsSuccessStatusCode` 处就被抛成 `DownloadException` → **这段代码从上线起没见过一个 429**；域名冷却只按 `BlockBackoffConfig` 自己算（站点要 4s、配置 2s → 2s 就回去再吃一个 429）
+   - 解析: 新增 `RetryAfterHeader.TryParse`，同时认 delta-seconds（`120`/`2.5`）与 HTTP-date（按 UTC 做差）；`0`/负数/非数字/已过期一律 false（不许变成"立即重试"）；解析层不收敛上限，由两个使用者各自封顶
+   - 传递: `DownloadException.RetryAfterSeconds`（响应对象马上被 finally 释放，只能在 throw 处取值）→ 429 分支抄进 `DownloadResult.RetryAfterSeconds` → 引擎 `ReportDomainBlock(url, reason, retryAfterSeconds)` → `IScheduler` → `IDomainDelayManager.ReportBlock(domain, minCooldown)`
+   - 落点一（429 域名冷却）: `SimpleDomainDelayManager.ReportBlock` 取 `max(配置算出 base×mult^n, 站点要求)`，再按 `MaxCooldownSeconds` 封顶；新增 `BlockCooldownOutcome`（effective/configured/requested/clampedByMax）让日志能区分"谁决定的时长"，被上限压住时单独打 warning 标注偏差
+   - 落点二（503 等可重试状态）: 下载器内部重试间隔取 `max(本地推荐, Retry-After)`，本地封顶 60s（`MaxHonoredRetryAfterSeconds`）——这段等待占着 worker，不能由站点开价到一小时
+   - 实测 A（假站 5416，单页 `/p/1` 首次必 429+`Retry-After: 4`，之后间隔<4s 仍 429；1 worker、requestDelay=0、baseCooldown=2）:
+     修前: 429(21:37:02.289) → 429(gap 3.04) → 200(gap 4.14)，共 3 次命中；日志先"2 秒内不再请求"再"4 秒内不再请求"
+     修后: 429(21:39:28.777) → 200(gap 5.18)，共 2 次命中；日志"4 秒内不再请求"+"站点在 Retry-After 里要求等待 4.0s，域名 127.0.0.1 的冷却按 4.0s 执行（配置算出 2.0s）"
+   - 实测 B（首次 503+`Retry-After: 6`，之后一律 200）: 修前 503→200 间隔 6.11s（日志 `Retrying after 4500ms delay`）；修后 503→200 间隔 7.63s（日志"要求等待 6.0s…按该值执行（本地退避只给了 4.5s）"）
+   - 边界: 站点要求超 `MaxCooldownSeconds` 时按上限执行（要 3600s → 600s，日志标注"已知偏差"）；下载器内部只遵守到 60s；多个 `Retry-After` 头只取第一个可解析值；503 不做整域冷却；不加开关（不是可选项）；`RateLimitDetector` 那段死代码保持原样（改它要先改 `IsSuccess` 的前置条件）
+   - 测试坑: 接口加可选参数后，既有 Moq 断言 `Verify(s => s.ReportDomainBlock(a, b))` 等价于"断言第三参为 null"，真实调用传 30 会假红 → 三处补 `It.IsAny<double?>()`
+   - 计数: 单测 667 → 687（+20：RetryAfterHeaderTests 14 条 / 管理器 4 条 / 引擎 2 条，另同步 3 条既有断言）
