@@ -17,7 +17,7 @@ namespace CrawlerFramework.CrawlerDownloader.Headless;
 /// <para>之所以用装饰器而不是纯插件：引擎的插件链优先于默认下载器，若直接把浏览器下载器注册为插件，会变成"浏览器优先"，
 /// 与本意相反。把它注册为容器中的 IDownloader 即可得到 HTTP 优先的顺序。</para>
 /// </remarks>
-public class HeadlessFallbackDownloader : IDownloader
+public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink
 {
     /// <summary>
     /// 主下载器（直连）。
@@ -48,6 +48,25 @@ public class HeadlessFallbackDownloader : IDownloader
     /// 隔离截止时间；此前不再调用浏览器兜底.
     /// </summary>
     private DateTimeOffset quarantinedUntil = DateTimeOffset.MinValue;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether 请求前是否按 robots.txt 校验.
+    /// </summary>
+    /// <remarks>
+    /// 透传给被包装的主下载器：引擎拿到的是这层壳，开关必须继续往里传，
+    /// 否则"关闭 robots"会停在壳这一层。
+    /// </remarks>
+    public bool RespectRobotsTxt
+    {
+        get => this.primary is IRobotsPolicySink sink && sink.RespectRobotsTxt;
+        set
+        {
+            if (this.primary is IRobotsPolicySink sink)
+            {
+                sink.RespectRobotsTxt = value;
+            }
+        }
+    }
 
     /// <summary>
     /// 初始化 <see cref="HeadlessFallbackDownloader"/> 类的新实例。

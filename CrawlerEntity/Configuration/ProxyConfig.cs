@@ -37,5 +37,28 @@ namespace CrawlerFramework.CrawlerEntity.Configuration
         /// Gets or sets 代理服务器可用性测试的间隔时间（分钟），定期测试代理是否可用并更新可用代理列表.
         /// </summary>
         public int TestIntervalMinutes { get; set; } = 30;
+
+        /// <summary>
+        /// Gets or sets a value indicating whether 代理不可用时允许直连（默认 <c>false</c>：拒绝直连）.
+        /// </summary>
+        /// <remarks>
+        /// 默认关闭是安全取向：代理的意义就是"别用真实出口 IP"。代理全挂时静默直连，
+        /// 等于一边以为在隐藏一边把真实 IP 交出去，而且日志里什么都看不出来。
+        /// 打开后直连会用 Warning 明确记一条，避免"以为走了代理"。
+        /// </remarks>
+        public bool AllowDirectFallback { get; set; } = false;
+
+        /// <summary>
+        /// Gets or sets 代理可用性探测用的 URL（空 = 不探测）.
+        /// </summary>
+        /// <remarks>
+        /// 刻意不给默认值：默认写 google 在国内环境永远失败，会把好代理判成坏代理。
+        /// </remarks>
+        public string TestUrl { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Gets or sets 单个代理探测的超时（秒）.
+        /// </summary>
+        public int TestTimeoutSeconds { get; set; } = 8;
     }
 }

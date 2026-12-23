@@ -39,6 +39,14 @@ public partial class CrawlerEngine
         ArgumentNullException.ThrowIfNull(config);
         this.currentConfig = config;
 
+        // 下载器手里是 DI 自建的那份配置（类型默认值），和这里的请求体不是同一个对象：
+        // 不同步的话，请求体里 respectRobotsTxt=false 只关掉了引擎这层，下载器仍会去抓 robots.txt
+        if (this.downloader is IRobotsPolicySink robotsSink)
+        {
+            robotsSink.RespectRobotsTxt = config.RespectRobotsTxt;
+            this.logger.LogInformation("robots.txt 校验：{State}", config.RespectRobotsTxt ? "开启" : "关闭（不再请求 robots.txt）");
+        }
+
         // 去重参数按站点解析一次，别在每页上重复匹配规则；配置里写错的值在这一步收成警告
         this.dedupPolicyResolver = new DedupPolicyResolver(config.DataCleaningSettings);
         foreach (var warning in this.dedupPolicyResolver.Warnings)

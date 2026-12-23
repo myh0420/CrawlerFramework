@@ -40,6 +40,15 @@ using Microsoft.Extensions.Logging.Abstractions;
         private readonly bool httpClientCreatedInternally;
 
         /// <summary>
+        /// 按需取一个 HttpClient 的工厂（用于让 robots.txt 也走代理）.
+        /// </summary>
+        /// <remarks>
+        /// 这里刻意收一个 <c>Func&lt;HttpClient&gt;</c> 而不是 ProxyManager：CrawlerCore 不引用下载层，
+        /// 依赖方向不能为了一个 robots 请求倒过来。代理的挑选、拒绝直连的判定都在注册方做。
+        /// </remarks>
+        private readonly Func<HttpClient>? clientFactory;
+
+        /// <summary>
         /// 表示是否已初始化.
         /// </summary>
         private bool isInitialized = false;
@@ -50,11 +59,16 @@ using Microsoft.Extensions.Logging.Abstractions;
         /// </summary>
         /// <param name="logger">日志记录器实例.</param>
         /// <param name="httpClient">HTTP客户端实例，用于下载robots.txt文件.</param>
-        public RobotsTxtParser(ILogger<RobotsTxtParser>? logger = null, HttpClient? httpClient = null)
+        /// <param name="clientFactory">按需创建 HttpClient 的工厂（传了就优先用，用于走代理）.</param>
+        public RobotsTxtParser(
+            ILogger<RobotsTxtParser>? logger = null,
+            HttpClient? httpClient = null,
+            Func<HttpClient>? clientFactory = null)
         {
             this.logger = logger ?? NullLogger<RobotsTxtParser>.Instance;
             this.httpClient = httpClient ?? new HttpClient();
             this.httpClientCreatedInternally = httpClient == null;
+            this.clientFactory = clientFactory;
         }
 
         /// <summary>
@@ -144,10 +158,30 @@ using Microsoft.Extensions.Logging.Abstractions;
         /// <param name="domain">域名.</param>
         private async Task LoadRobotsTxtAsync(string domain)
         {
+            HttpClient client = this.httpClient;
+            HttpClient? rented = null;
+
+            // robots.txt 也是真实请求：走代理时不能从另一个"裸"客户端发出去，
+            // 否则代理只在页面请求上生效，域名和真实出口 IP 还是漏了。
+            if (this.clientFactory != null)
+            {
+                try
+                {
+                    rented = this.clientFactory();
+                    client = rented;
+                }
+                catch (Exception ex)
+                {
+                    this.logger.LogWarning(ex, "Skip robots.txt for {Domain}: no usable proxy client", domain);
+                    this.cache[domain] = new RobotsTxt(string.Empty); // 取不到就按"无 robots.txt"处理
+                    return;
+                }
+            }
+
             try
             {
                 var robotsUrl = $"{domain}/robots.txt";
-                var response = await this.httpClient.GetAsync(robotsUrl);
+                var response = await client.GetAsync(robotsUrl);
 
                 if (response.IsSuccessStatusCode)
                 {
@@ -165,6 +199,10 @@ using Microsoft.Extensions.Logging.Abstractions;
             {
                 this.logger.LogWarning(ex, "Failed to load robots.txt for {Domain}", domain);
                 this.cache[domain] = new RobotsTxt(string.Empty); // 出错时创建空的
+            }
+            finally
+            {
+                rented?.Dispose();
             }
         }
     }

@@ -57,6 +57,49 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         public bool IsEnabled { get; set; } = true;
 
         /// <summary>
+        /// 最近一次成功请求的耗时（毫秒）
+        /// </summary>
+        public double LastLatencyMs { get; private set; }
+
+        /// <summary>
+        /// 平均耗时（毫秒）；没有样本时为 0，调用方不能把 0 当"最快"
+        /// </summary>
+        public double AverageLatencyMs => this.latencySamples == 0 ? 0 : this.latencySumMs / this.latencySamples;
+
+        /// <summary>
+        /// 是否有耗时样本
+        /// </summary>
+        public bool HasLatencySample => this.latencySamples > 0;
+
+        /// <summary>
+        /// 耗时样本数
+        /// </summary>
+        public int LatencySamples => this.latencySamples;
+
+        private double latencySumMs;
+        private int latencySamples;
+        private readonly Lock latencyLock = new();
+
+        /// <summary>
+        /// 记一次成功请求的耗时，滚动平均
+        /// </summary>
+        /// <param name="elapsedMs">耗时（毫秒），非正数忽略.</param>
+        public void RecordLatency(double elapsedMs)
+        {
+            if (elapsedMs <= 0 || double.IsNaN(elapsedMs) || double.IsInfinity(elapsedMs))
+            {
+                return;
+            }
+
+            lock (this.latencyLock)
+            {
+                this.LastLatencyMs = elapsedMs;
+                this.latencySumMs += elapsedMs;
+                this.latencySamples++;
+            }
+        }
+
+        /// <summary>
         /// 代理服务器地址
         /// </summary>
         public string Address => $"{Protocol}://{Host}:{Port}";
@@ -133,12 +176,27 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         /// <summary>
         /// 当前代理索引
         /// </summary>
-        private int _currentIndex = 0;
+        private int _currentIndex = -1;
 
         /// <summary>
-        /// 代理选择策略
+        /// 粘性策略当前钉住的代理
+        /// </summary>
+        private ProxyServer? _stickyProxy;
+
+        /// <summary>
+        /// 代理轮换策略
         /// </summary>
         public ProxySelectionStrategy Strategy { get; set; } = ProxySelectionStrategy.RoundRobin;
+
+        /// <summary>
+        /// Gets or sets a value indicating whether 下载器是否真的在用代理（供 /proxies 端点如实回答）.
+        /// </summary>
+        public bool ProxyUsageEnabled { get; set; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether 代理不可用时放行直连（默认 false）.
+        /// </summary>
+        public bool AllowDirectFallback { get; set; }
 
         /// <summary>
         /// 添加代理服务器
@@ -221,6 +279,12 @@ namespace CrawlerFramework.CrawlerDownloader.Services
                     case ProxySelectionStrategy.ByUsage:
                         selectedProxy = GetLeastUsedProxy(availableProxies);
                         break;
+                    case ProxySelectionStrategy.ByLatency:
+                        selectedProxy = GetFastestProxy(availableProxies);
+                        break;
+                    case ProxySelectionStrategy.Sticky:
+                        selectedProxy = this.GetStickyProxy(availableProxies);
+                        break;
                 }
 
                 if (selectedProxy != null)
@@ -238,8 +302,40 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         /// </summary>
         private ProxyServer GetRoundRobinProxy(List<ProxyServer> availableProxies)
         {
+            // 先取再推进：原来的 (index + 1) % count 会让第一个代理永远拿不到首个请求，
+            // 单代理时表现为"第一个请求用的是它"，多代理时表现为"列表第一项被系统性跳过"
             _currentIndex = (_currentIndex + 1) % availableProxies.Count;
             return availableProxies[_currentIndex];
+        }
+
+        /// <summary>
+        /// 按实测延迟选：没样本的先试（否则永远只挑已知的），样本齐了挑最快的
+        /// </summary>
+        private static ProxyServer? GetFastestProxy(List<ProxyServer> availableProxies)
+        {
+            return availableProxies
+                .OrderBy(p => p.HasLatencySample ? 1 : 0)
+                .ThenBy(p => p.HasLatencySample ? p.AverageLatencyMs : 0)
+                .ThenBy(p => p.FailCount)
+                .FirstOrDefault();
+        }
+
+        /// <summary>
+        /// 粘性策略：钉住一个代理，直到它被禁用或失败换掉
+        /// </summary>
+        private ProxyServer? GetStickyProxy(List<ProxyServer> availableProxies)
+        {
+            if (this._stickyProxy != null && this._stickyProxy.IsEnabled && availableProxies.Contains(this._stickyProxy))
+            {
+                return this._stickyProxy;
+            }
+
+            this._stickyProxy = availableProxies
+                .OrderByDescending(p => p.SuccessRate)
+                .ThenBy(p => p.FailCount)
+                .FirstOrDefault();
+
+            return this._stickyProxy;
         }
 
         /// <summary>
@@ -276,7 +372,9 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         /// <summary>
         /// 记录代理成功
         /// </summary>
-        public void RecordSuccess(ProxyServer proxy)
+        /// <param name="proxy">代理.</param>
+        /// <param name="elapsedMs">本次请求耗时（毫秒），0 表示不记延迟样本.</param>
+        public void RecordSuccess(ProxyServer proxy, double elapsedMs = 0)
         {
             if (proxy != null)
             {
@@ -284,6 +382,7 @@ namespace CrawlerFramework.CrawlerDownloader.Services
                 {
                     proxy.SuccessCount++;
                     proxy.LastUsed = DateTime.UtcNow;
+                    proxy.RecordLatency(elapsedMs);
                     _logger?.LogDebug("Recorded success for proxy: {Proxy}", proxy.Address);
                 }
             }
@@ -300,6 +399,12 @@ namespace CrawlerFramework.CrawlerDownloader.Services
                 {
                     proxy.FailCount++;
                     proxy.LastFailed = DateTime.UtcNow;
+
+                    // 粘性策略下失败即换：钉着一个坏代理不放手，等于把失败率固定在 100%
+                    if (ReferenceEquals(this._stickyProxy, proxy))
+                    {
+                        this._stickyProxy = null;
+                    }
 
                     // 如果连续失败次数过多，暂时禁用代理
                     if (proxy.FailCount >= 5 && proxy.SuccessRate < 0.2)
@@ -337,6 +442,11 @@ namespace CrawlerFramework.CrawlerDownloader.Services
             if (proxy != null)
             {
                 proxy.IsEnabled = false;
+                if (ReferenceEquals(this._stickyProxy, proxy))
+                {
+                    this._stickyProxy = null;
+                }
+
                 _logger?.LogInformation("Disabled proxy: {Proxy}", proxy.Address);
             }
         }
@@ -349,8 +459,35 @@ namespace CrawlerFramework.CrawlerDownloader.Services
             lock (_lockObject)
             {
                 _proxies.Remove(proxy);
+                if (ReferenceEquals(this._stickyProxy, proxy))
+                {
+                    this._stickyProxy = null;
+                }
+
                 _logger?.LogInformation("Removed proxy: {Proxy}", proxy.Address);
             }
+        }
+
+        /// <summary>
+        /// 用配置里的地址列表替换现有代理（配置改了以后重建列表用）.
+        /// </summary>
+        /// <param name="proxyUrls">代理地址列表，空集合表示清空.</param>
+        /// <returns>实际生效的代理数量.</returns>
+        public int ReplaceProxies(IEnumerable<string> proxyUrls)
+        {
+            lock (_lockObject)
+            {
+                _proxies.Clear();
+                _stickyProxy = null;
+                _currentIndex = -1;
+            }
+
+            foreach (var url in proxyUrls)
+            {
+                this.AddProxyFromString(url);
+            }
+
+            return this.GetAllProxies().Count;
         }
 
         /// <summary>
@@ -444,12 +581,14 @@ namespace CrawlerFramework.CrawlerDownloader.Services
                 client.DefaultRequestHeaders.Add("User-Agent",
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
 
+                var probeWatch = System.Diagnostics.Stopwatch.StartNew();
                 var response = await client.GetAsync(testUrl, HttpCompletionOption.ResponseHeadersRead);
+                probeWatch.Stop();
                 var isSuccess = response.IsSuccessStatusCode;
 
                 if (isSuccess)
                 {
-                    RecordSuccess(proxy);
+                    RecordSuccess(proxy, probeWatch.Elapsed.TotalMilliseconds);
                 }
                 else
                 {
@@ -522,6 +661,16 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         /// <summary>
         /// 按使用频率
         /// </summary>
-        ByUsage
+        ByUsage,
+
+        /// <summary>
+        /// 按实测延迟（没有样本的先试）
+        /// </summary>
+        ByLatency,
+
+        /// <summary>
+        /// 粘性：钉住一个代理直到它失败或被禁用
+        /// </summary>
+        Sticky
     }
 }

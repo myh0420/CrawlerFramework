@@ -548,6 +548,29 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                 return new SimpleHttpClientManager(new HttpClientManagerOptions { MaxClients = config.MaxConcurrentTasks });
             });
 
+            // robots.txt 用的客户端（拿不到可用代理时抛，由调用方按"无 robots.txt"处理）：
+            // robots 也是真实请求，代理开着就不能从另一个裸客户端发出去
+            services.TryAddSingleton<Func<HttpClient>>(sp => () =>
+            {
+                var manager = sp.GetService<ProxyManager>();
+                if (manager?.ProxyUsageEnabled == true)
+                {
+                    var proxy = manager.GetNextProxy();
+                    if (proxy != null)
+                    {
+                        return new HttpClient(manager.CreateHttpClientHandler(proxy), disposeHandler: true);
+                    }
+
+                    if (!manager.AllowDirectFallback)
+                    {
+                        throw new InvalidOperationException(
+                            "代理已启用但没有可用代理，且 allowDirectFallback=false：robots.txt 不直连");
+                    }
+                }
+
+                return new HttpClient();
+            });
+
             services.TryAddSingleton<IDownloader>(provider =>
             {
                 var logger = provider.GetRequiredService<ILogger<AdvancedDownloader>>();
@@ -594,6 +617,17 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                     ?.GetSection("crawlerConfig:" + DownloadsOptionsBinder.SectionName);
                 DownloadsOptionsBinder.Apply(downloader, DownloadsOptionsBinder.Read(downloadsSection));
                 DownloadsOptionsBinder.LogEffective(logger, downloader);
+
+                // 代理：useProxies 参数只是库内默认值，真正的开关在 crawlerConfig:Proxy。
+                // 以前这里只有参数（而且调用方都传 false），配置写了等于没写。
+                var proxySection = provider.GetService<IConfiguration>()
+                    ?.GetSection("crawlerConfig:" + ProxyOptionsBinder.SectionName);
+                var proxyOptions = ProxyOptionsBinder.Read(proxySection);
+                ProxyOptionsBinder.Apply(downloader, proxyManager, proxyOptions);
+                if (proxyOptions != null)
+                {
+                    ProxyOptionsBinder.LogEffective(logger, proxyOptions, proxyManager.GetAllProxies().Count);
+                }
 
                 return downloader;
             });

@@ -35,7 +35,7 @@ namespace CrawlerFramework.CrawlerDownloader
     /// <summary>
     /// 高级下载器，用于异步下载URL内容.
     /// </summary>
-    public class AdvancedDownloader : IDownloader, IPlugin
+    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink
     {
         /// <summary>
         /// 初始化AdvancedDownloader类的新实例.
@@ -128,7 +128,22 @@ namespace CrawlerFramework.CrawlerDownloader
         /// <summary>
         /// 是否使用代理.
         /// </summary>
-        private readonly bool useProxies;
+        private bool useProxies;
+
+        /// <summary>
+        /// 代理不可用时是否放行直连（默认 false：拒绝，避免把真实出口 IP 交出去）.
+        /// </summary>
+        private bool allowDirectFallback;
+
+        /// <summary>
+        /// "没有可用代理"只报一次，避免每个 URL 刷一条 Error.
+        /// </summary>
+        private int proxyExhaustedWarned;
+
+        /// <summary>
+        /// "已按允许直连放行"只报一次.
+        /// </summary>
+        private int directFallbackWarned;
 
         /// <summary>
         /// 配置.
@@ -197,6 +212,7 @@ namespace CrawlerFramework.CrawlerDownloader
             this.dataExporter = dataExporter;
             this.blobStore = blobStore ?? new ContentBlobStore();
             this.useProxies = config.ProxySettings?.Enabled ?? false;
+            this.RespectRobotsTxt = config.RespectRobotsTxt;
             this.semaphore = new SemaphoreSlim(config.MaxConcurrentTasks);
 
             // 配置代理
@@ -206,6 +222,11 @@ namespace CrawlerFramework.CrawlerDownloader
                 {
                     this.proxyManager.AddProxyFromString(proxyUrl);
                 }
+            }
+
+            if (this.proxyManager != null)
+            {
+                this.proxyManager.ProxyUsageEnabled = this.useProxies;
             }
 
             // 开关打开但依赖没注入时，原来的实现会静默跳过校验，使用者以为合规检查生效其实没有
@@ -265,6 +286,73 @@ namespace CrawlerFramework.CrawlerDownloader
         /// Gets or sets 断点分片的保留时长（默认 24 小时），超期分片在初始化时回收.
         /// </summary>
         public TimeSpan PartialRetention { get; set; } = TimeSpan.FromHours(24);
+
+        /// <summary>
+        /// Gets or sets a value indicating whether 请求前是否按 robots.txt 校验.
+        /// </summary>
+        /// <remarks>
+        /// 构造时取 DI 里那份配置的默认值；引擎在每次 <c>StartAsync(config)</c> 时会把请求体里的开关同步过来，
+        /// 否则"请求体说 false、下载器按 true 抓 robots"这种双份配置的老问题会一直存在。
+        /// </remarks>
+        public bool RespectRobotsTxt { get; set; }
+
+        /// <summary>
+        /// Gets a value indicating whether 当前是否启用代理.
+        /// </summary>
+        public bool UseProxies => this.useProxies;
+
+        /// <summary>
+        /// Gets or sets a value indicating whether 代理不可用时放行直连（默认 false）.
+        /// </summary>
+        public bool AllowDirectFallback
+        {
+            get => this.allowDirectFallback;
+            set => this.allowDirectFallback = value;
+        }
+
+        /// <summary>
+        /// 应用运行期代理配置（<c>crawlerConfig:Proxy</c>）；取代构造时那份"只有开关、没有地址"的默认.
+        /// </summary>
+        /// <param name="enabled">是否启用代理.</param>
+        /// <param name="proxyUrls">代理地址列表；空集合表示"启用了但没有代理".</param>
+        /// <param name="allowDirectFallback">代理不可用时是否放行直连.</param>
+        /// <returns>实际生效的代理数量.</returns>
+        public int ApplyProxyOptions(bool enabled, IEnumerable<string> proxyUrls, bool allowDirectFallback)
+        {
+            ArgumentNullException.ThrowIfNull(proxyUrls);
+
+            this.useProxies = enabled || this.useProxies;
+            this.allowDirectFallback = allowDirectFallback;
+
+            var count = 0;
+            if (this.proxyManager != null)
+            {
+                count = this.proxyManager.ReplaceProxies(proxyUrls);
+                this.proxyManager.ProxyUsageEnabled = this.useProxies;
+                this.proxyManager.AllowDirectFallback = allowDirectFallback;
+            }
+
+            this.proxyExhaustedWarned = 0;
+            this.directFallbackWarned = 0;
+
+            // 配置说"用代理"但一个地址都没有：这是启动期就能判定的死局，别等到第一批 URL 全部失败才发现
+            if (this.useProxies && count == 0 && !allowDirectFallback)
+            {
+                this.logger.LogError(
+                    "代理已启用但没有任何代理地址：后续每个请求都会被拒绝（allowDirectFallback=false）。" +
+                    "请检查 crawlerConfig:Proxy:proxyUrls，或显式设 allowDirectFallback=true 放行直连");
+            }
+            else if (this.useProxies && count > 0)
+            {
+                this.logger.LogInformation(
+                    "代理已启用：{Count} 个地址，策略 {Strategy}，代理不可用时{Policy}",
+                    count,
+                    this.proxyManager?.Strategy,
+                    allowDirectFallback ? "直连（allowDirectFallback=true）" : "拒绝直连");
+            }
+
+            return count;
+        }
 
         /// <summary>
         /// Gets 内容块存储.
@@ -596,7 +684,7 @@ namespace CrawlerFramework.CrawlerDownloader
                 try
                 {
                     // 检查 Robots.txt
-                    if (this.robotsTxtParser != null && this.config.RespectRobotsTxt)
+                    if (this.robotsTxtParser != null && this.RespectRobotsTxt)
                     {
                         var isAllowed = await this.robotsTxtParser.IsAllowedAsync(request.Url);
                         if (!isAllowed)
@@ -875,6 +963,35 @@ namespace CrawlerFramework.CrawlerDownloader
                     span.SetAttribute("proxy.address", currentProxy.Address);
                     span.SetAttribute("proxy.type", currentProxy.Protocol);
                 }
+                else
+                {
+                    // 以前这里什么都不做，直接掉进下面的"无代理"分支走真实 IP：
+                    // 代理全挂时既不报错也不留日志，人还以为一直在走代理——这是最坏的一种"成功"。
+                    var reason = this.proxyManager == null
+                        ? "代理已启用但未注入 ProxyManager"
+                        : this.proxyManager.GetAvailableProxyCount() == 0
+                            ? $"代理已启用但没有可用代理（共 {this.proxyManager.GetAllProxies().Count} 个，全部被禁用或列表为空）"
+                            : "代理已启用但没有选中代理";
+
+                    if (!this.allowDirectFallback)
+                    {
+                        if (Interlocked.Exchange(ref this.proxyExhaustedWarned, 1) == 0)
+                        {
+                            this.logger.LogError(
+                                "{Reason}；已拒绝直连，避免把真实出口 IP 暴露出去。要放行请设 crawlerConfig:Proxy:allowDirectFallback=true",
+                                reason);
+                        }
+
+                        throw new DownloadException(
+                            request.Url,
+                            reason + "；已拒绝直连（crawlerConfig:Proxy:allowDirectFallback=false）");
+                    }
+
+                    if (Interlocked.Exchange(ref this.directFallbackWarned, 1) == 0)
+                    {
+                        this.logger.LogWarning("{Reason}；按 allowDirectFallback=true 改为直连，本次运行的真实出口 IP 不再被代理隐藏", reason);
+                    }
+                }
             }
 
             requestMessage = this.CreateHttpRequestMessage(request);
@@ -948,10 +1065,10 @@ namespace CrawlerFramework.CrawlerDownloader
 
                 var result = await this.BuildDownloadResultAsync(request, response, stopwatch, cancellationToken);
 
-                // 记录代理成功
+                // 记录代理成功（带耗时，ByLatency 策略靠它排序）
                 if (currentProxy != null)
                 {
-                    this.proxyManager?.RecordSuccess(currentProxy);
+                    this.proxyManager?.RecordSuccess(currentProxy, stopwatch.Elapsed.TotalMilliseconds);
                 }
 
                 this.logger.LogDebug("Download successful: {Url} ({StatusCode}) in {Time}ms", request.Url, response.StatusCode, stopwatch.ElapsedMilliseconds);

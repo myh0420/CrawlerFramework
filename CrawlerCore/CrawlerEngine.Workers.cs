@@ -426,7 +426,12 @@ public partial class CrawlerEngine
             }
 
             // 检查robots.txt规则
-            if (this.robotsTxtParser != null && !await this.robotsTxtParser.IsAllowedAsync(request.Url))
+            // 注意：这里以前不看 RespectRobotsTxt。下载器内部那条路径看了，引擎这条没看，
+            // 于是 respectRobotsTxt=false 时仍然会去抓 /robots.txt（还会因此拦 URL）——
+            // 既违背配置，又多了一次本不该发生的直连请求。
+            if (this.robotsTxtParser != null
+                && (this.currentConfig?.RespectRobotsTxt ?? true)
+                && !await this.robotsTxtParser.IsAllowedAsync(request.Url))
             {
                 var robotsEx = new RobotsTxtException(request.Url, $"URL {request.Url} is disallowed by robots.txt");
                 this.logger.LogDebug("URL {Url} is disallowed by robots.txt", request.Url);

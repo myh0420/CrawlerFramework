@@ -88,6 +88,11 @@ public class MonitorController : ControllerBase
     private readonly IAntiBotEvasionService? antiBotEvasionService;
 
     /// <summary>
+    /// 代理管理器（未注册时为 null，此时 /proxies 回 enabled=false）.
+    /// </summary>
+    private readonly CrawlerFramework.CrawlerDownloader.Services.ProxyManager? proxyManager;
+
+    /// <summary>
     /// 初始化 <see cref="MonitorController"/> 类的新实例.
     /// </summary>
     /// <param name="crawlerEngine">爬虫引擎.</param>
@@ -102,6 +107,7 @@ public class MonitorController : ControllerBase
     /// <param name="storageStartup">存储初始化状态.</param>
     /// <param name="shellDiagnostics">壳页按域名诊断.</param>
     /// <param name="antiBotEvasionService">反爬规避服务（会话 Cookie）.</param>
+    /// <param name="proxyManager">代理管理器.</param>
     public MonitorController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider,
         IMetadataStore metadataStore, CapabilityProbe capabilityProbe, ILogger<MonitorController> logger,
         IConfiguration? configuration = null, BlobGarbageCollector? blobGarbageCollector = null,
@@ -109,7 +115,8 @@ public class MonitorController : ControllerBase
         MaintenanceStatusRegistry? maintenanceStatus = null,
         StorageStartupState? storageStartup = null,
         ShellPageDiagnostics? shellDiagnostics = null,
-        IAntiBotEvasionService? antiBotEvasionService = null)
+        IAntiBotEvasionService? antiBotEvasionService = null,
+        CrawlerFramework.CrawlerDownloader.Services.ProxyManager? proxyManager = null)
     {
         this.crawlerEngine = crawlerEngine ?? throw new ArgumentNullException(nameof(crawlerEngine), "爬虫引擎参数不能为空");
         this.storageProvider = storageProvider ?? throw new ArgumentNullException(nameof(storageProvider), "存储提供程序参数不能为空");
@@ -123,6 +130,7 @@ public class MonitorController : ControllerBase
         this.storageStartup = storageStartup;
         this.shellDiagnostics = shellDiagnostics;
         this.antiBotEvasionService = antiBotEvasionService;
+        this.proxyManager = proxyManager;
     }
 
     /// <summary>
@@ -1118,6 +1126,122 @@ public class MonitorController : ControllerBase
         var remainingHosts = await this.antiBotEvasionService.ClearCookiesAsync(host);
         this.logger.LogInformation("Session cookies cleared (host: {Host}, remaining hosts: {Remaining})", host ?? "all", remainingHosts);
         return this.Ok(new { success = true, remainingHosts, snapshot = await this.antiBotEvasionService.GetCookieSnapshotAsync() });
+    }
+
+    /// <summary>
+    /// 获取代理池状态（地址、成败计数、平均延迟、是否被禁用）.
+    /// </summary>
+    /// <returns>代理池快照.</returns>
+    [HttpGet("proxies")]
+    public IActionResult GetProxies()
+    {
+        // 与 diagnostics/shell 同理：全在内存里，不查存储，也不走 StorageNotReady 闸门。
+        // "代理到底有没有在生效"必须在存储建表卡住的那一刻也能答。
+        return this.Ok(this.BuildProxyPayload());
+    }
+
+    /// <summary>
+    /// 探测所有代理（拿配置里的 testUrl，或显式传一个）.
+    /// </summary>
+    /// <param name="testUrl">探测 URL；留空则用 <c>crawlerConfig:Proxy:testUrl</c>.</param>
+    /// <param name="timeoutSeconds">单个代理超时（秒），默认取配置.</param>
+    /// <returns>探测结果与最新代理池快照.</returns>
+    [HttpPost("proxies/test")]
+    [LoopbackOnly]
+    public async Task<IActionResult> TestProxies(
+        [FromQuery] string? testUrl = null,
+        [FromQuery] int timeoutSeconds = 0)
+    {
+        if (this.proxyManager == null)
+        {
+            return this.StatusCode(503, new { error = "代理管理器未注册" });
+        }
+
+        var proxies = this.proxyManager.GetAllProxies();
+        if (proxies.Count == 0)
+        {
+            return this.BadRequest(new
+            {
+                error = "没有可探测的代理",
+                hint = "先设 crawlerConfig:Proxy:enabled=true 并在 proxyUrls 里填地址",
+            });
+        }
+
+        var url = string.IsNullOrWhiteSpace(testUrl)
+            ? this.configuration?["crawlerConfig:Proxy:testUrl"]?.Trim()
+            : testUrl.Trim();
+
+        if (string.IsNullOrEmpty(url))
+        {
+            return this.BadRequest(new
+            {
+                error = "没有探测 URL",
+                hint = "传 ?testUrl=http://... 或设 crawlerConfig:Proxy:testUrl；刻意不内置默认值（默认 google 在国内永远失败，会把好代理判成坏的）",
+            });
+        }
+
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var probeUri)
+            || (probeUri.Scheme != Uri.UriSchemeHttp && probeUri.Scheme != Uri.UriSchemeHttps))
+        {
+            return this.BadRequest(new { error = "testUrl 必须是绝对的 http/https 地址", testUrl = url });
+        }
+
+        var timeout = timeoutSeconds > 0
+            ? Math.Clamp(timeoutSeconds, 1, 120)
+            : (int.TryParse(this.configuration?["crawlerConfig:Proxy:testTimeoutSeconds"], out var configured) && configured > 0
+                ? Math.Clamp(configured, 1, 120)
+                : 8);
+
+        var working = await this.proxyManager.TestAllProxiesAsync(url, timeout);
+
+        return this.Ok(new
+        {
+            success = true,
+            testUrl = url,
+            timeoutSeconds = timeout,
+            total = proxies.Count,
+            working = working.Count,
+            proxies = this.BuildProxyPayload(),
+        });
+    }
+
+    /// <summary>
+    /// 组装代理池响应.
+    /// </summary>
+    /// <returns>响应体.</returns>
+    private object BuildProxyPayload()
+    {
+        var all = this.proxyManager?.GetAllProxies() ?? [];
+
+        return new
+        {
+            Enabled = this.proxyManager?.ProxyUsageEnabled ?? false,
+            Strategy = this.proxyManager?.Strategy.ToString(),
+            AllowDirectFallback = this.proxyManager?.AllowDirectFallback ?? false,
+            Count = all.Count,
+            Available = all.Count(p => p.IsEnabled),
+            Proxies = all.Select(p => new
+            {
+                // 只回协议/主机/端口；凭据不进响应（监控页不需要它，回显等于多一个泄密口）
+                Address = $"{p.Protocol}://{p.Host}:{p.Port}",
+                p.Protocol,
+                p.IsEnabled,
+                p.SuccessCount,
+                p.FailCount,
+                SuccessRate = Math.Round(p.SuccessRate, 4),
+                AverageLatencyMs = Math.Round(p.AverageLatencyMs, 1),
+                LastLatencyMs = Math.Round(p.LastLatencyMs, 1),
+                LatencySamples = p.LatencySamples,
+                p.LastUsed,
+                p.LastFailed,
+            }),
+            Hint = all.Count == 0
+                ? "没有代理。crawlerConfig:Proxy:enabled=true 且 proxyUrls 非空才会走代理"
+                : this.proxyManager?.AllowDirectFallback == true
+                    ? "代理不可用时会直连（真实出口 IP 会暴露），日志里有一条 Warning"
+                    : "代理不可用时拒绝直连（fail-closed）",
+            Timestamp = DateTime.UtcNow,
+        };
     }
 
     /// <summary>
