@@ -1435,6 +1435,32 @@ Invoke-RestMethod 'http://127.0.0.1:5391/api/Monitor/diagnostics/thin?top=20'
 
 > **边界**：① 不解析 `Crawl-delay` —— 站点声明的抓取间隔目前无效，限速仍只看 `Basic.requestDelay` 与每域并发；② 不解析 `Sitemap:`；③ 失败结论在本轮内一直有效（含"域名这次彻底挂了"的情况）；④ 缓存没有 TTL；⑤ 取不到 robots 仍是"允许"，没改成 fail-closed。
 
+### 7.13 robots.txt 的 Crawl-delay：站点要求的节奏会生效
+
+有些站点在 `robots.txt` 里写了 `Crawl-delay: 2`（两次请求至少隔 2 秒）。这条指令以前被完整忽略，`requestDelay = 0` 时爬虫会以机器极限速度连续请求同一个站。
+
+现在会读它，并且**与配置取较大者**：
+
+```json
+"Basic": {
+  "requestDelay": "00:00:00",
+  "respectCrawlDelay": true
+}
+```
+
+- 站点写 `Crawl-delay: 2`、配置写 0 → 实际按 **2 秒/域名**。
+- 配置写 10 秒、站点写 2 秒 → 仍按 **10 秒**（站点声明不能把用户的保守设置放宽）。
+- 关掉 `respectCrawlDelay` 就完全不看这条指令（默认开）。
+
+**实测**（假站 `/robots.txt` 返回 `Crawl-delay: 2`，10 个页面，1 个 worker，`requestDelay=0`）：
+
+| | 10 页总跨度 | 页间间隔 | 日志 |
+|---|---|---|---|
+| 修前 | **468 ms** | 25 ~ 122 ms | 无 |
+| 修后 | **19.3 s** | 2003 ~ 2250 ms | `robots.txt 声明 Crawl-delay=2s，域名 127.0.0.1 的最小请求间隔按 2s 生效（配置值 0s）` |
+
+> **边界**：① 触发 robots 加载的那一页本身不受约束（它就是去拉 robots 的那次请求）；② 生效值仍受既有区间 `[100ms, 10s]` 限制，站点写 30 秒会按 10 秒执行；③ 每个域名只调整一次，robots 中途换规则不会重设；④ 计时从"出队"起算而不是"请求发出"，首轮实测间隔约 1.83 秒（比声明值略快），之后稳定在 2.2 秒；⑤ 仍然不解析 `Sitemap:`。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。

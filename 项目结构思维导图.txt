@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 654 个测试
+    ├── CrawlerCore.Tests                     # 667 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -810,3 +810,17 @@ CrawlerMonitor
      robots 500: 修前 2 次（17:50:26.454 / 17:50:29.066）→ 修后 1 次（17:50:58.071）；两轮页面都 20/20（取不到照旧按"无规则=允许"）
    - 边界: 失败（超时/5xx/DNS）在本轮被缓存成"允许全部"，要恢复得重新 Initialize 或重启；不解析 `Crawl-delay`（站点声明的抓取间隔仍无效，限速只看 requestDelay 与每域并发）；不解析 `Sitemap:`；缓存无 TTL；不改 fail-open 默认（robots 是礼仪不是权限）
    - 计数: 单测 651 → 654（+3：20 并发只下一次 / 失败也缓存 Attempts==1 且全 allowed / 两次 Initialize 重新拉）
+
+55. **robots.txt 的 Crawl-delay 真正生效（与 requestDelay 取大）**
+   - 问题: `Crawl-delay` 全仓零解析零使用，`requestDelay=0` 时不限速 → 以机器极限速度连打同站；"允许访问"被当成"允许随便访问"
+   - 解析: `RobotsTxt` 按当前 User-agent 分组收集 `Crawl-delay`（同组多值取最大、精确 UA 优先于 `*`、允许小数、先剔 `#` 注释、只接受 0<秒≤86400，其余忽略）；新增 `GetCrawlDelay(userAgent)`
+   - 取用: `RobotsTxtParser.TryGetCrawlDelay(url, out delay)` 同步读缓存里的 `Lazy<Task<RobotsTxt>>`（`IsCompletedSuccessfully` 才返回），在 `IsAllowedAsync` 之后调用 → 纯字典命中、不多发请求；抽出 `GetRobotsAsync` 共用
+   - 落点: `IScheduler.SetDomainDelay` → `PriorityScheduler` 转发 `_delayManager.SetDelay`；引擎 `ApplyRobotsCrawlDelay` 计算 `max(config.RequestDelay, siteDelay)`，`ConcurrentDictionary.TryAdd` 保证每域只写一次（避免把反爬放大后的间隔打回原样）
+   - 开关: `Basic.respectCrawlDelay`（默认 true）→ `CrawlConfiguration.RespectCrawlDelay`，`CrawlerConfigSection` 同步映射；关掉后不调 SetDomainDelay、不出现日志
+   - 实测（假站 TcpListener 5406，robots 返回 `Crawl-delay: 2`，10 种子、1 worker、requestDelay=0、perDomainMaxConcurrency=1）:
+     修前: 19:35:00.876 → 19:35:01.344，总跨度 468ms，间隔 25~122ms（比 2s 快 16 倍）
+     修后: 19:35:35.236 → 19:35:54.552，总跨度 19316ms，间隔 2049/2003/2235/2063/2242/2236/2232/2250/2006ms
+     修后日志: "robots.txt 声明 Crawl-delay=2s，域名 127.0.0.1 的最小请求间隔按 2s 生效（配置值 0s）"
+     5 页那组修后: 1830/2236/2235/2232ms（首轮 1.83s 偏差 = 计时从"出队授予许可"起算，实际发出晚约 170ms）
+   - 边界: 触发 robots 加载的那一页本身不受约束；生效值受既有 `[100ms,10s]` 收敛（站点写 30s 按 10s 执行，是偏差不是合规）；每域只调一次；计时口径是出队时刻非发出时刻；不解析 `Sitemap:`；取大合成，站点声明不会放宽用户的保守配置
+   - 计数: 单测 654 → 667（+13：RobotsTxtTests 8 条解析用例 / CrawlDelayAppliedTests 4 条引擎接线 / 原 RobotsTxtParserTests 5 条不受影响）
