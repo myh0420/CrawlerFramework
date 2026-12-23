@@ -158,6 +158,17 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
                 }
             }
 
+            // 白名单只接受主机名：写进协议/端口/路径会让它"看着像白名单、实际一条都匹配不上"，
+            // 这种配置比不配更危险（人以为挡住了）
+            foreach (var host in crawlerConfig.Proxy.SupplierAllowedHosts ?? [])
+            {
+                if (!SupplierHostAllowList.TryNormalize(host, out _))
+                {
+                    result.Errors.Add(
+                        $"SupplierAllowedHosts entry '{host}' must be a host name (optional '*.') without scheme, port or path");
+                }
+            }
+
             // 种子URL验证
             if (crawlerConfig.Seeds.SeedUrls != null)
             {

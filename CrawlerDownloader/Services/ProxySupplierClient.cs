@@ -6,6 +6,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -48,6 +49,11 @@ public sealed class ProxySupplierClient
     /// </summary>
     public const int MaxEntries = 500;
 
+    /// <summary>
+    /// 最多跟随几跳重定向（每一跳都重新校验协议与主机白名单）.
+    /// </summary>
+    public const int MaxRedirects = 3;
+
     private readonly ILogger? logger;
 
     private readonly HttpMessageHandler? handler;
@@ -70,16 +76,18 @@ public sealed class ProxySupplierClient
     /// <param name="apiKey">API Key（空表示不带鉴权头）.</param>
     /// <param name="timeoutSeconds">超时（秒，clamp 到 1~120）.</param>
     /// <param name="cancellationToken">取消令牌.</param>
+    /// <param name="allowedHosts">允许访问的主机白名单（空/缺省 = 只校验协议）.</param>
     /// <returns>拉取结果；失败时 <see cref="ProxySupplierFetchResult.Entries"/> 为空.</returns>
     public async Task<ProxySupplierFetchResult> FetchAsync(
         string url,
         string? apiKey,
         int timeoutSeconds = 15,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IReadOnlyCollection<string>? allowedHosts = null)
     {
         var fetchedAt = DateTime.UtcNow;
 
-        if (!TryValidateUrl(url, out var error))
+        if (!TryValidateUrl(url, allowedHosts, out var error))
         {
             return new ProxySupplierFetchResult
             {
@@ -105,37 +113,106 @@ public sealed class ProxySupplierClient
                 client.DefaultRequestHeaders.TryAddWithoutValidation("X-Api-Key", apiKey);
             }
 
-            using var response = await client
-                .GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (!response.IsSuccessStatusCode)
+            // 重定向自己跟：HttpClientHandler 自动跟随不会重新校验目标，一个 302 就能把
+            // "只允许 http/https + 白名单" 全部绕开（经典的 SSRF 绕过点）
+            var target = new Uri(url, UriKind.Absolute);
+            HttpResponseMessage? response = null;
+            var redirects = 0;
+            try
             {
+                for (; ; )
+                {
+                    response?.Dispose();
+                    response = await client
+                        .GetAsync(target, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (!IsRedirect(response.StatusCode))
+                    {
+                        break;
+                    }
+
+                    if (redirects >= MaxRedirects)
+                    {
+                        return new ProxySupplierFetchResult
+                        {
+                            Success = false,
+                            Error = $"重定向次数超过 {MaxRedirects} 次",
+                            Redirects = redirects,
+                            FetchedAtUtc = fetchedAt,
+                        };
+                    }
+
+                    var location = response.Headers.Location;
+                    if (location == null)
+                    {
+                        return new ProxySupplierFetchResult
+                        {
+                            Success = false,
+                            Error = $"HTTP {(int)response.StatusCode}（缺少 Location）",
+                            Redirects = redirects,
+                            FetchedAtUtc = fetchedAt,
+                        };
+                    }
+
+                    var next = location.IsAbsoluteUri ? location : new Uri(target, location);
+                    if (!TryValidateUrl(next.ToString(), allowedHosts, out var redirectError))
+                    {
+                        // 不跟随、也不把被拒地址原样回显：它可能带 token
+                        return new ProxySupplierFetchResult
+                        {
+                            Success = false,
+                            Error = $"重定向被拒绝：{redirectError}",
+                            Redirects = redirects,
+                            FetchedAtUtc = fetchedAt,
+                        };
+                    }
+
+                    this.logger?.LogDebug(
+                        "代理供应商重定向：{FromHost} → {ToHost}（第 {Hop} 跳）",
+                        target.Host,
+                        next.Host,
+                        redirects + 1);
+
+                    redirects++;
+                    target = next;
+                }
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    return new ProxySupplierFetchResult
+                    {
+                        Success = false,
+                        Error = $"HTTP {(int)response.StatusCode}",
+                        Redirects = redirects,
+                        FetchedAtUtc = fetchedAt,
+                    };
+                }
+
+                var body = await ReadBodyAsync(response, cancellationToken).ConfigureAwait(false);
+                var parsed = ParseEntries(body);
+
+                this.logger?.LogInformation(
+                    "代理供应商列表已拉取：{Accepted} 个可用，{Rejected} 个被拒（响应 {Chars} 字符，{Redirects} 次重定向）",
+                    parsed.Entries.Count,
+                    parsed.Rejected,
+                    body.Length,
+                    redirects);
+
                 return new ProxySupplierFetchResult
                 {
-                    Success = false,
-                    Error = $"HTTP {(int)response.StatusCode}",
+                    Success = true,
+                    Entries = parsed.Entries,
+                    Rejected = parsed.Rejected,
+                    BodyChars = body.Length,
+                    Redirects = redirects,
                     FetchedAtUtc = fetchedAt,
                 };
             }
-
-            var body = await ReadBodyAsync(response, cancellationToken).ConfigureAwait(false);
-            var parsed = ParseEntries(body);
-
-            this.logger?.LogInformation(
-                "代理供应商列表已拉取：{Accepted} 个可用，{Rejected} 个被拒（响应 {Chars} 字符）",
-                parsed.Entries.Count,
-                parsed.Rejected,
-                body.Length);
-
-            return new ProxySupplierFetchResult
+            finally
             {
-                Success = true,
-                Entries = parsed.Entries,
-                Rejected = parsed.Rejected,
-                BodyChars = body.Length,
-                FetchedAtUtc = fetchedAt,
-            };
+                response?.Dispose();
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -159,6 +236,34 @@ public sealed class ProxySupplierClient
                 FetchedAtUtc = fetchedAt,
             };
         }
+    }
+
+    /// <summary>
+    /// 判断主机是否落在白名单内（空名单 = 放行）.
+    /// </summary>
+    /// <param name="host">待判断主机.</param>
+    /// <param name="allowedHosts">白名单.</param>
+    /// <returns>是否允许.</returns>
+    /// <remarks>规则与配置校验共用 <see cref="CrawlerEntity.Configuration.SupplierHostAllowList"/>，避免"校验一套、运行一套"。</remarks>
+    public static bool IsHostAllowed(string? host, IReadOnlyCollection<string>? allowedHosts)
+        => CrawlerEntity.Configuration.SupplierHostAllowList.IsAllowed(host, allowedHosts);
+
+    /// <summary>
+    /// 校验并规范化一条白名单项（去空白、小写、去掉结尾点）.
+    /// </summary>
+    /// <param name="entry">原始条目.</param>
+    /// <param name="normalized">规范化结果.</param>
+    /// <returns>是否合法.</returns>
+    public static bool TryNormalizeAllowedHost(string? entry, out string normalized)
+        => CrawlerEntity.Configuration.SupplierHostAllowList.TryNormalize(entry, out normalized);
+
+    private static bool IsRedirect(HttpStatusCode statusCode)
+    {
+        return statusCode is HttpStatusCode.Moved
+            or HttpStatusCode.Redirect
+            or HttpStatusCode.RedirectMethod
+            or HttpStatusCode.TemporaryRedirect
+            or HttpStatusCode.PermanentRedirect;
     }
 
     /// <summary>
@@ -206,7 +311,7 @@ public sealed class ProxySupplierClient
         return new ProxySupplierParseResult { Entries = entries, Rejected = rejected };
     }
 
-    private static bool TryValidateUrl(string url, out string error)
+    private static bool TryValidateUrl(string url, IReadOnlyCollection<string>? allowedHosts, out string error)
     {
         error = string.Empty;
         if (string.IsNullOrWhiteSpace(url))
@@ -228,19 +333,27 @@ public sealed class ProxySupplierClient
             return false;
         }
 
+        if (!IsHostAllowed(uri.Host, allowedHosts))
+        {
+            // 只报主机名，不回显完整 URL：可能带 token
+            error = $"供应商主机 {uri.Host} 不在白名单内（crawlerConfig:Proxy:supplierAllowedHosts）";
+            return false;
+        }
+
         return true;
     }
 
     private static HttpClientHandler CreateDirectHandler()
     {
-        // 显式关掉系统代理：拉列表这一步必须直连，否则代理池全挂时连"拉新代理"都做不到
+        // 显式关掉系统代理：拉列表这一步必须直连，否则代理池全挂时连"拉新代理"都做不到。
+        // 自动重定向必须关掉：handler 层的跟随不会重新校验目标，一个 302 就能绕过协议与白名单检查，
+        // 故改为在 FetchAsync 里手动跟、每跳重新校验（最多 MaxRedirects 跳）。
         return new HttpClientHandler
         {
             UseProxy = false,
             Proxy = null,
             UseCookies = false,
-            AllowAutoRedirect = true,
-            MaxAutomaticRedirections = 3,
+            AllowAutoRedirect = false,
         };
     }
 
@@ -410,6 +523,15 @@ public sealed class ProxySupplierFetchResult
     /// Gets or sets 响应体字符数.
     /// </summary>
     public int BodyChars { get; set; }
+
+    /// <summary>
+    /// Gets or sets 实际跟随的重定向次数.
+    /// </summary>
+    /// <remarks>
+    /// 跟随是自己做的（<c>AllowAutoRedirect=false</c>），每一跳都重新校验协议与主机白名单；
+    /// 这个数字进日志和失败原因，便于区分"供应商换了域名"和"有人在把请求往别处引"。
+    /// </remarks>
+    public int Redirects { get; set; }
 
     /// <summary>
     /// Gets or sets 失败原因；成功为 null.

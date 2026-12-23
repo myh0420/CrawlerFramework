@@ -88,6 +88,10 @@ public static class ProxyOptionsBinder
                 ? Math.Clamp(supplierRefresh, 0, ProxyPoolRefresher.MaxRefreshMinutes)
                 : 0,
             SupplierTimeoutSeconds = (int)Math.Clamp(ReadPositiveInt(section["supplierTimeoutSeconds"], 15), 1, 120),
+
+            // 主机白名单：不做"非法即清空"——写错的条目留在 options 里由校验器报错，
+            // 运行期 ProxyPoolRefresher 会自己丢掉解析不出的项，不会把整条白名单废掉
+            SupplierAllowedHosts = ReadStringList(section.GetSection("supplierAllowedHosts")),
         };
 
         return options;
@@ -204,7 +208,7 @@ public static class ProxyOptionsBinder
         }
 
         logger.LogInformation(
-            "代理配置：启用={Enabled}，地址={Count} 个，策略={Strategy}，代理不可用时={Policy}，探测 URL={TestUrl}，健康巡检={Interval}，复活门槛={Revive} 轮连续成功，供应商续期={Supplier}",
+            "代理配置：启用={Enabled}，地址={Count} 个，策略={Strategy}，代理不可用时={Policy}，探测 URL={TestUrl}，健康巡检={Interval}，复活门槛={Revive} 轮连续成功，供应商续期={Supplier}，供应商主机白名单={Allowlist}",
             options.Enabled,
             effectiveCount,
             options.RotationStrategy,
@@ -216,7 +220,10 @@ public static class ProxyOptionsBinder
                 ? "未配置"
                 : options.SupplierRefreshMinutes <= 0
                     ? "已配置地址但间隔为 0（关闭）"
-                    : $"每 {options.SupplierRefreshMinutes} 分钟（Key 取环境变量 {options.SupplierApiKeyVariable}）");
+                    : $"每 {options.SupplierRefreshMinutes} 分钟（Key 取环境变量 {options.SupplierApiKeyVariable}）",
+            options.SupplierAllowedHosts.Count == 0
+                ? "未配置（只校验协议，内网地址挡不住）"
+                : string.Join(",", options.SupplierAllowedHosts));
     }
 
     private static bool ReadBool(string? raw, bool fallback)
@@ -236,6 +243,21 @@ public static class ProxyOptionsBinder
         return Enum.TryParse<ProxyRotationStrategy>(raw, ignoreCase: true, out var value)
             ? value
             : ProxyRotationStrategy.RoundRobin;
+    }
+
+    private static IReadOnlyList<string> ReadStringList(IConfigurationSection section)
+    {
+        var items = new List<string>();
+        foreach (var child in section.GetChildren())
+        {
+            var value = child.Value?.Trim();
+            if (!string.IsNullOrEmpty(value))
+            {
+                items.Add(value);
+            }
+        }
+
+        return items;
     }
 }
 
@@ -303,4 +325,9 @@ public sealed class ProxyOptions
     /// Gets or sets 供应商拉取超时（秒）.
     /// </summary>
     public int SupplierTimeoutSeconds { get; set; } = 15;
+
+    /// <summary>
+    /// Gets or sets 允许拉取的供应商主机白名单（空 = 不限制主机，只校验协议）.
+    /// </summary>
+    public IReadOnlyList<string> SupplierAllowedHosts { get; set; } = [];
 }

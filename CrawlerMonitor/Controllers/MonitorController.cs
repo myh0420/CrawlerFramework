@@ -1479,8 +1479,13 @@ public class MonitorController : ControllerBase
             refresher.LastAttemptAt,
             refresher.LastSuccessAt,
             refresher.LastFetchedCount,
+            refresher.LastRedirects,
             refresher.LastError,
             refresher.SkipReason,
+
+            // 白名单本身不是秘密：回显出来才能回答"到底有没有配、配了什么"
+            AllowedHosts = refresher.AllowedHosts,
+            AllowlistEnforced = refresher.AllowlistEnforced,
             Applied = applied == null
                 ? null
                 : new

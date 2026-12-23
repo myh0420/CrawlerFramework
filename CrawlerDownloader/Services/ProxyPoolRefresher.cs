@@ -54,6 +54,7 @@ public sealed class ProxyPoolRefresher
     private string supplierUrl = string.Empty;
     private string apiKeyVariable = CrawlerEntity.Configuration.ProxyConfig.DefaultSupplierApiKeyVariable;
     private int timeoutSeconds = 15;
+    private string[] allowedHosts = [];
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ProxyPoolRefresher"/> class.
@@ -105,6 +106,14 @@ public sealed class ProxyPoolRefresher
     public int LastFetchedCount { get; private set; }
 
     /// <summary>
+    /// Gets 上次拉取实际跟随的重定向次数.
+    /// </summary>
+    /// <remarks>
+    /// 跟随是自己做的（每跳重新校验协议与白名单）；这个数字是"供应商换了域名/换了路径"的早期信号。
+    /// </remarks>
+    public int LastRedirects { get; private set; }
+
+    /// <summary>
     /// Gets 上次成功时池子的对齐结果.
     /// </summary>
     public ProxyPoolSyncResult? LastApplied { get; private set; }
@@ -145,13 +154,29 @@ public sealed class ProxyPoolRefresher
     public string ApiKeyVariable => this.apiKeyVariable;
 
     /// <summary>
+    /// Gets 生效的主机白名单（已规范化）；空数组表示"只校验协议，不限制主机".
+    /// </summary>
+    public IReadOnlyList<string> AllowedHosts => this.allowedHosts;
+
+    /// <summary>
+    /// Gets a value indicating whether 是否启用了主机白名单（false 表示内网地址目前挡不住）.
+    /// </summary>
+    public bool AllowlistEnforced => this.allowedHosts.Length > 0;
+
+    /// <summary>
     /// 读取并收敛配置（每次调用都幂等）.
     /// </summary>
     /// <param name="url">供应商地址.</param>
     /// <param name="apiKeyVariable">API Key 所在环境变量名.</param>
     /// <param name="refreshMinutes">刷新间隔（分钟，0 = 关闭）.</param>
     /// <param name="timeout">拉取超时（秒）.</param>
-    public void Configure(string? url, string? apiKeyVariable, int refreshMinutes, int timeout)
+    /// <param name="allowedHosts">允许访问的主机白名单（空 = 不限制主机）.</param>
+    public void Configure(
+        string? url,
+        string? apiKeyVariable,
+        int refreshMinutes,
+        int timeout,
+        IEnumerable<string>? allowedHosts = null)
     {
         this.supplierUrl = url?.Trim() ?? string.Empty;
         this.MaskedSupplierUrl = Mask(this.supplierUrl);
@@ -166,6 +191,19 @@ public sealed class ProxyPoolRefresher
             : Math.Clamp(refreshMinutes, 1, MaxRefreshMinutes);
 
         this.timeoutSeconds = Math.Clamp(timeout, 1, 120);
+
+        // 非法条目在这里丢弃（校验器已经会拦，这里再守一次）：
+        // 白名单里混进一条写错的，不能把整条白名单变成"什么都不许"
+        var normalized = new List<string>();
+        foreach (var host in allowedHosts ?? [])
+        {
+            if (ProxySupplierClient.TryNormalizeAllowedHost(host, out var value) && !normalized.Contains(value))
+            {
+                normalized.Add(value);
+            }
+        }
+
+        this.allowedHosts = [.. normalized];
 
         this.SkipReason = string.IsNullOrEmpty(this.supplierUrl)
             ? "未配置供应商地址"
@@ -206,8 +244,10 @@ public sealed class ProxyPoolRefresher
         }
 
         var fetch = await this.client
-            .FetchAsync(this.supplierUrl, apiKey, this.timeoutSeconds, cancellationToken)
+            .FetchAsync(this.supplierUrl, apiKey, this.timeoutSeconds, cancellationToken, this.allowedHosts)
             .ConfigureAwait(false);
+
+        this.LastRedirects = fetch.Redirects;
 
         if (!fetch.Success)
         {

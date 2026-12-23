@@ -111,5 +111,21 @@ namespace CrawlerFramework.CrawlerEntity.Configuration
         /// Gets or sets 拉取供应商列表的超时（秒，1~120）.
         /// </summary>
         public int SupplierTimeoutSeconds { get; set; } = 15;
+
+        /// <summary>
+        /// Gets or sets 允许拉取的供应商主机白名单（空 = 不限制，仅校验协议）.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// 每一项是主机名，可写 <c>*.example.com</c> 表示"example.com 的任意子域"（不含 example.com 本身）。
+        /// 不含协议、端口、路径——写错这些一律校验失败，避免"看着像白名单、实际匹配不上"。
+        /// </para>
+        /// <para>
+        /// 空列表是兼容默认值，但**不是安全默认值**：<see cref="SupplierUrl"/> 是外部 URL 注入点，
+        /// 只校验 http/https 挡不住"指到内网"（以及 302 跳到内网）。生产环境应当配成供应商的真实域名，
+        /// 这样即便配置被改成内网地址、或供应商把重定向指向别处，请求也发不出去。
+        /// </para>
+        /// </remarks>
+        public List<string> SupplierAllowedHosts { get; set; } = [];
     }
 }

@@ -6,6 +6,7 @@ namespace CrawlerFramework.CrawlerMonitor.Services;
 
 using CrawlerFramework.CrawlerDownloader.Services;
 using Microsoft.Extensions.Configuration;
+using System.Linq;
 
 /// <summary>
 /// 代理供应商列表续期的宿主：到点调用一次 <see cref="ProxyPoolRefresher.RunOnceAsync"/>.
@@ -67,7 +68,10 @@ public sealed class ProxySupplierHostedService : BackgroundService
                     section["supplierUrl"],
                     section["supplierApiKeyVariable"],
                     ReadInt(section["supplierRefreshMinutes"], 0),
-                    ReadInt(section["supplierTimeoutSeconds"], 15));
+                    ReadInt(section["supplierTimeoutSeconds"], 15),
+                    section.GetSection("supplierAllowedHosts").GetChildren()
+                        .Select(child => child.Value ?? string.Empty)
+                        .Where(value => !string.IsNullOrWhiteSpace(value)));
 
                 if (this.refresher.Enabled)
                 {

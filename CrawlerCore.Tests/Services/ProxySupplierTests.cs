@@ -135,6 +135,208 @@ public sealed class ProxySupplierTests
     }
 
     /// <summary>
+    /// 白名单为空 = 不限制主机（兼容默认值），不能变成"什么都不许".
+    /// </summary>
+    [Fact]
+    public void IsHostAllowed_EmptyAllowlist_AllowsAnyHost()
+    {
+        Assert.True(ProxySupplierClient.IsHostAllowed("127.0.0.1", []));
+        Assert.True(ProxySupplierClient.IsHostAllowed("supplier.test", null));
+    }
+
+    /// <summary>
+    /// 精确匹配大小写不敏感；通配只匹配子域，不匹配裸域名、也不匹配"后缀相同的别的域名".
+    /// </summary>
+    [Theory]
+    [InlineData("supplier.test", "Supplier.Test", true)]
+    [InlineData("supplier.test", "api.supplier.test", false)]
+    [InlineData("*.supplier.test", "api.supplier.test", true)]
+    [InlineData("*.supplier.test", "a.b.supplier.test", true)]
+    [InlineData("*.supplier.test", "supplier.test", false)]
+    [InlineData("*.supplier.test", "notsupplier.test", false)]
+    [InlineData("supplier.test", "evil.test", false)]
+    public void IsHostAllowed_MatchRules(string pattern, string host, bool expected)
+    {
+        Assert.Equal(expected, ProxySupplierClient.IsHostAllowed(host, [pattern]));
+    }
+
+    /// <summary>
+    /// 白名单条目只接受主机名：协议、端口、路径、裸星号都是"看着配了、实际匹配不上"的写法，必须拒。
+    /// </summary>
+    [Theory]
+    [InlineData("https://supplier.test", false)]
+    [InlineData("supplier.test:8443", false)]
+    [InlineData("supplier.test/api", false)]
+    [InlineData("*", false)]
+    [InlineData("a..b", false)]
+    [InlineData("-.test", true)]
+    [InlineData("*.supplier.test", true)]
+    [InlineData(" supplier.test ", true)]
+    public void TryNormalizeAllowedHost_RejectsDecoratedEntries(string entry, bool expected)
+    {
+        Assert.Equal(expected, ProxySupplierClient.TryNormalizeAllowedHost(entry, out _));
+    }
+
+    /// <summary>
+    /// 主机不在白名单时请求一个字节都不该发出去——"先连上再判断"等于白名单没做.
+    /// </summary>
+    [Fact]
+    public async Task FetchAsync_HostNotInAllowlist_FailsBeforeSending()
+    {
+        var calls = 0;
+        var client = new ProxySupplierClient(
+            null,
+            new StubHandler(_ =>
+            {
+                calls++;
+                return Text("10.0.0.1:8080");
+            }));
+
+        var result = await client.FetchAsync(
+            "http://10.1.2.3:5412/list",
+            null,
+            allowedHosts: ["supplier.test"]);
+
+        Assert.False(result.Success);
+        Assert.Contains("不在白名单内", result.Error);
+        Assert.Equal(0, calls);
+    }
+
+    /// <summary>
+    /// 重定向到白名单外必须拒绝——handler 层自动跟随会绕过协议与主机校验，这是经典的 SSRF 绕过点.
+    /// </summary>
+    [Fact]
+    public async Task FetchAsync_RedirectToDisallowedHost_IsRejected()
+    {
+        var urls = new List<string>();
+        var client = new ProxySupplierClient(
+            null,
+            new StubHandler(request =>
+            {
+                urls.Add(request.RequestUri!.ToString());
+                var redirect = new HttpResponseMessage(HttpStatusCode.Redirect);
+                redirect.Headers.Location = new Uri("http://169.254.169.254/latest/meta-data/");
+                return redirect;
+            }));
+
+        var result = await client.FetchAsync(
+            "https://supplier.test/list",
+            null,
+            allowedHosts: ["supplier.test"]);
+
+        Assert.False(result.Success);
+        Assert.Contains("重定向被拒绝", result.Error);
+        Assert.Equal(0, result.Redirects);
+        Assert.Single(urls);
+    }
+
+    /// <summary>
+    /// 白名单内的同主机重定向要正常跟（供应商换路径很常见），并把跳数如实报出来.
+    /// </summary>
+    [Fact]
+    public async Task FetchAsync_RedirectWithinAllowedHost_IsFollowed()
+    {
+        var client = new ProxySupplierClient(
+            null,
+            new StubHandler(request =>
+            {
+                if (request.RequestUri!.AbsolutePath == "/list")
+                {
+                    var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+                    redirect.Headers.Location = new Uri("/list2", UriKind.Relative);
+                    return redirect;
+                }
+
+                return Text("10.0.0.1:8080\n10.0.0.2:8080");
+            }));
+
+        var result = await client.FetchAsync(
+            "https://supplier.test/list",
+            null,
+            allowedHosts: ["supplier.test"]);
+
+        Assert.True(result.Success);
+        Assert.Equal(1, result.Redirects);
+        Assert.Equal(2, result.Entries.Count);
+    }
+
+    /// <summary>
+    /// 跳数有上限：无限 302 不能把一次拉取变成死循环.
+    /// </summary>
+    [Fact]
+    public async Task FetchAsync_TooManyRedirects_Fails()
+    {
+        var client = new ProxySupplierClient(
+            null,
+            new StubHandler(request =>
+            {
+                var redirect = new HttpResponseMessage(HttpStatusCode.Redirect);
+                redirect.Headers.Location = new Uri("/next", UriKind.Relative);
+                return redirect;
+            }));
+
+        var result = await client.FetchAsync(
+            "https://supplier.test/list",
+            null,
+            allowedHosts: ["supplier.test"]);
+
+        Assert.False(result.Success);
+        Assert.Contains("重定向次数超过", result.Error);
+        Assert.Equal(ProxySupplierClient.MaxRedirects, result.Redirects);
+    }
+
+    /// <summary>
+    /// 3xx 没有 Location 时如实报失败，不要当成成功去解析空响应.
+    /// </summary>
+    [Fact]
+    public async Task FetchAsync_RedirectWithoutLocation_Fails()
+    {
+        var client = new ProxySupplierClient(
+            null,
+            new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.Redirect)));
+
+        var result = await client.FetchAsync(
+            "https://supplier.test/list",
+            null,
+            allowedHosts: ["supplier.test"]);
+
+        Assert.False(result.Success);
+        Assert.Contains("缺少 Location", result.Error);
+    }
+
+    /// <summary>
+    /// 续期器的白名单要能配置、能回读；非法条目被丢弃而不是把整条白名单废掉.
+    /// </summary>
+    [Fact]
+    public void Refresher_Configure_KeepsOnlyValidAllowlistEntries()
+    {
+        var refresher = new ProxyPoolRefresher(new ProxyManager(null), new ProxySupplierClient());
+
+        refresher.Configure(
+            "https://supplier.test/list",
+            "K",
+            5,
+            10,
+            ["*.supplier.test", "https://bad.test", " bad.test ", string.Empty]);
+
+        Assert.True(refresher.AllowlistEnforced);
+        Assert.Equal(new[] { "*.supplier.test", "bad.test" }, refresher.AllowedHosts.ToArray());
+    }
+
+    /// <summary>
+    /// 空白名单 = 未启用白名单，接口上必须能看出"内网地址目前挡不住".
+    /// </summary>
+    [Fact]
+    public void Refresher_EmptyAllowlist_IsNotEnforced()
+    {
+        var refresher = new ProxyPoolRefresher(new ProxyManager(null), new ProxySupplierClient());
+        refresher.Configure("https://supplier.test/list", "K", 5, 10);
+
+        Assert.False(refresher.AllowlistEnforced);
+        Assert.Empty(refresher.AllowedHosts);
+    }
+
+    /// <summary>
     /// 拉取失败时池子必须原封不动：供应商挂了不能让所有请求一起停摆。
     /// </summary>
     [Fact]
