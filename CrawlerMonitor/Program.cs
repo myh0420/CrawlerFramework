@@ -83,6 +83,10 @@ internal class Program
         builder.Services.AddSingleton<StorageStartupState>();
         builder.Services.AddHostedService<StorageStartupBootstrap>();
 
+        // 壳页按域名诊断：兜底下载器写、/api/Monitor/diagnostics/shell 读。
+        // 进程内、不落盘——它服务的是"现在这个站该不该调 minVisibleTextLength"这种即时问题。
+        builder.Services.AddSingleton<CrawlerFramework.CrawlerEntity.Diagnostics.ShellPageDiagnostics>();
+
         var app = builder.Build();
 
         // 启动体检：缺组件只报警不拦启动，但要把“装什么”说清楚，别让能力静默降级。

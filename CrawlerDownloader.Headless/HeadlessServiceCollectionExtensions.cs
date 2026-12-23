@@ -53,6 +53,9 @@ public static class HeadlessServiceCollectionExtensions
                 QuarantineThreshold = options.FallbackQuarantineThreshold,
                 QuarantineDuration = options.FallbackQuarantineDuration,
                 MinVisibleTextLength = options.MinVisibleTextLength,
+
+                // 没注册诊断时保持 null：兜底只打日志、不聚合，不因为少注册一个服务就崩
+                Diagnostics = provider.GetService<CrawlerFramework.CrawlerEntity.Diagnostics.ShellPageDiagnostics>(),
             };
 
             return decorated;

@@ -1,4 +1,5 @@
 // CrawlerDownloader.Headless/HeadlessFallbackDownloader.cs
+using CrawlerFramework.CrawlerEntity.Diagnostics;
 using CrawlerFramework.CrawlerEntity.Enums;
 using CrawlerFramework.CrawlerEntity.Models;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
@@ -75,6 +76,11 @@ public class HeadlessFallbackDownloader : IDownloader
         get => this.minVisibleTextLength;
         set => this.minVisibleTextLength = value;
     }
+
+    /// <summary>
+    /// Gets or sets 壳页按域名的诊断（未注册时为 null，此时只打印不聚合）.
+    /// </summary>
+    public ShellPageDiagnostics? Diagnostics { get; set; }
 
     /// <summary>
     /// Gets or sets 浏览器兜底的墙钟上限（含首次启动浏览器）；为零或负表示用兜底下载器自己的 Timeout.
@@ -192,10 +198,7 @@ public class HeadlessFallbackDownloader : IDownloader
             {
                 // 判定该渲染、也确实没渲染出来：这份内容就是空壳。
                 // 打上标记让统计单独计数，否则 SPA 站点会以“0 失败”掩盖一堆没内容的记录。
-                httpResult.ContentQuality = ContentQuality.ShellOnly;
-                this.logger.LogWarning(
-                    "Page kept as shell-only (needs JS rendering, nothing captured): {Url}",
-                    request.Url);
+                this.MarkShellOnly(httpResult, request.Url, "needs JS rendering, nothing captured");
             }
 
             return httpResult;
@@ -205,7 +208,7 @@ public class HeadlessFallbackDownloader : IDownloader
         {
             if (rendered.ApiResponses.Count == 0)
             {
-                rendered.ContentQuality = ContentQuality.ShellOnly;
+                this.MarkShellOnly(rendered, request.Url, "render returned no content");
             }
 
             return rendered;
@@ -219,6 +222,31 @@ public class HeadlessFallbackDownloader : IDownloader
             IsSuccess = false,
             ErrorMessage = "headless fallback returned no result",
         };
+    }
+
+    /// <summary>
+    /// 标记"判定需要渲染、但没拿到渲染结果"的壳页，并记一笔按域名的诊断。
+    /// </summary>
+    /// <param name="result">要打标记的下载结果。</param>
+    /// <param name="url">页面地址。</param>
+    /// <param name="reason">日志里的原因说明。</param>
+    private void MarkShellOnly(DownloadResult result, string url, string reason)
+    {
+        result.ContentQuality = ContentQuality.ShellOnly;
+
+        // 可见文字长度是调 minVisibleTextLength 的直接依据：调大前先看这个站到底是"一点文字都没有"
+        // 还是"导航文字够、正文靠 JS"，两种情况该调的方向完全不同。
+        var visible = HeadlessRenderPolicy.VisibleTextLength(result.Content);
+        var html = result.Content?.Length ?? 0;
+
+        this.logger.LogWarning(
+            "Page kept as shell-only ({Reason}; visible text {VisibleChars} chars, html {HtmlChars} chars): {Url}",
+            reason,
+            visible,
+            html,
+            url);
+
+        this.Diagnostics?.Record(url, visible, html);
     }
 
     /// <summary>
@@ -249,7 +277,11 @@ public class HeadlessFallbackDownloader : IDownloader
 
         try
         {
-            var rendered = await this.fallback.DownloadAsync(request)
+            // Task.Run 把"同步前缀"挪出调用线程：Playwright 首次拉起驱动/浏览器实测同步阻塞 14s，
+            // 直接在调用线程上 await DownloadAsync 时，这段阻塞根本不经过 WaitAsync，
+            // 上限设 2s 也会真的跑 16s（实测日志：timed out after 16275ms (limit 2s)）。
+            var renderTask = Task.Run(() => this.fallback.DownloadAsync(request));
+            var rendered = await renderTask
                 .WaitAsync(timeout, outerToken ?? CancellationToken.None);
 
             settled = true;

@@ -11,6 +11,7 @@ using CrawlerFramework.CrawlerCore.Exceptions;
 using CrawlerFramework.CrawlerCore.Maintenance;
 using CrawlerFramework.CrawlerCore.Services;
 using CrawlerFramework.CrawlerEntity.Configuration;
+using CrawlerFramework.CrawlerEntity.Diagnostics;
 using CrawlerFramework.CrawlerEntity.Enums;
 using CrawlerFramework.CrawlerEntity.Models;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
@@ -77,6 +78,11 @@ public class MonitorController : ControllerBase
     private readonly StorageStartupState? storageStartup;
 
     /// <summary>
+    /// 壳页按域名诊断（未注册时为 null，此时 /diagnostics/shell 回 enabled=false）.
+    /// </summary>
+    private readonly ShellPageDiagnostics? shellDiagnostics;
+
+    /// <summary>
     /// 初始化 <see cref="MonitorController"/> 类的新实例.
     /// </summary>
     /// <param name="crawlerEngine">爬虫引擎.</param>
@@ -89,12 +95,14 @@ public class MonitorController : ControllerBase
     /// <param name="confirmationStore">二次确认令牌.</param>
     /// <param name="maintenanceStatus">维护任务运行状态.</param>
     /// <param name="storageStartup">存储初始化状态.</param>
+    /// <param name="shellDiagnostics">壳页按域名诊断.</param>
     public MonitorController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider,
         IMetadataStore metadataStore, CapabilityProbe capabilityProbe, ILogger<MonitorController> logger,
         IConfiguration? configuration = null, BlobGarbageCollector? blobGarbageCollector = null,
         MaintenanceConfirmationStore? confirmationStore = null,
         MaintenanceStatusRegistry? maintenanceStatus = null,
-        StorageStartupState? storageStartup = null)
+        StorageStartupState? storageStartup = null,
+        ShellPageDiagnostics? shellDiagnostics = null)
     {
         this.crawlerEngine = crawlerEngine ?? throw new ArgumentNullException(nameof(crawlerEngine), "爬虫引擎参数不能为空");
         this.storageProvider = storageProvider ?? throw new ArgumentNullException(nameof(storageProvider), "存储提供程序参数不能为空");
@@ -106,6 +114,7 @@ public class MonitorController : ControllerBase
         this.confirmationStore = confirmationStore;
         this.maintenanceStatus = maintenanceStatus;
         this.storageStartup = storageStartup;
+        this.shellDiagnostics = shellDiagnostics;
     }
 
     /// <summary>
@@ -998,6 +1007,55 @@ public class MonitorController : ControllerBase
             this.logger.LogError(ex, "Failed to get error statistics");
             return this.StatusCode(500, new { error = ex.Message });
         }
+    }
+
+    /// <summary>
+    /// 获取壳页按域名的诊断（进程内计数，重启归零）.
+    /// </summary>
+    /// <param name="top">最多返回多少个域名（默认 20）.</param>
+    /// <returns>诊断快照.</returns>
+    [HttpGet("diagnostics/shell")]
+    public IActionResult GetShellDiagnostics([FromQuery] int top = 20)
+    {
+        // 不查存储、也不走 StorageNotReady 闸门：这份数据全部来自兜底下载器的内存计数，
+        // 存储正卡在建表时它照样可用——而那一刻恰恰是最需要看"这个站到底是不是壳"的时候。
+        return this.Ok(this.BuildShellDiagnosticsPayload(top));
+    }
+
+    /// <summary>
+    /// 清空壳页诊断计数（改完阈值重新观测前调用）.
+    /// </summary>
+    /// <returns>清空后的空快照.</returns>
+    [HttpPost("diagnostics/shell/reset")]
+    [LoopbackOnly]
+    public IActionResult ResetShellDiagnostics()
+    {
+        this.shellDiagnostics?.Reset();
+        this.logger.LogInformation("Shell page diagnostics reset");
+        return this.Ok(this.BuildShellDiagnosticsPayload(20));
+    }
+
+    /// <summary>
+    /// 组装壳页诊断响应.
+    /// </summary>
+    /// <param name="top">最多返回多少个域名.</param>
+    /// <returns>响应体.</returns>
+    private object BuildShellDiagnosticsPayload(int top)
+    {
+        var snapshot = this.shellDiagnostics?.Snapshot(top) ?? new ShellPageDiagnosticsSnapshot();
+
+        return new
+        {
+            Enabled = this.shellDiagnostics != null,
+            snapshot.Total,
+            snapshot.HostCount,
+            snapshot.DroppedHosts,
+            snapshot.Hosts,
+            Hint = snapshot.HostCount == 0
+                ? "暂无壳页。怀疑漏判时可调大 crawlerConfig:Headless:minVisibleTextLength，让更多页面走浏览器后再复查"
+                : "lastVisibleTextChars 远低于 minVisibleTextLength = 真壳；接近阈值 = 导航文字够、正文靠 JS，按站点上调阈值",
+            Timestamp = DateTime.UtcNow,
+        };
     }
 
     /// <summary>

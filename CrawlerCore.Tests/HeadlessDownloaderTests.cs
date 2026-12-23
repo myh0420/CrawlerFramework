@@ -481,6 +481,37 @@ public class HeadlessFallbackDownloaderTests
     }
 
     [Fact]
+    public async Task DownloadAsync_SynchronousBlockingFallback_StillRespectsDeadline()
+    {
+        var primary = new Mock<IDownloader>();
+        var fallback = new Mock<IDownloader>();
+
+        primary.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult { Url = "https://example.com/dynamic", IsSuccess = true, Content = "<html><div id=\"app\"></div></html>", StatusCode = 200 });
+
+        // 模拟 Playwright 首次拉起驱动：DownloadAsync 在交出 Task 之前就同步阻塞（实测 14s）
+        fallback.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .Returns(() =>
+            {
+                Thread.Sleep(600);
+                return Task.FromResult(new DownloadResult { IsSuccess = true, StatusCode = 200, Content = "<html><body>late</body></html>" });
+            });
+
+        var decorator = new HeadlessFallbackDownloader(primary.Object, fallback.Object)
+        {
+            FallbackTimeout = TimeSpan.FromMilliseconds(80),
+        };
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var result = await decorator.DownloadAsync(CreateRequest());
+        stopwatch.Stop();
+
+        // 墙钟上限必须罩住同步前缀：否则"2s 上限"会真的跑 16s（现场日志）
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromMilliseconds(500), $"耗时 {stopwatch.Elapsed} 超过上限");
+        Assert.Equal(CrawlerFramework.CrawlerEntity.Enums.ContentQuality.ShellOnly, result.ContentQuality);
+    }
+
+    [Fact]
     public async Task DownloadAsync_ConsecutiveTimeouts_QuarantinesFallback()
     {
         var primary = new Mock<IDownloader>();
@@ -577,6 +608,60 @@ public class HeadlessFallbackDownloaderTests
     }
 
     [Fact]
+    public async Task DownloadAsync_ShellOnly_RecordsPerHostDiagnostics()
+    {
+        var primary = new Mock<IDownloader>();
+        var fallback = new Mock<IDownloader>();
+
+        primary.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult { Url = "https://example.com/dynamic", IsSuccess = true, Content = "<html><div id=\"app\"></div></html>", StatusCode = 200 });
+
+        fallback.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult { IsSuccess = false, ErrorType = "HeadlessInit", ErrorMessage = "browser missing" });
+
+        var diagnostics = new CrawlerFramework.CrawlerEntity.Diagnostics.ShellPageDiagnostics();
+        var decorator = new HeadlessFallbackDownloader(primary.Object, fallback.Object) { Diagnostics = diagnostics };
+
+        await decorator.DownloadAsync(CreateRequest());
+
+        var snapshot = diagnostics.Snapshot();
+        // 打标和"记哪一笔"必须是同一件事：只有 shellOnlyPages 一个全局数字时，
+        // 想调 minVisibleTextLength 根本不知道是哪个站在出壳页
+        Assert.Equal(1, snapshot.Total);
+        var host = Assert.Single(snapshot.Hosts);
+        Assert.Equal("example.com", host.Host);
+        Assert.Equal(1, host.Count);
+        Assert.Equal(0, host.LastVisibleTextChars);
+        Assert.Equal("<html><div id=\"app\"></div></html>".Length, host.LastHtmlChars);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_ShellButCapturedApis_DoesNotRecord()
+    {
+        var primary = new Mock<IDownloader>();
+        var fallback = new Mock<IDownloader>();
+
+        primary.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult { Url = "https://example.com/dynamic", IsSuccess = true, Content = "<html><div id=\"app\"></div></html>", StatusCode = 200 });
+
+        fallback.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult
+            {
+                IsSuccess = false,
+                ErrorType = "HeadlessRender",
+                ApiResponses = [new CapturedApiResponse { Url = "https://example.com/api", StatusCode = 200, Body = "{}" }],
+            });
+
+        var diagnostics = new CrawlerFramework.CrawlerEntity.Diagnostics.ShellPageDiagnostics();
+        var decorator = new HeadlessFallbackDownloader(primary.Object, fallback.Object) { Diagnostics = diagnostics };
+
+        await decorator.DownloadAsync(CreateRequest());
+
+        // 抓到 XHR 就不算壳：诊断口径必须与 ContentQuality 一致，否则会让人把好站调错
+        Assert.Equal(0, diagnostics.Snapshot().Total);
+    }
+
+    [Fact]
     public async Task Lifecycle_InitializesPrimaryAndShutdownsBoth()    {
         var primary = new Mock<IDownloader>();
         var fallback = new Mock<IDownloader>();
@@ -591,5 +676,99 @@ public class HeadlessFallbackDownloaderTests
         fallback.Verify(d => d.InitializeAsync(), Times.Once);
         primary.Verify(d => d.ShutdownAsync(), Times.Once);
         fallback.Verify(d => d.ShutdownAsync(), Times.Once);
+    }
+}
+
+public class ShellPageDiagnosticsTests
+{
+    [Fact]
+    public void Record_AggregatesByHostAndSortsByCount()
+    {
+        var diagnostics = new CrawlerFramework.CrawlerEntity.Diagnostics.ShellPageDiagnostics();
+
+        diagnostics.Record("https://a.example.com/p1", 10, 500);
+        diagnostics.Record("https://a.example.com/p2", 20, 600);
+        diagnostics.Record("https://b.example.com/p1", 5, 400);
+
+        var snapshot = diagnostics.Snapshot();
+
+        Assert.Equal(3, snapshot.Total);
+        Assert.Equal(2, snapshot.HostCount);
+        Assert.Equal("a.example.com", snapshot.Hosts[0].Host);
+        Assert.Equal(2, snapshot.Hosts[0].Count);
+
+        // 只留"最近一次"的样本：调阈值看的是最新事实，不是平均值
+        Assert.Equal(20, snapshot.Hosts[0].LastVisibleTextChars);
+        Assert.Equal(600, snapshot.Hosts[0].LastHtmlChars);
+        Assert.Equal("https://a.example.com/p2", snapshot.Hosts[0].LastUrl);
+    }
+
+    [Fact]
+    public void Record_HostComparisonIsCaseInsensitive()
+    {
+        var diagnostics = new CrawlerFramework.CrawlerEntity.Diagnostics.ShellPageDiagnostics();
+
+        diagnostics.Record("https://Example.COM/a", 1, 100);
+        diagnostics.Record("https://example.com/b", 2, 200);
+
+        var snapshot = diagnostics.Snapshot();
+        Assert.Equal(1, snapshot.HostCount);
+        Assert.Equal(2, snapshot.Hosts[0].Count);
+    }
+
+    [Fact]
+    public void Record_InvalidUrlIsIgnored()
+    {
+        var diagnostics = new CrawlerFramework.CrawlerEntity.Diagnostics.ShellPageDiagnostics();
+
+        Assert.False(diagnostics.Record("not a url", 0, 10));
+        Assert.False(diagnostics.Record(null, 0, 10));
+        Assert.False(diagnostics.Record("   ", 0, 10));
+        Assert.Equal(0, diagnostics.Snapshot().Total);
+    }
+
+    [Fact]
+    public void Record_StopsAtMaxHostsAndCountsDrops()
+    {
+        var diagnostics = new CrawlerFramework.CrawlerEntity.Diagnostics.ShellPageDiagnostics();
+
+        for (var i = 0; i < CrawlerFramework.CrawlerEntity.Diagnostics.ShellPageDiagnostics.MaxHosts + 5; i++)
+        {
+            diagnostics.Record($"https://h{i}.example.com/", 1, 100);
+        }
+
+        var snapshot = diagnostics.Snapshot(top: 1000);
+
+        // 上限是防撑爆内存，但丢弃必须可见：否则看起来像"只扫了 200 个域名"
+        Assert.Equal(CrawlerFramework.CrawlerEntity.Diagnostics.ShellPageDiagnostics.MaxHosts, snapshot.HostCount);
+        Assert.Equal(5, snapshot.DroppedHosts);
+        Assert.Equal(CrawlerFramework.CrawlerEntity.Diagnostics.ShellPageDiagnostics.MaxHosts, snapshot.Total);
+    }
+
+    [Fact]
+    public void Snapshot_HonorsTopAndFloor()
+    {
+        var diagnostics = new CrawlerFramework.CrawlerEntity.Diagnostics.ShellPageDiagnostics();
+        for (var i = 0; i < 5; i++)
+        {
+            diagnostics.Record($"https://h{i}.example.com/", 1, 100);
+        }
+
+        Assert.Equal(3, diagnostics.Snapshot(top: 3).Hosts.Count);
+        Assert.Single(diagnostics.Snapshot(top: 0).Hosts);
+    }
+
+    [Fact]
+    public void Reset_ClearsEverything()
+    {
+        var diagnostics = new CrawlerFramework.CrawlerEntity.Diagnostics.ShellPageDiagnostics();
+        diagnostics.Record("https://example.com/a", 1, 100);
+        diagnostics.Record("https://example.com/b", 1, 100);
+
+        diagnostics.Reset();
+
+        var snapshot = diagnostics.Snapshot();
+        Assert.Equal(0, snapshot.Total);
+        Assert.Empty(snapshot.Hosts);
     }
 }
