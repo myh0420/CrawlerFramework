@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 741 个测试
+    ├── CrawlerCore.Tests                     # 753 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -898,3 +898,12 @@ CrawlerMonitor
    - 未做: `followRedirects` 仍只认 appsettings（`AllowAutoRedirect` 写死，要自实现跳转链）；`/errors/statistics` 的 `timeoutErrors` 仍为 0（取自存储层落库记录，下载阶段超时不入库；**未伪造计数**，试过没人消费的 `RecordError("Timeout")` 后撤掉）；超时仍可重试且重试重新计预算
    - 边界: 请求体只能让请求更早放弃，不能放大超过 appsettings 的 `HttpClient.Timeout`；`AdvancedDownloader.Timeout` 语义被改成"与预算同值"，正文慢流的站会更早失败；Moq 验属性转发必须 `SetupAllProperties()`，否则回读恒为 `00:00:00`
    - 计数: 单测 737 → 741（+4：壳透传 1 / 超时跳过兜底理论 2 / 非超时失败仍兜底 1）
+61. **`followRedirects` 接线（自实现重定向跟随，跳数/降级/确定失败可判）**
+   - 审计: 字段零消费点；`AllowAutoRedirect` 写死三处 —— `CrawlerServiceCollectionExtensions.cs:408`（DI 的 `CrawlerClient`，只被 `LlmAIHelper` 用）、`ProxyManager.cs:857`（robots 抓取 + 健康探测共用）、`SimpleHttpClientManager.CreateNewClient()`（下载器主用，`new HttpClient` 默认 true）
+   - 改动: 新增 `IFollowRedirectSink`（`AdvancedDownloader` + `HeadlessFallbackDownloader` 均实现，装饰器双向转发）；`SendFollowingRedirectsAsync` 取代 `SendWithTimeoutAsync`（`MaxManualRedirects=5`、整条链一个 deadline CTS、相对 `Location` 按当前跳解析、只允许 http/https、拒 `https→http` 降级、跨主机 `LogInformation`、301/302/303 的 POST→GET 记日志）；关闭跟随时 3xx = `ErrorType=Redirect` + `Location`；新增 `RedirectChainException`（跳数超限/缺 Location/协议不允许/降级，一次就停且带真实状态码）；`RunConfigAudit` `FollowRedirects` → `Applied`（15/15）；引擎 `retryable` 排除 `Redirect`；Headless 对 `Redirect` 跳过兜底
+   - 关键坑: 关掉框架跟随就失去"相对地址解析 + 303 方法转换 + 跳数上限"三件套，必须自己补；`IErrorHandlingService` 给 `CrawlerException` 默认填 500，第一轮 E2E 把站点的 302 记成 `HTTP 500`（假数字），修法是把出问题那一跳的真实状态码塞进异常再覆盖结果
+   - 实测（假站 `/r1`→301 相对 `/final1`、`/loop`→302 自指；`before` = `git stash push -u` 后重建的二进制）:
+     A 组 `followRedirects=false` 修前: audit 14/16、站点收到 `/r1` + `/final1`、入库 1 条 `200 isSuccess=true`；修后: 15/15、站点只收到 `/r1`、日志「未跟随重定向（followRedirects=false）：… 返回 301 → /final1」、dead letter 不重试、入库 0 条
+     B 组 `followRedirects=true` + `/loop` 修前: 站点被请求 102 次；修后: 6 次（首发 1 + 5 跳）、日志「重定向次数超过 5 次」、引擎按 `HTTP 302` 记确定失败
+   - 未做: 跨主机不过 `allowedDomains` 白名单（只记日志，与旧行为一致）；`DownloadResult.Url` 仍记起始地址（最终地址只进 span/日志）；5 跳是常量不可配；降级判据只有纯函数单测（本地起 TLS 要证书）
+   - 计数: 单测 741 → 753（+12：重定向行为 5 + 降级真值表 5 + 重试抑制 1 + 异常类型 1）

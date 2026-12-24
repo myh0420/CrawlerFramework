@@ -1667,6 +1667,33 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:5000/api/Monitor/control/st
 
 > **边界**：① 超时仍算"可重试"失败，重试会**重新计一轮预算**，本次观察窗口内只看到 1 次请求，多轮总耗时未实测；② `AdvancedDownloader.Timeout`（正文单次读空闲上限）现在与预算同值，"响应头快、正文慢慢流"的站会更早失败；③ 请求体只能让请求**更早**放弃，不能放大到超过 `appsettings.json` 的 `HttpClient.Timeout`；④ `seedUrls` 是"随启动入队"，`maxPages`、白名单、去重规则照常生效；⑤ `/errors/statistics` 的 `timeoutErrors` 仍为 0——它取存储层落库记录，下载阶段超时根本不入库，这一项没修也不会为了好看去伪造。
 
+
+### 7.19 `followRedirects` 接线：重定向现在由下载器自己跟，跳数/降级/失败都看得见
+
+以前这个字段改什么都没发生：`AllowAutoRedirect` 写死在 `SimpleHttpClientManager`（下载器主用）、`ProxyManager`（robots 抓取 / 健康探测）和 DI 的 `CrawlerClient` 三处。跟随是 `HttpClientHandler` 的内部行为，跳了几次、跳到哪个主机、有没有被降级成明文，全都没有日志。
+
+现在：
+
+- `followRedirects: true`（默认）——下载器自己跟，最多 **5 跳**；相对 `Location` 按**当前这一跳**解析；只允许 `http`/`https`；`https → http` 的明文降级**直接拒绝**；跨主机记一条 `LogInformation`；`301/302/303` 的 POST→GET 记日志。整条链共用**一个**超时预算（`timeoutSeconds` 不会被跳数放大）。
+- `followRedirects: false`——遇到 3xx 直接按**确定失败**处理：结果带 `ErrorType=Redirect` 与 `Location`，不进重试队列、不进浏览器兜底。
+
+```jsonc
+POST /api/Monitor/control/start
+{
+  "followRedirects": false,
+  "seedUrls": ["http://127.0.0.1:8412/r1"]
+}
+```
+
+响应里的 `configAudit` 现在是「本轮生效 **15** 项 / **15** 项只认 appsettings」，`FollowRedirects` 已从"只认 appsettings"里挪出来。
+
+实测（本地假站，`/r1` 301 → `/final1`，`/loop` 302 指向自己）：
+
+- `followRedirects:false`：修前站点被请求 `/r1` + `/final1`、入库 1 条 `200`；修后站点**只收到 `/r1`**，日志「未跟随重定向（followRedirects=false）：… 返回 301 → /final1」，入库 0 条。
+- `followRedirects:true` + `/loop`：修前站点被请求 **102 次**；修后 **6 次**（首发 1 + 5 跳），日志「重定向次数超过 5 次」，引擎按 `HTTP 302` 记确定失败。
+
+已知边界：跨主机重定向**不会**重新过 `allowedDomains` 白名单（与旧行为一致，只记日志）；`/api/Monitor/urls` 里看到的仍是起始地址，最终地址只进日志与 trace；5 跳是常量，暂不可配。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
