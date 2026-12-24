@@ -66,6 +66,12 @@ namespace CrawlerFramework.CrawlerInterFaces.Interfaces
         void SetMaxConcurrency(string domain, int maxConcurrency);
 
         /// <summary>
+        /// 设置默认每域名并发上限（只影响没有单独设置过的域名）
+        /// </summary>
+        /// <param name="maxConcurrency">上限，小于等于 0 时按 1 处理</param>
+        void SetDefaultMaxConcurrency(int maxConcurrency);
+
+        /// <summary>
         /// 尝试获取域名的并发许可
         /// </summary>
         /// <returns>是否获取到许可</returns>

@@ -131,6 +131,21 @@ namespace  CrawlerFramework.CrawlerCore.Services
         }
 
         /// <summary>
+        /// 设置默认每域名并发上限（只影响没有单独设置过的域名）.
+        /// </summary>
+        /// <param name="maxConcurrency">上限，小于等于 0 时按 1 处理.</param>
+        /// <remarks>
+        /// 并发门控用的是"计数 + 锁"而不是信号量，所以运行期改这个值立刻生效：
+        /// 已经跑着的请求不受影响，下一个取许可的请求就按新上限判断。
+        /// 超过 64 也按 64 —— 单个域名同时打 64 个连接已经远超任何正常站点的容忍度。
+        /// </remarks>
+        public void SetDefaultMaxConcurrency(int maxConcurrency)
+        {
+            int clamped = maxConcurrency <= 0 ? 1 : Math.Min(maxConcurrency, 64);
+            Volatile.Write(ref this.defaultMaxConcurrency, clamped);
+        }
+
+        /// <summary>
         /// 覆盖封禁退避参数；配置非法时退回默认值，不让一个坏配置把域名永久冷却.
         /// </summary>
         /// <param name="config">封禁退避配置.</param>

@@ -116,6 +116,28 @@ public interface IScheduler : ICrawlerComponent
     /// <param name="domain">域名</param>
     /// <param name="delay">最小间隔</param>
     void SetDomainDelay(string domain, TimeSpan delay);
+
+    /// <summary>
+    /// 按本轮运行配置重置 URL 过滤规则（域名白名单 / 路径黑名单）
+    /// </summary>
+    /// <param name="allowedDomains">
+    /// 允许的域名；空数组表示"不改动现有白名单"而不是"清空"——
+    /// 请求体里没填这一项很常见，直接清空会把 appsettings 里配好的白名单抹掉.
+    /// </param>
+    /// <param name="blockedPatterns">阻止的正则模式；空数组同样表示不改动.</param>
+    void ApplyUrlFilter(string[] allowedDomains, string[] blockedPatterns);
+
+    /// <summary>
+    /// 设置每域名并发上限（只影响没有单独设置过的域名）
+    /// </summary>
+    /// <param name="maxConcurrency">上限，小于等于 0 时按 1 处理</param>
+    void SetPerDomainConcurrency(int maxConcurrency);
+
+    /// <summary>
+    /// 设置本轮最多接受的 URL 数（页数预算）
+    /// </summary>
+    /// <param name="maxPages">上限，小于等于 0 表示不限制</param>
+    void SetMaxPages(int maxPages);
     /// <summary>
     /// 等待队列中的请求数量
     /// </summary>

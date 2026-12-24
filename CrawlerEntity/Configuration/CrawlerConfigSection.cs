@@ -86,6 +86,7 @@ namespace  CrawlerFramework.CrawlerEntity.Configuration
                 MaxConcurrentTasks = this.Basic.MaxConcurrentTasks,
                 MaxDepth = this.Basic.MaxDepth,
                 MaxPages = this.Basic.MaxPages,
+                PerDomainMaxConcurrency = this.Basic.PerDomainMaxConcurrency,
                 RequestDelay = this.Basic.RequestDelay,
                 TimeoutSeconds = this.Basic.TimeoutSeconds,
                 RespectRobotsTxt = this.Basic.RespectRobotsTxt,

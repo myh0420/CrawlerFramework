@@ -50,6 +50,17 @@ public class AdvancedCrawlConfiguration : CrawlConfiguration
 
     // 高级爬取设置
     /// <summary>
+    /// 每域名并发上限（同一域名最多同时打几个请求）
+    /// </summary>
+    /// <remarks>
+    /// 这个字段以前**只存在于 appsettings 的 <c>Basic</c> 段**，请求体里写它会被
+    /// System.Text.Json 直接丢掉（反序列化忽略未知成员），于是"在请求里把并发压到 1"
+    /// 完全不生效、也没有任何提示。现在补进请求体，并由 <c>StartAsync</c> 下发到门控。
+    /// 小于等于 0 表示沿用 appsettings 的现值。
+    /// </remarks>
+    public int PerDomainMaxConcurrency { get; set; }
+
+    /// <summary>
     /// 是否启用JavaScript渲染
     /// </summary>
     public bool EnableJavascript { get; set; } = false;

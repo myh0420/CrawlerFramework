@@ -88,6 +88,16 @@ public class PriorityScheduler : IScheduler
     private readonly ILogger<PriorityScheduler> _logger;
 
     /// <summary>
+    /// 本轮最多接受的 URL 数（0 表示不限制）
+    /// </summary>
+    private int _maxAcceptedUrls;
+
+    /// <summary>
+    /// 本轮已接受的 URL 数，用于页数预算
+    /// </summary>
+    private int _acceptedUrlCount;
+
+    /// <summary>
     /// 每完成多少个 URL 落一次状态快照
     /// </summary>
     private const int SnapshotEveryNCompletions = 200;
@@ -382,6 +392,18 @@ public class PriorityScheduler : IScheduler
                 return false;
             }
 
+            // 页数预算：按"被接受进队列的 URL 数"算，重试重投不计入。
+            // 放在去重判断之后，重复 URL 不会白白吃掉预算。
+            if (!isRetry && Volatile.Read(ref _maxAcceptedUrls) > 0
+                && Volatile.Read(ref _acceptedUrlCount) >= _maxAcceptedUrls)
+            {
+                _logger.LogWarning(
+                    "已达到本轮页数上限 {Max}，不再接受新 URL：{Url}",
+                    _maxAcceptedUrls,
+                    normalizedUrl);
+                return false;
+            }
+
             if (immediate)
             {
                 _priorityQueue.Enqueue(request, priority);
@@ -397,6 +419,7 @@ public class PriorityScheduler : IScheduler
             }
 
             _urlStates[normalizedUrl] = UrlState.Queued;
+            Interlocked.Increment(ref _acceptedUrlCount);
             return true;
         }
         finally
@@ -771,6 +794,56 @@ public class PriorityScheduler : IScheduler
         }
 
         _delayManager.SetDelay(domain, delay);
+    }
+
+    /// <summary>
+    /// 按本轮运行配置重置 URL 过滤规则.
+    /// </summary>
+    /// <param name="allowedDomains">允许的域名；空数组表示不改动.</param>
+    /// <param name="blockedPatterns">阻止的正则模式；空数组表示不改动.</param>
+    public void ApplyUrlFilter(string[] allowedDomains, string[] blockedPatterns)
+    {
+        bool hasAllowed = allowedDomains != null && allowedDomains.Length > 0;
+        bool hasBlocked = blockedPatterns != null && blockedPatterns.Length > 0;
+        if (!hasAllowed && !hasBlocked)
+        {
+            // 请求体里这两项通常留空：空 == "沿用 appsettings 里解析出来的规则"，
+            // 而不是"清空白名单"（清空等于放开所有域名，方向反了）
+            _logger.LogInformation("本轮未提供域名白名单/路径黑名单，沿用现有过滤规则");
+            return;
+        }
+
+        _urlFilter.LoadDomainsConfig(allowedDomains ?? [], blockedPatterns ?? []);
+        _logger.LogInformation(
+            "URL 过滤规则已按本轮配置重置：白名单 {Allowed} 个域名，黑名单 {Blocked} 条模式",
+            allowedDomains?.Length ?? 0,
+            blockedPatterns?.Length ?? 0);
+    }
+
+    /// <summary>
+    /// 设置每域名并发上限.
+    /// </summary>
+    /// <param name="maxConcurrency">上限，小于等于 0 时按 1 处理.</param>
+    public void SetPerDomainConcurrency(int maxConcurrency)
+    {
+        _delayManager.SetDefaultMaxConcurrency(maxConcurrency);
+        _logger.LogInformation(
+            "每域名并发上限已设为 {Max}（只影响未单独设置过的域名）",
+            maxConcurrency <= 0 ? 1 : Math.Min(maxConcurrency, 64));
+    }
+
+    /// <summary>
+    /// 设置本轮最多接受的 URL 数（页数预算）.
+    /// </summary>
+    /// <param name="maxPages">上限，小于等于 0 表示不限制.</param>
+    public void SetMaxPages(int maxPages)
+    {
+        int value = Math.Max(0, maxPages);
+        Volatile.Write(ref _maxAcceptedUrls, value);
+        Volatile.Write(ref _acceptedUrlCount, 0);
+        _logger.LogInformation(
+            value > 0 ? "本轮页数上限：{Max}（按被接受进队列的 URL 计）" : "本轮页数不设上限",
+            value);
     }
 
     /// <summary>

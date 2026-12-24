@@ -949,6 +949,12 @@ public class MonitorController : ControllerBase
             {
                 message = "Crawler started successfully",
                 warnings = this.capabilityProbe.Probe(forceRefresh: true).Warnings,
+                configAudit = new
+                {
+                    applied = RunConfigAudit.Applied,
+                    ignored = RunConfigAudit.Ignored,
+                    note = RunConfigAudit.Note,
+                },
             });
         }
         catch (Exception ex)

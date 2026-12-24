@@ -59,6 +59,22 @@ public partial class CrawlerEngine
             this.logger.LogInformation("Dedup: {Count} host rule(s) loaded", this.dedupPolicyResolver.RuleCount);
         }
 
+        // 请求体里的运行范围限制必须下发到调度器，否则"我设了限制"只是自我安慰：
+        // 这三个字段原来都是死配置 —— 每域名并发在 appsettings 里另有真身，
+        // 页数上限引擎侧根本没有判据，域名白名单只在 DI 启动时载入过一次。
+        this.scheduler.ApplyUrlFilter(config.AllowedDomains ?? [], config.BlockedPatterns ?? []);
+        this.scheduler.SetPerDomainConcurrency(config.PerDomainMaxConcurrency);
+        this.scheduler.SetMaxPages(config.MaxPages);
+
+        // 请求体有 30 多个字段，只有一部分真的参与运行；把"没生效的那些"一次说清，
+        // 免得下一个"为什么我配了没用"的疑问又要靠读代码回答
+        this.logger.LogInformation(
+            "本轮生效 {Applied} 项（{AppliedList}）；{Ignored} 项只认 appsettings：{IgnoredList}",
+            RunConfigAudit.Applied.Length,
+            string.Join('/', RunConfigAudit.Applied),
+            RunConfigAudit.Ignored.Length,
+            string.Join('/', RunConfigAudit.Ignored));
+
         // 使用配置中的并发任务数，或默认值
         int workerCount = config.MaxConcurrentTasks > 0 ? config.MaxConcurrentTasks : 5;
         await this.StartAsync(workerCount, jobId);
