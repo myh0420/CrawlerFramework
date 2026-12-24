@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 762 个测试
+    ├── CrawlerCore.Tests                     # 773 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -918,3 +918,13 @@ CrawlerMonitor
    - 未做: `proxyTestIntervalMinutes` 不认请求体（只进 `partiallyApplied`）；headless 兜底不走代理池（Playwright 直连，需传 `Proxy` 启动参数，属另一项）；代理不通的失败不进 `/errors/statistics`（与 `timeoutErrors` 同一个洞，未伪造计数）；4 个策略只验下发，端到端只跑 `RoundRobin`（多地址下的策略差异没有真跑）
    - 语义变更: `ProxySettings.Enabled` 变 `bool?` 后，"省略 enabled" 从"关闭"变成"沿用"，靠省略关代理的调用方需补 `false`
    - 计数: 单测 753 → 762（+9：缺省 null 1 / 显式 false 1 / 装池+策略 1 / 防粘滞 1 / null 不动 1 / 四策略映射 Theory 4 / 装饰器转发 1）
+63. **`enableJavascript` 三件套接线（关渲染 / 等选择器 / 收紧上限）**
+   - 审计: 三个字段**全零消费点**（只在 `RunConfigAudit.Ignored` 里被引用）；真正决定渲染的是 DI 那份 `HeadlessOptions`（永远兜底、只等 `NetworkIdle`、导航 30s/外壳 45s）；`JavascriptWaitForSelectors` 从来没有代码读
+   - 关键坑: **修前的"关渲染"看起来是成功的** —— `enableJavascript=false` 照样起浏览器，站点被请求两次，而 `isSuccess=true`、`totalErrors=0`、`shellOnlyPages=0` 全绿；差别只存在于站点访问日志里
+   - 改动: 新增 `IHeadlessRenderSink` + `RunHeadlessOptions(bool? Enabled, IReadOnlyList<string> WaitForSelectors, int TimeoutSeconds)`；`EnableJavascript` 由 `bool`(默认 false) → **`bool?`(默认 null)**（旧默认值一旦接线就等于"所有调用方默认失去渲染"）；`HeadlessFallbackDownloader` 关渲染时不调浏览器但**仍标 `ContentQuality=ShellOnly`**；`HeadlessDownloader` 逐条 `WaitForSelectorAsync`（等不到只记 debug）并把导航/页面默认超时改用请求体秒数；`RenderWithDeadlineAsync` 取 `min(外壳 45s, 请求体秒数)` —— **两道上限一起收**；`RunConfigAudit` 三项移入 `Applied`（19/11/partial=1）
+   - 实测（假站壳页 `html 46 chars / visible text 0 chars`；`before` = `git stash push -u` 后重建的二进制）:
+     A 组 `enableJavascript=false` + `/spa-off` 修前: 站点收到 **2 次** `/spa-off`（直连 + 兜底）、日志 `falling back to headless`、`shellOnlyPages=0`、入库 `isSuccess=true`（空壳当成功）；修后: 只收到 **1 次**、日志「本轮关闭 JS 渲染」「Page kept as shell-only (JS rendering disabled by request…)」、`shellOnlyPages=1`、`errorRate=100`
+     B 组 `enableJavascript=true` + `javascriptTimeoutSeconds=2` + 两个选择器 修前: 三个字段全被忽略、无渲染设置日志、按外层 45s 等；修后: 日志「本轮渲染：导航上限 2s，等待 2 个选择器（#app-ready, .content）」、兜底 `Headless fallback timed out after 2002ms (limit 2s)`
+     audit: 16/14/1 → **19/11/1**
+   - 未做: 本机 `%LOCALAPPDATA%\ms-playwright` 不存在，**"渲染成功"路径没真跑**（验的是下发与上限到点，选择器等到了没验）；`enableJavascript=true` 不改变行为只多条日志；`NetworkIdleTimeout` 仍是 5s 不受请求体影响；多个选择器逐个等、累加上限未单独封顶（由外壳 deadline 兜住）
+   - 计数: 单测 762 → 773（+11：接线测试 8 条 + `NewlyWiredFieldsAreMarkedApplied` 增补 3 条 InlineData）

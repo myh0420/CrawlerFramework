@@ -1747,6 +1747,45 @@ POST /api/Monitor/control/start
 
 单测 753 → **762**。
 
+
+### 7.21 `enableJavascript` 三件套接线：能不能渲染、等哪个节点、最多等几秒，现在都由请求体决定
+
+这三个字段以前在 `configAudit.ignored` 里：改请求体完全无效，真正决定渲染行为的是 DI 启动时那份 `HeadlessOptions`。
+
+**现在**
+
+```json
+{
+  "seedUrls": ["https://spa.example.com/"],
+  "enableJavascript": true,
+  "javascriptWaitForSelectors": ["#app-ready", ".content"],
+  "javascriptTimeoutSeconds": 5
+}
+```
+
+- `enableJavascript: true` → 允许兜底渲染（日志「本轮 JS 渲染：允许（导航上限 5s，等待 2 个选择器）」）。
+- `enableJavascript: false` → **本轮不起浏览器**：判定为壳页后直接返回直连结果，标 `ContentQuality=ShellOnly`，日志「本轮关闭 JS 渲染（enableJavascript=false）」。这样 SPA 空壳不会被算成成功（`shellOnlyPages` 会 +1、`errorRate` 反映出来）。
+- **不写这个字段** → 沿用 appsettings 的策略。注意这是语义变更：`EnableJavascript` 由 `bool`（默认 `false`）改为 `bool?`（默认 `null`）。旧默认值一旦接线就等于"所有调用方默认失去渲染"，所以改成"没表态 = 沿用"。
+- `javascriptWaitForSelectors` → 渲染时逐条等这些 CSS 选择器；**等不到只记 debug 继续取当前 DOM**（缺一个节点不代表整页没抓到，好坏仍由可见文字量判断）。
+- `javascriptTimeoutSeconds` → 同时收紧**导航上限**和**外壳 deadline**。两道闸一起收，否则请求体给 2 秒仍会等满外层 45 秒。
+
+**实测（本地假站，壳页 `visible text 0 chars`）**
+
+| 组 | 修前 | 修后 |
+| --- | --- | --- |
+| `enableJavascript=false` + 壳页 | 字段被忽略：站点收到 **2 次**请求（直连 + 兜底），日志 `falling back to headless`，`shellOnlyPages=0`、`isSuccess=true` —— 空壳当成功 | 只收到 **1 次**；日志「本轮关闭 JS 渲染」「Page kept as shell-only (JS rendering disabled by request…)」；`shellOnlyPages=1`、`errorRate=100` |
+| `javascriptTimeoutSeconds=2` + 2 个选择器 | 无渲染设置日志，兜底按 45 秒等 | 日志「导航上限 2s，等待 2 个选择器」；兜底 `Headless fallback timed out after 2002ms (limit 2s)` |
+| `configAudit` | `applied=16 ignored=14 partial=1` | `applied=19 ignored=11 partial=1` |
+
+**边界（如实）**
+
+① 本机未安装 Playwright 浏览器，**"渲染成功"这条路径没有真跑**：验的是设置下发与上限到点，不是"等到了选择器、DOM 出来了"。
+② `enableJavascript=true` 不改变行为（沿用原逻辑），只有 `false` 与子字段改变行为，区别只在日志。
+③ 导航上限不改 `NetworkIdleTimeout`（仍 5s）；请求体给 2 秒时最坏 2 秒（外壳先到点），不会叠加。
+④ 多个选择器是逐个等待，累加上限没有单独封顶，实际被外壳 deadline 兜住。
+
+单测 762 → **773**。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
