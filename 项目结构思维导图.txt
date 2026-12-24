@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 703 个测试
+    ├── CrawlerCore.Tests                     # 725 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -858,3 +858,19 @@ CrawlerMonitor
    - 旁证: 同一份修前代码、60 页、每页 300ms、域名并发仍是模板默认 2 → 32.54s 跑完且一条扩容日志都没有（队列在首个采样点前已被消费到 50 以下）
    - 边界: 扩容粒度仍是 5 秒采样（12 页只有一次扩容机会）；库调用方 `StartAsync()` 默认 5 时不再涨到机器上限（配置即上限）；顺带发现 **未修**：`control/start` 请求体里的 `perDomainMaxConcurrency` 不生效，门控读 `appsettings.json`；"在途为 0"靠单测钉住（那一拍在 E2E 里太短）
    - 计数: 单测 687 → 703（+16：`WorkerPoolTunerTests` 11 条 Decide + 5 条 TryComputeThresholds）
+58. **请求体静默失效（18 字段被吞 / 白名单·域名并发·页数上限改为按轮下发 / configAudit 双表）**
+   - 缺陷一（不是 DTO 字段）: `perDomainMaxConcurrency` 只存在于 `BasicConfig.cs:45`（appsettings 的 Basic 段），`System.Text.Json` 对未知成员默认忽略 → 写进 `control/start` 的 body 被静默丢弃，不报错不告警不记日志
+   - 缺陷二（有字段引擎不读）: `MaxPages` 引擎侧零判据；`AllowedDomains`/`BlockedPatterns` 只在 DI 启动时经 `DomainConfigCache` 载入一次，运行中改不动
+   - 缺陷三（同名不同源）: `TimeoutSeconds` 实际读 `DownloadsConfig.Timeout`，`IncludeRawData` 实际读 `DownloadsConfig.IncludeRawData`；请求体可绑定 30 属性，真正被引擎读的 12 项、静默丢弃 18 项
+   - 修法（下发）: `AdvancedCrawlConfiguration` 新增 `PerDomainMaxConcurrency`（0 = 沿用 appsettings）+ `CrawlerConfigSection` 映射；`IUrlFilter.LoadDomainsConfig` / `IDomainDelayManager.SetDefaultMaxConcurrency` 提到接口；`IScheduler` 新增 `ApplyUrlFilter` / `SetPerDomainConcurrency` / `SetMaxPages`
+   - 热改依据: `SimpleDomainDelayManager` 的域名门控是"计数 + 锁"（`domainCurrentConcurrency` + `concurrencyLocks` + `defaultMaxConcurrency`），不是信号量，所以运行期改默认上限对后续许可立刻生效；实现用 `Volatile.Write`，`<=0 → 1`、`>64 → 64`
+   - 页数闸门: 放在 `EnqueueCore` 的去重判断**之后**（重复 URL 不白吃名额），`isRetry` 绕过；语义是"本轮最多接受 N 条新 URL"，不是"最多抓 N 页"
+   - 白名单语义: `ApplyUrlFilter` 收到空数组只打日志"沿用现有过滤规则"并 return —— 空数组是"没填"，不是"清空白名单"
+   - 修法（说清楚）: 新增 `CrawlerEntity\Models\RunConfigAudit.cs`（`Applied` 12 / `Ignored` 18，全部 `nameof` 引用）+ `control/start` 响应新增 `configAudit { applied, ignored, note }`；`note` 另写明 `RequestDelay` 是条件生效（只在 robots 声明 `Crawl-delay` 且 `respectCrawlDelay=true` 时参与取大）
+   - 实测（假站 7 页每页 300ms；种子 1 条 `localhost` 白名单外 + 6 条 `127.0.0.1`；body `maxConcurrentTasks=8`/`perDomainMaxConcurrency=1`/`maxPages=4`/`allowedDomains=["127.0.0.1"]`；appsettings 故意留 `perDomainMaxConcurrency=6`、`requestDelay` 压 0）:
+     修前: 7 页全抓、站点峰值并发 6（6 个请求同一毫秒）、`localhost` 域外页被访问、totalProcessed=7、17.51s
+     修后: 4 页、峰值并发 1（逐条排队）、只有 `127.0.0.1`、totalProcessed=4、14.59s；日志「本轮页数上限：4」「每域名并发上限已设为 1」「URL 过滤规则已按本轮配置重置：白名单 1 个域名」「已达到本轮页数上限 4，不再接受新 URL：…/p5」「本轮生效 12 项…18 项只认 appsettings」
+     耗时不可比（页数 4 vs 7），判据只取页数/域名/峰值并发/日志行
+   - 顺带发现（**未修**）: 域名原子门控 `IAtomicDomainGate.TryReserveSlot` 的冷却间隔取自 DI 时读到的 `Basic:RequestDelay`，请求体的 `requestDelay` 到不了那里 → 第一次跑（appsettings 500ms、body 0）时每页间隔稳定 500ms、峰值并发恒 1，"并发上限 6"根本没机会被用到，限速先把并发锁死了
+   - 边界: 只接线 3 个（余 15 个仍只认 appsettings，`timeoutSeconds`/`followRedirects`/`seedUrls` 性价比最高）；`0=沿用` 仍是 int 而非可空，UI 回填当前值再提交会覆盖 appsettings；`maxPages` 不清退已接受 URL、重试不计入；重置白名单不清退已入队 URL；`configAudit` 是静态清单，不代表"你填的值一定改变了本轮行为"
+   - 计数: 单测 703 → 725（+22：`RunConfigAuditTests` 反射遍历请求体全部属性必须归档 / `RunScopeConfigTests` 页数·白名单·并发转发与钳位 / `CrawlerEngineRunScopeTests` `StartAsync(config)` 三限制真转发、未填白名单下发空数组）

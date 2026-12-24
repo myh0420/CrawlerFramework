@@ -1529,6 +1529,77 @@ Invoke-RestMethod 'http://127.0.0.1:5391/api/Monitor/diagnostics/thin?top=20'
 
 > **边界**：① 扩容以 5 秒采样为粒度，12 页的小批量只有一次扩容机会，更小的批次可能在扩容生效前就抓完；② 库调用方 `StartAsync()` 用默认值 5 时，池子就不再涨到机器上限 —— 需要更大并发请显式传参；③ 顺带发现（**未修**）：`POST /api/Monitor/control/start` 请求体里的 `perDomainMaxConcurrency` 不生效，引擎的每域名门控读的是 `appsettings.json`；④ 缩容的"在途为 0"条件靠单测覆盖，E2E 里那一拍太短、不稳定复现。
 
+
+### 7.16 请求体不再静默失效：白名单 / 每域名并发 / 页数上限可以按轮下发
+
+`POST /api/Monitor/control/start` 的请求体以前有 18 个字段**传了等于没传**：`System.Text.Json` 忽略未知成员、引擎不读，服务端既不报错也不告警。最典型的是 `perDomainMaxConcurrency`——它压根不是 DTO 字段（只存在于 `appsettings.json` 的 `Basic` 段），前端写进 body 就是被静默丢掉，见 7.15 边界 ③。
+
+这一版做了两件事：**能下发的下发，不能下发的说清楚**。
+
+**① 三根旋钮改成按轮生效**（不用改 `appsettings.json`、不用重启）
+
+| 字段 | 以前 | 现在 |
+| --- | --- | --- |
+| `allowedDomains` / `blockedPatterns` | 只在进程启动时经 `DomainConfigCache` 载入一次 | 每次 start 都按本轮配置重置过滤规则；**空数组 = 沿用现有规则**（不是清空白名单） |
+| `perDomainMaxConcurrency` | 不是 DTO 字段，写进 body 也被丢弃 | 真字段，`0` = 沿用 `appsettings.json` 现值，`>0` 立即改写域名门控的默认上限（钳位 1–64） |
+| `maxPages` | 有字段、引擎零判据 | 调度器入队口的计数闸门：**本轮最多接受 N 条新 URL**；重复 URL 不占名额，重试不受限 |
+
+```jsonc
+// POST /api/Monitor/control/start
+{
+  "maxConcurrentTasks": 8,
+  "perDomainMaxConcurrency": 1,   // 想把某个站点压力压死时最有用
+  "maxPages": 4,                  // 试跑限量
+  "allowedDomains": ["127.0.0.1"] // 只抓这个域名
+}
+```
+
+**② 响应里多一张双表，明确告诉你哪些字段没生效**
+
+```json
+{
+  "message": "Crawler started successfully",
+  "warnings": [],
+  "configAudit": {
+    "applied": ["MaxConcurrentTasks", "MaxDepth", "MaxPages", "RequestDelay", "RespectRobotsTxt",
+                "RespectCrawlDelay", "ConditionalRequests", "AllowedDomains", "BlockedPatterns",
+                "PerDomainMaxConcurrency", "DataCleaningSettings", "PluginsDirectory"],
+    "ignored": ["TimeoutSeconds", "FollowRedirects", "StorageType", "ConnectionString", "OutputDirectory",
+                "SeedUrls", "MemoryLimitMB", "MaxQueueSize", "EnableCompression", "RetryPolicy",
+                "ProxySettings", "CacheSettings", "MonitoringSettings", "EnableJavascript",
+                "JavascriptWaitForSelectors", "JavascriptTimeoutSeconds", "IncludeRawData",
+                "EnableAntiBotDetection"],
+    "note": "ignored 里的字段只从 appsettings.json 读取…"
+  }
+}
+```
+
+`ignored` 里的 18 项不是"以后会做"，而是**现在就得改 `appsettings.json`**：`TimeoutSeconds` 读的是 `DownloadsConfig.Timeout`，`IncludeRawData` 读的是 `DownloadsConfig.IncludeRawData`，同名不同源。想看清单直接看 `CrawlerEntity/Models/RunConfigAudit.cs`（全部用 `nameof` 引用属性名，DTO 改名编译期就断）。
+
+**实测**（假站 7 页、每页 300ms；种子 = 1 条 `localhost` 白名单外页面 + 6 条 `127.0.0.1` 页面；body 见上；`appsettings.json` 故意留 `perDomainMaxConcurrency=6`）
+
+| 判据 | 修前 | 修后 |
+| --- | --- | --- |
+| 站点被访问页数 | **7** | **4** |
+| 站点峰值并发 | **6** | **1** |
+| 命中域名 | `127.0.0.1` + **`localhost`** | 只有 `127.0.0.1` |
+| `totalProcessed` | 7 | 4 |
+
+修后日志（四条判据原文）：
+
+```
+URL 过滤规则已按本轮配置重置：白名单 1 个域名，黑名单 0 条模式
+每域名并发上限已设为 1（只影响未单独设置过的域名）
+本轮页数上限：4（按被接受进队列的 URL 计）
+已达到本轮页数上限 4，不再接受新 URL：http://127.0.0.1:5490/p5
+本轮生效 12 项（…）；18 项只认 appsettings：…
+```
+
+> **边界**：① 只接线了这 3 个，剩下 15 个仍只认 `appsettings.json`；② `perDomainMaxConcurrency=0` 表示"沿用现值"，但 UI 若回填当前值再提交就会把 `appsettings.json` 的值覆盖掉，要不要改成可空待定；③ `maxPages` 只管"接受进队列"，已被接受的不清退、重试不计入；④ 重置白名单不清退队列里已有的越界 URL；⑤ `configAudit` 是静态清单，不代表"你填的这个值一定改变了本轮行为"。
+>
+> **另一个顺带发现（本轮未修）**：域名原子门控的冷却间隔取自 DI 时读到的 `Basic:RequestDelay`，**请求体里的 `requestDelay` 到不了那里**——它只在站点 robots.txt 声明了 `Crawl-delay` 且 `respectCrawlDelay=true` 时参与"取大"。所以第一次跑 E2E 时出现了"配置写并发 6、行为上永远串行 500ms/页"的现象：限速先把并发上限锁死了。`configAudit.note` 里已写明这是条件生效。
+
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
