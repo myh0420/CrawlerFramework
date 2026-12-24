@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 844 个测试
+    ├── CrawlerCore.Tests                     # 856 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -985,3 +985,14 @@ CrawlerMonitor
    - 边界: 没有真实 Cloudflare/Turnstile 环境，判定"检测已执行"靠假站 + 内置 JS 挑战判据词，不断言真实反爬站识别率；请求体字段名写错不会被识别也不告警
    - 遗留: `/api/Monitor/errors/statistics` 的 `antiBotErrors` 仍为 0，反爬失败没进该计数通道（既有口径问题，未扩大改动面）
    - 计数: 单测 836 → 844（+8：三态不覆盖配置 1 / true 开 1 / false 关 1 / 开启时真判 AntiBot 失败 1 / 关闭时同页成功 1 / 自动恢复重试耗尽仍保 AntiBot+403 1 / 装饰器转发 1 / 审计分档 1）
+
+- 功能点 69: 终局失败账本（`/errors/statistics` 的 `runtime` 段）
+   - 问题: 该端点的数字全部来自存储层（按落库记录的 IsSuccess / StatusCode 分组），而下载失败、解析失败在引擎里是"直接进死信、不落库"。于是反爬拦截真的发生了、日志里 `Anti-bot detected` 与 `skip headless fallback` 都在，`antiBotErrors` 却一直是 0 —— 最需要被看见的一类失败，恰恰是唯一看不见的
+   - 改动: 新增 `CrawlerCore\Metrics\RunFailureLedger`（只记进死信的终局失败，一条 URL 一次；最近 50 条现场；每轮 Start 清零）；引擎在 `FailAsync` 返回 false 时记账（true=已重投，不记）；解析失败同样记一笔；`/api/Monitor/errors/statistics` 新增 `runtime` 段（与历史计数并列、不相加）
+   - 关键点1: 两套口径不能相加。上面是"已落库记录的累计"（跨进程/跨设备），下面是"本进程本轮的死信"，混成一个数必然对不上账
+   - 关键点2: 明确的 ErrorType 优先于状态码推断。`ErrorType=Redirect` 配 302 若按 `ErrorClassifier.Classify` 硬猜会变成 Parse，把"不许跟的跳转"记成"解析失败"；不在白名单内的明确类型统一归 Unknown
+   - 关键点3: 只记死信。`FailAsync` 的返回值就是判据，重投中也记会让"反爬 N 条"退化成"重试了 N 次"
+   - 关键坑（顺带修的悬空条目）: 反爬拦截原本 `retryable: True` 重投，而同一支代码刚给整域上冷却，重投回来的请求在冷却窗口里干等 —— 实测 15 秒内站点只收到 1 次请求，URL 既不成功也不记失败。改为按不可重试进死信后日志出现 `URL failed permanently (non-retryable)`
+   - 实测（假站返回含 `Checking your browser` 的正文页，body `enableAntiBotDetection=true`）: 修前日志齐全但 errors/statistics 全 0 且无 runtime 段；修后 `runtime.total=1`、`runtime.antiBot=1`，recent 里是这条 URL（403 / AntiBot / JavaScript challenge detected），落库口径的 `antiBotErrors` 仍为 0（这些失败不落库，如实并列）
+   - 边界: 账本是内存态，进程重启清零，不承担历史累计；只覆盖"下载失败进死信"与"解析失败"；`429` 仍按可重试处理且同样可能被冷却挡住，语义待单独拍板；`download exception` 那条重投路径暂不记账
+   - 计数: 单测 844 → 856（+12：AntiBot 计入 1 / 大小写不敏感且写回正规拼写 1 / 按状态码分类 4 / 明确类型不外推 1 / 累计 1 / 样本上限与最新在前 1 / 重置 1 / 引擎终局记账 1 / 重投时不记 1）

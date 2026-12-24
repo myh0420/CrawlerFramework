@@ -1999,7 +1999,35 @@ A 组修后严格 `1s × 2^n`，日志打「本轮退避：基数 1s、乘数 2�
 
 **顺带修掉的一个记账错误**：反爬拦截属于"可自动恢复"，会先走一次重试；以前重试预算用尽后落到统一失败处理时，反爬异常没被带出去，结果被记成 `ErrorType=Other`，兜底层认不出来就去起了浏览器。现在拦截结论一路带到终局（403 + `AntiBot`），日志里会出现 `skip headless fallback`。
 
-**遗留**：`/api/Monitor/errors/statistics` 的 `antiBotErrors` 目前仍是 `0`，反爬失败没有进这个计数通道（既有口径问题，未在本轮修改）。
+**遗留**：`/api/Monitor/errors/statistics` 的 `antiBotErrors` 仍会是 `0` —— 那个数只统计落库记录，反爬失败不落库。未落库的终局失败改由 7.27 的 `runtime` 段单独列出。
+
+### 7.27 终局失败的 `runtime` 段（`/errors/statistics`）
+
+`/api/Monitor/errors/statistics` 顶部那组数字（`totalProcessed` / `antiBotErrors` / `timeoutErrors` …）来自存储层，只统计**落库**的记录。而下载失败、解析失败这类终局失败根本不落库，于是"日志里明明有、页面上一直是 0"。
+
+现在多了一段 `runtime`，两者**并列展示、不相加**：
+
+```json
+{
+  "antiBotErrors": 0,
+  "runtime": {
+    "ledger": "runtime-deadletter",
+    "since": "2026-12-25T07:25:31+08:00",
+    "total": 1, "antiBot": 1, "network": 0, "timeout": 0, "http": 0, "parse": 0, "unknown": 0,
+    "recent": [{ "url": "http://…/plain", "statusCode": 403, "errorType": "AntiBot", "message": "JavaScript challenge detected" }],
+    "note": "本进程本轮进了死信的终局失败（不落库，故不在上面的历史计数里）"
+  }
+}
+```
+
+- **记什么**：进了死信的终局失败，一条 URL 只记一次；每轮 `control/start` 清零。
+- **不记什么**：还在重投队列里的失败不记（记了会把"反爬 N 条"变成"重试了 N 次"）。
+- **为什么不相加**：上面是"已落库记录的累计"（跨进程），下面是"本进程这一轮的死信"。口径不同，混成一个数就对不上账。
+- **类型归一化**：有明确 `ErrorType` 且属于分类表（Network / AntiBot / Timeout / Http / Parse / Unknown / ContentInsufficient）时直接采用；明确但不在表里的归 `Unknown`，**不按状态码硬猜**（否则 `ErrorType=Redirect` + 302 会被推成 Parse）。
+
+**顺带修的悬空条目**：反爬拦截原本按 `retryable: True` 重投，而同一支代码已经给整个域名上了冷却，重投回来的请求在冷却窗口里干等——15 秒窗口内站点只收到 1 次请求，URL 既不成功也不记失败。现在反爬拦截直接进死信，日志里会看到 `URL failed permanently (non-retryable)`。
+
+**边界**：账本在内存里，进程重启清零；目前只覆盖"下载失败进死信"和"解析失败"两类；`429` 仍按可重试处理（它同样会被域名冷却挡住，语义待单独决定）；`download exception` 那条重投路径暂不记账。
 
 
 ## 8. Web监控界面
