@@ -17,7 +17,7 @@ namespace CrawlerFramework.CrawlerDownloader.Headless;
 /// <para>之所以用装饰器而不是纯插件：引擎的插件链优先于默认下载器，若直接把浏览器下载器注册为插件，会变成"浏览器优先"，
 /// 与本意相反。把它注册为容器中的 IDownloader 即可得到 HTTP 优先的顺序。</para>
 /// </remarks>
-public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IHeadlessRenderSink
+public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IHeadlessRenderSink, IDownloadPolicySink
 {
     /// <summary>
     /// 主下载器（直连）。
@@ -124,6 +124,31 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IReque
             {
                 fallbackSink.FollowRedirects = value;
             }
+        }
+    }
+
+    /// <summary>
+    /// 应用本轮下载策略（是否保留原始字节、是否声明压缩）.
+    /// </summary>
+    /// <param name="options">本轮策略.</param>
+    /// <remarks>
+    /// 同 <see cref="ApplyProxyConfig"/>：这一层不发请求，只往下转。
+    /// 两个开关分别影响"存不存原始字节"和"请求头怎么写"，任一漏转都会让请求体的设置停在壳这一层。
+    /// 浏览器渲染那条路径（fallback）没有 Accept-Encoding 的概念，但 RawData 它有：
+    /// <c>HeadlessOptions.IncludeRawData</c> 决定渲染结果带不带原始字节，所以两个都要转。
+    /// </remarks>
+    public void ApplyDownloadPolicy(RunDownloadPolicyOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        if (this.primary is IDownloadPolicySink primarySink)
+        {
+            primarySink.ApplyDownloadPolicy(options);
+        }
+
+        if (this.fallback is IDownloadPolicySink fallbackSink)
+        {
+            fallbackSink.ApplyDownloadPolicy(options);
         }
     }
 

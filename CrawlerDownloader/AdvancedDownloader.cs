@@ -36,7 +36,7 @@ namespace CrawlerFramework.CrawlerDownloader
     /// <summary>
     /// 高级下载器，用于异步下载URL内容.
     /// </summary>
-    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink
+    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IDownloadPolicySink
     {
         /// <summary>
         /// 初始化AdvancedDownloader类的新实例.
@@ -350,6 +350,17 @@ namespace CrawlerFramework.CrawlerDownloader
         public bool IncludeRawData { get; set; }
 
         /// <summary>
+        /// Gets or sets a value indicating whether 请求里是否声明 <c>Accept-Encoding</c>（默认 true）.
+        /// </summary>
+        /// <remarks>
+        /// 关掉时发 <c>identity</c> 而不是干脆不发这个头：不发的话某些 CDN 仍会按自己的策略压缩，
+        /// 而下载器是**手动**按 <c>Content-Encoding</c> 解压的（handler 没有开
+        /// <c>AutomaticDecompression</c>），"以为关了压缩、实际收到压缩体"会直接解码失败。
+        /// 显式声明 <c>identity</c> 才是"我要求未压缩"的可验证写法。
+        /// </remarks>
+        public bool EnableCompression { get; set; } = true;
+
+        /// <summary>
         /// Gets or sets 单个文件落盘的大小上限（默认 64MB）。超过即按 413 确定性失败，不重试、不留分片.
         /// </summary>
         /// <remarks>
@@ -456,6 +467,59 @@ namespace CrawlerFramework.CrawlerDownloader
                 this.allowDirectFallback ? "直连" : "拒绝直连（避免暴露真实 IP）");
 
             return count;
+        }
+
+        /// <summary>
+        /// 应用本轮下载策略（是否保留原始字节、是否声明压缩）.
+        /// </summary>
+        /// <param name="options">本轮策略.</param>
+        public void ApplyDownloadPolicy(RunDownloadPolicyOptions options)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+
+            if (options.IncludeRawData is bool includeRaw)
+            {
+                var changed = this.IncludeRawData != includeRaw;
+                this.IncludeRawData = includeRaw;
+
+                if (includeRaw)
+                {
+                    // 打开是"更耗存储"的那个方向，必须留下痕迹：blobs 会随页数线性增长
+                    this.logger.LogWarning(
+                        "本轮保留原始字节（includeRawData=true）：文本页会额外写 blobs，{Policy}",
+                        changed ? "存储占用随抓取量增长" : "与当前设置一致（本来就开着）");
+                }
+                else if (changed)
+                {
+                    this.logger.LogInformation("本轮不保留原始字节（includeRawData=false）：只存解码后的 Content 与内容指纹");
+                }
+            }
+            else
+            {
+                this.logger.LogDebug("请求体没有 includeRawData，沿用当前值：{Value}", this.IncludeRawData);
+            }
+
+            if (options.EnableCompression is bool enableCompression)
+            {
+                var changed = this.EnableCompression != enableCompression;
+                this.EnableCompression = enableCompression;
+
+                if (!enableCompression)
+                {
+                    // 关压缩是"更慢更费带宽"的方向，属于运维可能反悔的决定，明说
+                    this.logger.LogWarning(
+                        "本轮关闭压缩（enableCompression=false）：请求声明 Accept-Encoding: identity，{Policy}",
+                        changed ? "带宽与耗时会明显上升" : "与当前设置一致（本来就关着）");
+                }
+                else if (changed)
+                {
+                    this.logger.LogInformation("本轮开启压缩协商（enableCompression=true）：请求声明 gzip/deflate/br");
+                }
+            }
+            else
+            {
+                this.logger.LogDebug("请求体没有 enableCompression，沿用当前值：{Value}", this.EnableCompression);
+            }
         }
 
         /// <summary>
@@ -1502,9 +1566,23 @@ namespace CrawlerFramework.CrawlerDownloader
 
             // 服务端压缩：下载器已按 Content-Encoding 手动解压（gzip / deflate / br），不声明就不会触发。
             // Range 续传的二进制不能带——压缩流切不出可拼接的字节段，续传语义会失效。
-            if (message.Headers.Range == null && !message.Headers.Contains("Accept-Encoding"))
+            if (message.Headers.Range == null)
             {
-                message.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, deflate, br");
+                if (!this.EnableCompression)
+                {
+                    // 关压缩时覆盖而不是"不添加"：反爬服务可能刚刚加过 Accept-Encoding，
+                    // 留着它就是"请求体说不要压缩、实际还在要压缩"
+                    if (message.Headers.Contains("Accept-Encoding"))
+                    {
+                        message.Headers.Remove("Accept-Encoding");
+                    }
+
+                    message.Headers.TryAddWithoutValidation("Accept-Encoding", "identity");
+                }
+                else if (!message.Headers.Contains("Accept-Encoding"))
+                {
+                    message.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, deflate, br");
+                }
             }
 
             // 调用方显式给的请求头。以前这个字典只在 OpenTelemetry span 里被遍历一遍，

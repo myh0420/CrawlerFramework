@@ -50,6 +50,8 @@ namespace CrawlerFramework.CrawlerEntity.Models
             nameof(Configuration.AdvancedCrawlConfiguration.EnableJavascript),
             nameof(Configuration.AdvancedCrawlConfiguration.JavascriptWaitForSelectors),
             nameof(Configuration.AdvancedCrawlConfiguration.JavascriptTimeoutSeconds),
+            nameof(Configuration.AdvancedCrawlConfiguration.IncludeRawData),
+            nameof(Configuration.AdvancedCrawlConfiguration.EnableCompression),
         ];
 
         /// <summary>
@@ -62,11 +64,9 @@ namespace CrawlerFramework.CrawlerEntity.Models
             nameof(Configuration.CrawlConfiguration.OutputDirectory),
             nameof(Configuration.AdvancedCrawlConfiguration.MemoryLimitMB),
             nameof(Configuration.AdvancedCrawlConfiguration.MaxQueueSize),
-            nameof(Configuration.AdvancedCrawlConfiguration.EnableCompression),
             nameof(Configuration.AdvancedCrawlConfiguration.RetryPolicy),
             nameof(Configuration.AdvancedCrawlConfiguration.CacheSettings),
             nameof(Configuration.AdvancedCrawlConfiguration.MonitoringSettings),
-            nameof(Configuration.AdvancedCrawlConfiguration.IncludeRawData),
             nameof(Configuration.AdvancedCrawlConfiguration.EnableAntiBotDetection),
         ];
 

@@ -170,6 +170,32 @@ public partial class CrawlerEngine
             }
         }
 
+        // includeRawData / enableCompression 以前只存在于请求体与审计表的 Ignored 里：
+        // 真正决定行为的是 DI 时的 DownloadsConfig.IncludeRawData 与下载器里写死的 Accept-Encoding。
+        // 两个字段都可空：没表态就沿用当前值，别让一次 start 顺手关掉运维配好的原始字节保留或压缩协商
+        if (this.downloader is IDownloadPolicySink downloadPolicySink)
+        {
+            downloadPolicySink.ApplyDownloadPolicy(new RunDownloadPolicyOptions(
+                config.IncludeRawData,
+                config.EnableCompression));
+
+            if (config.IncludeRawData is bool includeRaw)
+            {
+                this.logger.LogInformation(
+                    "本轮原始字节：{Policy}（请求体 includeRawData={Value}）",
+                    includeRaw ? "保留" : "不保留",
+                    includeRaw);
+            }
+
+            if (config.EnableCompression is bool compression)
+            {
+                this.logger.LogInformation(
+                    "本轮压缩协商：{Policy}（请求体 enableCompression={Value}）",
+                    compression ? "声明 gzip/deflate/br" : "声明 identity",
+                    compression);
+            }
+        }
+
         // 使用配置中的并发任务数，或默认值
         int workerCount = config.MaxConcurrentTasks > 0 ? config.MaxConcurrentTasks : 5;
         await this.StartAsync(workerCount, jobId);

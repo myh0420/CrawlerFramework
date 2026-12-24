@@ -15,7 +15,7 @@ namespace CrawlerFramework.CrawlerDownloader.Headless;
 /// <para>作为下载器插件使用：优先级低于 AdvancedDownloader，只有在直连抓取拿不到有效内容时才会被调用。</para>
 /// <para>浏览器实例全局复用，每次请求只新建 Context/Page，避免反复启动浏览器带来的秒级开销。</para>
 /// </remarks>
-public class HeadlessDownloader : IDownloader, IPlugin, IHeadlessRenderSink
+public class HeadlessDownloader : IDownloader, IPlugin, IHeadlessRenderSink, IDownloadPolicySink
 {
     /// <summary>
     /// 日志记录器。
@@ -204,6 +204,29 @@ public class HeadlessDownloader : IDownloader, IPlugin, IHeadlessRenderSink
                 this.EffectiveNavigationTimeout.TotalSeconds,
                 this.runtimeWaitSelectors.Count,
                 string.Join(", ", this.runtimeWaitSelectors));
+        }
+    }
+
+    /// <summary>
+    /// 应用本轮下载策略.
+    /// </summary>
+    /// <param name="options">本轮策略.</param>
+    /// <remarks>
+    /// 渲染路径没有 <c>Accept-Encoding</c> 的概念（浏览器自己协商），只需要跟 <c>includeRawData</c>：
+    /// 关掉之后渲染结果只留解码后的 HTML，不再额外保留一份 UTF-8 字节 ——
+    /// 两份表示同一段内容，只存一份才和直连路径的行为一致。
+    /// </remarks>
+    public void ApplyDownloadPolicy(RunDownloadPolicyOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        if (options.IncludeRawData is bool includeRaw)
+        {
+            this.options.IncludeRawData = includeRaw;
+            this.logger.LogInformation(
+                "本轮渲染结果{Policy}原始字节（includeRawData={Value}）",
+                includeRaw ? "保留" : "不保留",
+                includeRaw);
         }
     }
 

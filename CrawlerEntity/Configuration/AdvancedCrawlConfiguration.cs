@@ -20,9 +20,14 @@ public class AdvancedCrawlConfiguration : CrawlConfiguration
     /// </summary>
     public int MaxQueueSize { get; set; } = 10000;
     /// <summary>
-    /// 是否启用压缩
+    /// 是否在请求里声明 <c>Accept-Encoding</c>（默认 null = 沿用下载器当前值，出厂为开启）.
     /// </summary>
-    public bool EnableCompression { get; set; } = true;
+    /// <remarks>
+    /// 可空是刻意的：<c>false</c> 有明确含义（发 <c>identity</c>，见原始字节的页面），
+    /// 而"没写"不该被解释成"关掉压缩"—— 关掉会让每个页面都按未压缩传输，
+    /// 带宽和耗时都变差，属于运维不会希望由一次 API 调用顺手做出的改变.
+    /// </remarks>
+    public bool? EnableCompression { get; set; }
 
     // 重试设置
     /// <summary>
@@ -81,13 +86,14 @@ public class AdvancedCrawlConfiguration : CrawlConfiguration
     /// </summary>
     public int JavascriptTimeoutSeconds { get; set; } = 30;
     /// <summary>
-    /// 是否包含原始数据（RawData）
+    /// 本轮是否保留原始字节（RawData / blobs）；null = 沿用下载器当前值（出厂 false）.
     /// </summary>
     /// <remarks>
-    /// 这个属性目前没有被任何下载路径读取，真正的开关在 <c>DownloadsConfig.IncludeRawData</c>；
-    /// 保留只为兼容旧的配置绑定，默认值跟着一起改成 false，免得上层误以为 RawData 还在。
+    /// 以前这个属性没有被任何下载路径读取，真正的开关在 <c>DownloadsConfig.IncludeRawData</c>，
+    /// 于是"这轮我想留着原始字节便于比对"写进请求体不生效。现在经
+    /// <c>IDownloadPolicySink</c> 下发到下载器；可空是为了区分"没表态"与"明确不要".
     /// </remarks>
-    public bool IncludeRawData { get; set; }
+    public bool? IncludeRawData { get; set; }
 
     // 数据清洗设置
     /// <summary>
