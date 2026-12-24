@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 790 个测试
+    ├── CrawlerCore.Tests                     # 803 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -949,3 +949,16 @@ CrawlerMonitor
    - 夹具陷阱: 500 响应体不能太短（9 字符的 `retry me` 被判 shell-only → 触发直连的 headless 兜底，凭空多一次请求，判据失真），改成 396 字节 HTML 错误页；观测窗口须短于引擎失败 requeue 间隔（实测约 23 秒），否则"再入队又打一轮"与"下载器内部重试"分不开；修前第 4 次退避 4.5s+7s 落在 15 秒窗外，绝对次数被截断但"两组相同"这一判据不受影响
    - 语义变更: `MaxRetries` 由 `int` 改 `int?` 且无初值；对 C# 调用方源码级兼容（`int` 隐式转 `int?`），对反射读属性类型的代码不兼容（本仓无）
    - 计数: 单测 784 → 790（+5 Fact：JSON 缺省保持 null / 显式 0 绑定 / 三态落地 / 负数按 0 / 装饰器转发；+1 InlineData：`RetryPolicy` 搬进 Applied 档）
+
+- 功能点 66: 退避三参数接线（initialDelay / backoffMultiplier / maxDelay 现在真的生效）
+   - 问题: `RetryPolicy` 里摆着 1s / 2.0 / 5min，但全仓没有代码读过它们。真实等待来自 `ErrorHandlingService.GetRecommendedDelay`（`CrawlerCore\ErrorHandling\ErrorHandlingService.cs:322-339`）里写死的"按错误类型取基数（网络 2s / 超时 5s / 反爬 10s / 并发 1s / 其余 3s）× 1.5^retryCount，60 秒封顶"。比"读错源"更彻底：连读取代码都不存在，改 appsettings 也没用
+   - 顺带更正: 上一批（功能点 65）文档把退避归属写成 `AdaptiveRetryStrategy` 是错的 —— 它只回答"要不要重试"（`ShouldRetryAsync`），不产生等待时长；已在评估文档 15.78 的对应表格行加更正标注，并在 15.79 详述
+   - 关键坑: 接参数时顺手把默认值换成配置里的 1s / 2.0 / 5min，会让所有"没表态"的部署一起变（3000/4500/6750 → 1000/2000/4000），比原来更频繁地打已经出错的站。缺省值必须等于历史实现（1.5、60s、按错误类型），不表态等于没改
+   - 关键坑2: 同理，三个字段改可空后**不能给初值** —— `System.Text.Json` 对缺失属性保留 C# 初值，留着 `= 1s / 2.0 / 5min` 就是把"没表态"顶成"写死"
+   - 关键坑3: 乘数 < 1 会让重试越等越急（2s → 1s → 0.5s），那不是退避是加压，按 1 处理并打 warning；上限 < 0 按 0 处理
+   - 改动: 新增 `RetryBackoff(TimeSpan? InitialDelay, double? Multiplier, TimeSpan? MaxDelay)`，挂在 `RunRetryOptions.Backoff`；`GetRecommendedDelay` 增可选 `backoff` 参数；`AdvancedDownloader` 新增 `runBackoff` 并逐字段回落（请求体 → DI 配置 → 历史实现）；`CrawlerEngine.Lifecycle` 下发；`RunConfigAudit.PartiallyApplied` 从 5 项减到 2 项（只剩 `ProxySettings.ProxyTestIntervalMinutes` 与 `RetryPolicy.RetryableStatusCodes`），`Note` 同步改写
+   - 实测（假站 `/fail` 恒 500、正文 396 字节避开 shell-only 兜底、判据取下载器日志的 `after Nms delay`）: A 组（`initialDelay=1s`、`multiplier=2.0`）修前 3000/4500/3375ms 且无"本轮退避"日志，修后 **2000/4000/8000ms** 并打「本轮退避：基数 1s、乘数 2、上限 60s」；B 组护栏（不写退避）修前 3000/4500/6750 = 修后 3000/4500/6750，一个毫秒都没差且两边都无该日志；`configAudit` 两组 22/8/2
+   - 判据选择: 不用站点时间戳间隔 —— 间隔里混着域名门控等待（A 组站点间隔 3.77s，对不上 2s 理论值），用它当判据会把结论带偏
+   - 未做: `retryableStatusCodes` 仍不接 —— 配置是白名单语义（`5xx/429/408` 才重试），现有判据是 `HttpStatusPolicy` 黑名单（400/404/405/410/413/422 不重试），两者在 403/451 上结论相反，改语义要同时动下载器、headless 兜底、引擎 worker 三处
+   - 边界: 显式写 `initialDelay` 会把"按错误类型取基数"的差异化压平（统一一个基数），这是配置表达力所限；`maxDelay` 是单次等待上限，不影响总耗时（总耗时由重试次数决定）
+   - 计数: 单测 790 → 803（+13：历史三条时序 Theory 4 条 / 仍按错误类型分基数 1 / 显式基数乘数 1 / 上限生效 1 / 乘数小于 1 按 1 1 / JSON 缺省保持 null 1 / JSON 显式绑定 1 / 下载器逐字段回落 1 / 两边皆空返回 null 1 / 装饰器转发 1）

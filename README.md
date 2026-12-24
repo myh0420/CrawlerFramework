@@ -1877,6 +1877,55 @@ while (retryCount <= maxRetries) { ... }
 
 夹具上有两个坑值得记：500 的响应体不能太短（否则被判 shell-only、触发直连的 headless 兜底，多打一次）；观测窗口要短于引擎的失败 requeue 间隔（实测约 23 秒）。
 
+
+### 7.24 退避三参数接线：`initialDelay` / `backoffMultiplier` / `maxDelay` 现在真的生效
+
+**问题**：`retryPolicy` 里这三个字段一直摆在配置里（1s / 2.0 / 5min），但**没有任何代码读过**。重试等待来自 `ErrorHandlingService.GetRecommendedDelay` 里写死的一段：
+
+```csharp
+基数 = 按错误类型取（网络 2s / 超时 5s / 反爬 10s / 并发 1s / 其余 3s）
+延迟 = 基数 × 1.5^retryCount        // 乘数写死 1.5
+上限 = 60 秒                          // 上限写死
+```
+
+所以 `initialDelay` 调成 1 秒完全没有效果，改 appsettings 也一样。注意区分：`AdaptiveRetryStrategy` 只回答"要不要重试"（`ShouldRetryAsync`），**不产生等待时长**。
+
+**接线方式**
+
+```csharp
+// 引擎侧（CrawlerEngine.Lifecycle）
+var backoff = policy is null ? null
+    : new RetryBackoff(policy.InitialDelay, policy.BackoffMultiplier, policy.MaxDelay);
+retrySink.ApplyRetryPolicy(new RunRetryOptions(policy?.MaxRetries, backoff));
+
+// 下载器重试循环
+delay = this.errorHandlingService.GetRecommendedDelay(lastException, retryCount, this.runBackoff);
+
+// ErrorHandlingService：缺省值必须等于历史实现
+var baseDelay = backoff?.InitialDelay ?? defaultBaseDelay;   // 按错误类型
+var multiplier = backoff?.Multiplier ?? 1.5;
+var cap = backoff?.MaxDelay ?? TimeSpan.FromSeconds(60);
+```
+
+`initialDelay` / `backoffMultiplier` / `maxDelay` 三个字段都由 `TimeSpan?` / `double?` 承载，**且不给初值** —— 理由与 7.23 的 `MaxRetries` 相同：`System.Text.Json` 对缺失属性保留 C# 初值，留着 `= 1s / 2.0 / 5min` 就等于把"没表态"变成"写死"，一次升级就会把所有部署的退避节奏改掉。
+
+**逐字段回落**：请求体 → DI 那份 config → 历史实现。三个都没着落时传 `null`，走原来那段代码。
+
+**两个反向值就地纠正**：乘数 < 1 会让"退避"变成"越重试越急"，按 1 处理并打 warning；上限 < 0 按 0 处理。
+
+**实测**（假站 `/fail` 恒 500，判据是下载器日志里的 `Retrying ... after Nms delay`）
+
+| 组 | 请求体 | 修前 | 修后 |
+| --- | --- | --- | --- |
+| A | `initialDelay="00:00:01"`, `backoffMultiplier=2.0` | 3000 / 4500 / 3375 ms | **2000 / 4000 / 8000 ms** |
+| B（护栏） | 不写退避 | 3000 / 4500 / 6750 ms | **3000 / 4500 / 6750 ms** |
+
+A 组修后严格 `1s × 2^n`，日志打「本轮退避：基数 1s、乘数 2、上限 60s」；B 组两边一个毫秒都没差，且都没有这行日志 —— 没表态就完全走历史实现。`configAudit` 两组均为 `22 / 8 / 2`。
+
+判据为什么不用站点时间戳间隔：实测间隔里还混着域名门控等待，A 组站点间隔 3.77s 对不上任何理论值，用它当判据会把结论带偏。
+
+**仍未接**：`retryableStatusCodes`。配置是白名单语义（`["5xx","429","408"]`），现有判据是 `HttpStatusPolicy` 的黑名单（400/404/405/410/413/422 不重试），两者在 403、451 上结论相反，要同时改下载器、headless 兜底、引擎 worker 三处调用点。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
