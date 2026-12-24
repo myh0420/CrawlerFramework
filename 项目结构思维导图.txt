@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 773 个测试
+    ├── CrawlerCore.Tests                     # 784 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -928,3 +928,13 @@ CrawlerMonitor
      audit: 16/14/1 → **19/11/1**
    - 未做: 本机 `%LOCALAPPDATA%\ms-playwright` 不存在，**"渲染成功"路径没真跑**（验的是下发与上限到点，选择器等到了没验）；`enableJavascript=true` 不改变行为只多条日志；`NetworkIdleTimeout` 仍是 5s 不受请求体影响；多个选择器逐个等、累加上限未单独封顶（由外壳 deadline 兜住）
    - 计数: 单测 762 → 773（+11：接线测试 8 条 + `NewlyWiredFieldsAreMarkedApplied` 增补 3 条 InlineData）
+64. **`includeRawData` / `enableCompression` 接线（留不留原始字节、要不要压缩按轮下发）**
+   - 审计: 两项都在审计表 `Ignored` 里。`includeRawData` 的真实开关是 DI 时那份 `DownloadsConfig.IncludeRawData`（`DownloadsOptionsBinder.Apply` 只在 DI 注册时调一次），请求体属性注释里就写着"没有被任何下载路径读取"；`enableCompression` 在下载层**没有消费者**，`Accept-Encoding: gzip, deflate, br` 是 `CreateRequest` 里写死的一行
+   - 关键坑: 关压缩若写成"不添加这个头"，一些 CDN 仍会压缩，而 handler **没开 `AutomaticDecompression`**（下载器手动按 `Content-Encoding` 解压），会静默把压缩字节当正文入库；必须显式 `identity` 且**覆盖**反爬服务已加的头
+   - 改动: 新增 `IDownloadPolicySink` + `RunDownloadPolicyOptions(bool? IncludeRawData, bool? EnableCompression)`（两个都 `bool?`：区分"没表态"与"明确关闭"，否则一次 start 会顺手关掉运维配好的原始字节保留）；`AdvancedDownloader` 实现 sink 并新增 `EnableCompression`（默认 true，false → `identity`）；`HeadlessFallbackDownloader` 双向转发，`HeadlessDownloader` 落实 `IncludeRawData`；引擎在 JS 渲染块之后下发并分别打日志（开原始字节/关压缩都打 warning）；`RunConfigAudit` 两项移入 `Applied`（21/9），`RunConfigAuditTests` 的 InlineData 同步搬档
+   - 实测（假站把每次请求的 `Accept-Encoding` 写进日志；1.79MB 页面；同一进程 A→B 两阶段；`before` = `git stash push -u` 重建的二进制）:
+     A 组（`includeRawData=true`、`enableCompression=false`）修前: 站点收到 `gzip, deflate, br`、audit 19/11、两项都在"只认 appsettings"；修后: 站点收到 **`identity`**、audit **21/9**、日志「本轮原始字节：保留」「本轮压缩协商：声明 identity」
+     B 组（不写 `includeRawData`、`enableCompression=true`）修前/修后: 都是 `gzip, deflate, br` —— 没表态就沿用，不是被默认值改回 true
+   - 未做: `includeRawData` 的落盘效果**没有在 E2E 上验证通过**（单测钉住 `RawData` 字节数，但 `%LOCALAPPDATA%\CrawlerFramework\blobs` 修前修后都无新增块，`crawler_data` 文件数 3→3、7→7，`>1MB` 走 blobs 那一支没拿到证据，不写成已验证）；小页面本就无磁盘差异（≤1MB 内联）；`enableCompression` 只改请求头声明不改解压逻辑
+   - 语义变更: 两个字段由 `bool` 改 `bool?`，"省略"从 false/true 变成"沿用"，靠省略取默认值的调用方需显式写
+   - 计数: 单测 773 → 784（+11：`DownloadPolicyWiringTests` 9 条 = 缺省 null / 显式绑定 / 两开关落地 / 沿用 / identity / gzip / RawData 跟策略 2 / 装饰器转发；`RunConfigAuditTests` 2 条 InlineData 从 Ignored 档搬到 Applied 档）

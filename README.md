@@ -1786,6 +1786,47 @@ POST /api/Monitor/control/start
 
 单测 762 → **773**。
 
+
+### 7.22 `includeRawData` / `enableCompression` 接线：留不留原始字节、要不要压缩，由请求体说了算
+
+以前这两个字段写在 body 里都不生效：`includeRawData` 的真实开关是 DI 时的 `DownloadsConfig.IncludeRawData`；`enableCompression` 在下载层没有消费者，`Accept-Encoding: gzip, deflate, br` 是写死的一行。
+
+**现在**
+
+```json
+{
+  "seedUrls": ["https://example.com/"],
+  "includeRawData": true,
+  "enableCompression": false
+}
+```
+
+| 字段 | 取值 | 效果 |
+| --- | --- | --- |
+| `includeRawData` | `true` | 保留原始字节：`≤1MB` 的页面内联进 `RawData`，超过 1MB 写 blobs；日志打 warning（blobs 随页数线性增长） |
+| | `false` | 只留解码后的 `Content` 与指纹 |
+| | 不写 | **沿用**当前值（`appsettings` 里配的） |
+| `enableCompression` | `true` | 请求声明 `Accept-Encoding: gzip, deflate, br` |
+| | `false` | 请求声明 **`identity`**（不是"不发这个头"：handler 没开自动解压，静默收到压缩体会解错） |
+| | 不写 | **沿用**当前值（出厂为开启） |
+
+两个字段的 C# 类型由 `bool` 改成 `bool?`，这是本项唯一的语义变更：**"没表态"不再等于"关掉"**。否则一次 `control/start` 就会把运维在 `appsettings` 里打开的原始字节保留顺手关掉。
+
+**配置审计**：`configAudit` 现在是 **21 applied / 9 ignored / 1 partiallyApplied**。仍只认 `appsettings` 的 9 项：`StorageType`、`ConnectionString`、`OutputDirectory`、`MemoryLimitMB`、`MaxQueueSize`、`RetryPolicy`、`CacheSettings`、`MonitoringSettings`、`EnableAntiBotDetection`。
+
+**实测（同一进程 A→B 两阶段，1.79MB 页面，假站记录请求头）**
+
+| 组 | 修前 | 修后 |
+| --- | --- | --- |
+| A：`includeRawData=true`、`enableCompression=false` | 站点收到 `Accept-Encoding=gzip, deflate, br`；`configAudit` 19/11；两项都在"只认 appsettings" | 站点收到 **`Accept-Encoding=identity`**；`configAudit` **21/9**；日志「本轮原始字节：保留」「本轮压缩协商：声明 identity」 |
+| B：不写 `includeRawData`、`enableCompression=true` | `gzip, deflate, br` | `gzip, deflate, br`（没表态 → 沿用） |
+
+**边界（如实）**
+
+① `bool → bool?` 是语义变更：靠"省略即 false"的调用方要显式写 `false`。② `includeRawData` 的**落盘效果没有在 E2E 上验证通过**：单测钉住了 `DownloadResult.RawData` 的字节数，但 E2E 里 blobs 目录（`%LOCALAPPDATA%\CrawlerFramework\blobs`）修前修后都没有新增块，`crawler_data` 文件数也没差异 —— 开关确实到了下载器（日志可证），但 `>1MB` 落盘那一支这一轮**没拿到证据**。③ 小页面本来就看不到磁盘差异（≤1MB 内联进结果，存储只留 `Content`）。④ `enableCompression` 只改请求头声明，不改解压逻辑。
+
+单测 773 → **784**。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
