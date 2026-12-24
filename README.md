@@ -1926,6 +1926,49 @@ A 组修后严格 `1s × 2^n`，日志打「本轮退避：基数 1s、乘数 2�
 
 **仍未接**：`retryableStatusCodes`。配置是白名单语义（`["5xx","429","408"]`），现有判据是 `HttpStatusPolicy` 的黑名单（400/404/405/410/413/422 不重试），两者在 403、451 上结论相反，要同时改下载器、headless 兜底、引擎 worker 三处调用点。
 
+
+### 7.25 `redirectPolicy`：跨主机跳转能拦了，跳数上限能改了
+
+**问题**：跳转链以前只判协议和 https→http 降级。换了主机只写一条 `重定向跨主机` 日志就继续发 —— `allowedDomains` 拦得住"爬出站外的新链接"，拦不住"站内页 302 到站外"。跳数上限 5 也写死在代码里。
+
+**用法**
+
+```json
+{
+  "seedUrls": ["https://example.com/"],
+  "redirectPolicy": {
+    "crossHostRedirects": "same-host",
+    "allowedRedirectHosts": ["*.example.com", "cdn.example.net"],
+    "maxRedirects": 3
+  }
+}
+```
+
+| `crossHostRedirects` | 行为 |
+| --- | --- |
+| `follow`（默认） | 跨主机照跟，只记日志 —— 升级前后行为完全一致 |
+| `same-host` | 换主机即**确定失败**（`ErrorType=Redirect`，不重试、不落浏览器兜底） |
+| `allow-list` | 只跟白名单主机；白名单为空等于拒绝所有跨主机 |
+
+`allowedRedirectHosts` 支持 `cdn.example.com` 与 `*.example.com`（标签边界匹配：`*.example.com` 不命中 `evil-example.com`），只在 `allow-list` 下参与判定。`maxRedirects` 小于 1 按 1 处理。
+
+**写错策略名会往严的方向走**：`samehostt` 这类无法识别的值按 `same-host` 处理并打 `LogError`。这个策略唯一的用途就是限制，静默退回 `follow` 等于用户以为上了锁、其实门没开。
+
+**实测**（假站同端口监听 `127.0.0.1` / `127.0.0.2`，判据 = 站点收到的请求行）
+
+| 组 | 请求体 | 修前 | 修后 |
+| --- | --- | --- | --- |
+| A 护栏 | 不写 `redirectPolicy` | 两跳照跟 | 两跳照跟（一个字节没差） |
+| B 核心 | `same-host` | 两跳照跟（字段被忽略） | 只有第一跳，日志"拒绝跨主机重定向" |
+| C | `maxRedirects=2` + 自环 | 6 次请求（5 跳上限） | 3 次请求（2 跳） |
+| D 正控 | `allow-list` + `127.0.0.2` | — | 两跳放行 |
+
+**接线时踩到的坑**：引擎手里的下载器是 `HeadlessFallbackDownloader` 这层壳。壳没实现 `IRedirectPolicySink` 时，引擎那句 `is IRedirectPolicySink` 直接不成立，整块策略被**静默跳过** —— 第一版修后跑出来与修前完全一致，日志里一行策略都没有。现在壳补上转发，引擎侧也会在"下载器不接收策略、而请求体确实写了"时打 Warning。
+
+`configAudit` 变为 `23 / 8 / 3`：`RedirectPolicy` 进 applied，`RedirectPolicy.AllowedRedirectHosts` 进 partiallyApplied（策略不是 `allow-list` 时它不参与判定）。
+
+**注意**：`same-host` 是严格主机相等，不看端口也不看子域 —— `example.com` 跳 `www.example.com` 会被拒，要容忍子域请用 `allow-list` + `*.example.com`。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。

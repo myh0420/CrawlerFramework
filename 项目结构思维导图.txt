@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 803 个测试
+    ├── CrawlerCore.Tests                     # 836 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -962,3 +962,15 @@ CrawlerMonitor
    - 未做: `retryableStatusCodes` 仍不接 —— 配置是白名单语义（`5xx/429/408` 才重试），现有判据是 `HttpStatusPolicy` 黑名单（400/404/405/410/413/422 不重试），两者在 403/451 上结论相反，改语义要同时动下载器、headless 兜底、引擎 worker 三处
    - 边界: 显式写 `initialDelay` 会把"按错误类型取基数"的差异化压平（统一一个基数），这是配置表达力所限；`maxDelay` 是单次等待上限，不影响总耗时（总耗时由重试次数决定）
    - 计数: 单测 790 → 803（+13：历史三条时序 Theory 4 条 / 仍按错误类型分基数 1 / 显式基数乘数 1 / 上限生效 1 / 乘数小于 1 按 1 1 / JSON 缺省保持 null 1 / JSON 显式绑定 1 / 下载器逐字段回落 1 / 两边皆空返回 null 1 / 装饰器转发 1）
+
+- 功能点 67: 跨主机重定向拦截 + 跳数上限可配（redirectPolicy 接线）
+   - 问题: 跳转链只判"协议是否 http/https"与"是否 https→http 降级"，换主机只写一条 `重定向跨主机` 日志就继续发。于是 `allowedDomains` 拦得住"爬出站外的新链接"，拦不住"站内页 302 到站外" —— 白名单站点照样能把请求打到任意第三方主机。跳数上限 5 也是 `AdvancedDownloader.cs:132` 的常量，运维没有出口
+   - 改动: 新增 `IRedirectPolicySink`（`CrossHostRedirectPolicy`: follow / same-host / allow-list）+ `RunRedirectOptions(CrossHostPolicy, AllowedHosts, MaxRedirects)`；`RedirectPolicy` 配置类（`CrossHostRedirects` / `AllowedRedirectHosts` / `MaxRedirects`）；引擎 Lifecycle 下发；下载器逐跳判定并在拒绝时抛 `RedirectChainException`（ErrorType=Redirect，不重试、不落无头兜底）；`RunConfigAudit` Applied 22→23、PartiallyApplied 2→3
+   - 关键坑1（本项最大收获）: 引擎手里的 `IDownloader` 是 `HeadlessFallbackDownloader` 这层壳。壳实现了 `IRetryPolicySink` / `IProxyConfigSink` / `IDownloadPolicySink` 等一串 sink，唯独没实现新加的这个 → 引擎 `is IRedirectPolicySink` 直接不成立 → 整块策略被**静默跳过**，不报错、不打日志、审计表还显示 applied。E2E 第一版修后跑出来与修前完全一致才发现。修法：壳补实现并转发 primary/fallback + 引擎加 else 分支在"下载器不接收且请求体确实写了"时打 Warning
+   - 关键坑2: 策略名写错不能退回 follow。不能复用 `LenientEnumJsonConverter`（它对不认识的值退回 `default`，而 `default` 恰好是 `Follow`）→ 自己解析，认不出来按**更严**的 same-host 处理并打 LogError。凡是以限制为目的的开关，认不出来时必须往严的方向倒
+   - 关键坑3: 白名单必须做标签边界匹配，不能用 `EndsWith("example.com")` —— 那样 `evil-example.com` 会被放进来。`*.example.com` 命中 `cdn.example.com` 与 `example.com`，不命中 `evil-example.com`
+   - 实测（假站同端口同时监听 127.0.0.1 与 127.0.0.2，判据 = 站点收到的请求行）: A 护栏（不写 redirectPolicy）修前修后均两跳照跟；B 核心（`same-host`）修前 `/cross` + `127.0.0.2/ok` 两跳（字段被忽略），修后只有 `/cross` 且日志"拒绝跨主机重定向…第 1 跳，HTTP 302"；C（`maxRedirects=2` + 自环）修前 `/loop` ×6、修后 ×3；D 正控（`allow-list` + `127.0.0.2`）修后两跳放行；`configAudit` 22/8/2 → 23/8/3
+   - 拒绝走的是确定失败: 日志链为 `Redirect chain rejected ... skip remaining retries` → `Primary download rejected the redirect chain, skip headless fallback` → `URL failed permanently (non-retryable)`，说明不重试也不落浏览器兜底
+   - 边界: `same-host` 是严格主机相等，`example.com → www.example.com` 会被拒（要容忍子域用 `allow-list` + `*.example.com`）；只比 Host 字符串，端口变化不算跨主机；https 场景未复现（假站为 http 明文），判据全部来自 http
+   - 顺带: 清掉 `SendFollowingRedirectsAsync` 上两个早已不存在的 param 文档（CS1572），cref 从 `MaxManualRedirects` 改成 `EffectiveMaxRedirects`
+   - 计数: 单测 803 → 836（+33：策略名解析 12 / 主机标签边界 9 / 空名单 1 / 不表态保持历史 1 / 写错往严 1 / 上限小于 1 按 1 1 / 回落配置 1 / same-host 拦截 1 / 默认照跟护栏 1 / allow-list 放行 1 / allow-list 空名单 1 / maxRedirects 生效 1 / 审计分档 1 / 装饰器转发 1）
