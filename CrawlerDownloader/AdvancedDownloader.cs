@@ -36,7 +36,7 @@ namespace CrawlerFramework.CrawlerDownloader
     /// <summary>
     /// 高级下载器，用于异步下载URL内容.
     /// </summary>
-    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IDownloadPolicySink, IRetryPolicySink
+    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IDownloadPolicySink, IRetryPolicySink, IRedirectPolicySink
     {
         /// <summary>
         /// 初始化AdvancedDownloader类的新实例.
@@ -127,9 +127,25 @@ namespace CrawlerFramework.CrawlerDownloader
         private TimeSpan requestTimeout = TimeSpan.Zero;
 
         /// <summary>
-        /// 手动跟随重定向的最大跳数（与原 handler 的 MaxAutomaticRedirections 对齐）.
+        /// 手动跟随重定向的最大跳数（与原 handler 的 MaxAutomaticRedirections 对齐）；
+        /// 请求体 / 配置里能改，这里是没表态时的兜底.
         /// </summary>
         private const int MaxManualRedirects = 5;
+
+        /// <summary>
+        /// 本轮跨主机跳转的态度；默认 <c>Follow</c> = 历史行为（只记日志，不拦）.
+        /// </summary>
+        private CrossHostRedirectPolicy runCrossHostRedirectPolicy = CrossHostRedirectPolicy.Follow;
+
+        /// <summary>
+        /// 本轮跨主机白名单（仅在 <c>AllowList</c> 策略下参与判定）.
+        /// </summary>
+        private string[]? runAllowedRedirectHosts;
+
+        /// <summary>
+        /// 本轮单链跳数上限；null = 用 <see cref="MaxManualRedirects"/>.
+        /// </summary>
+        private int? runMaxRedirects;
 
         /// <summary>
         /// 本轮是否跟随重定向；默认跟随，对齐旧的 handler 自动跟随行为.
@@ -387,6 +403,26 @@ namespace CrawlerFramework.CrawlerDownloader
         internal RetryBackoff? RunBackoffForTest => this.runBackoff;
 
         /// <summary>
+        /// Gets 本轮已落地的跨主机策略（仅测试读取）.
+        /// </summary>
+        internal CrossHostRedirectPolicy CrossHostPolicyForTest => this.runCrossHostRedirectPolicy;
+
+        /// <summary>
+        /// Gets 本轮已落地的跨主机白名单（仅测试读取；null 表示沿用配置）.
+        /// </summary>
+        internal IReadOnlyList<string>? AllowedRedirectHostsForTest => this.runAllowedRedirectHosts;
+
+        /// <summary>
+        /// Gets 本轮已落地的跳数上限（仅测试读取；null 表示沿用 5）.
+        /// </summary>
+        internal int? RunMaxRedirectsForTest => this.runMaxRedirects;
+
+        /// <summary>
+        /// Gets 实际生效的跳数上限.
+        /// </summary>
+        internal int EffectiveMaxRedirects => this.runMaxRedirects ?? MaxManualRedirects;
+
+        /// <summary>
         /// Gets or sets 单个文件落盘的大小上限（默认 64MB）。超过即按 413 确定性失败，不重试、不留分片.
         /// </summary>
         /// <remarks>
@@ -630,6 +666,227 @@ namespace CrawlerFramework.CrawlerDownloader
                 max is TimeSpan c ? c.TotalSeconds + "s" : "60s");
 
             return backoff;
+        }
+
+        /// <summary>
+        /// 应用本轮重定向策略.
+        /// </summary>
+        /// <param name="options">本轮策略.</param>
+        /// <remarks>
+        /// <para>
+        /// 跨主机跳转第一次真的能被拦下。以前跳转链只判两件事：协议是不是 http/https、
+        /// 是不是 https→http 降级；换了主机只写一条 <c>重定向跨主机</c> 日志就继续发 ——
+        /// 也就是说 <c>allowedDomains</c> 拦得住"爬出站外的新链接"，拦不住"站内页面 302 到站外"。
+        /// </para>
+        /// <para>
+        /// 默认仍是照跟：把 <c>allowedDomains</c> 直接套到跳转链上会打断"正文在 CDN 子域"
+        /// 这类正常站点，所以限制必须显式打开。
+        /// </para>
+        /// </remarks>
+        public void ApplyRedirectPolicy(RunRedirectOptions options)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+
+            var configured = this.config.RedirectPolicy;
+
+            this.runCrossHostRedirectPolicy = this.ResolveCrossHostPolicy(
+                options.CrossHostPolicy,
+                configured?.CrossHostRedirects);
+
+            var requestedHosts = options.AllowedHosts;
+            this.runAllowedRedirectHosts = requestedHosts is { Length: > 0 }
+                ? requestedHosts
+                : (configured?.AllowedRedirectHosts is { Length: > 0 } configuredHosts ? configuredHosts : null);
+
+            if (options.MaxRedirects is int requestedMax)
+            {
+                if (requestedMax < 1)
+                {
+                    this.logger.LogWarning(
+                        "redirectPolicy.maxRedirects={Requested} 小于 1，按 1 处理（0 跳等于不跟随，那是 followRedirects=false 的活）",
+                        requestedMax);
+                    requestedMax = 1;
+                }
+
+                this.runMaxRedirects = requestedMax;
+            }
+            else if (configured?.MaxRedirects is int configuredMax)
+            {
+                this.runMaxRedirects = configuredMax < 1 ? 1 : configuredMax;
+                if (configuredMax < 1)
+                {
+                    this.logger.LogWarning(
+                        "配置里的 redirectPolicy.maxRedirects={Value} 小于 1，按 1 处理",
+                        configuredMax);
+                }
+            }
+            else
+            {
+                this.runMaxRedirects = null;
+            }
+
+            if (this.runCrossHostRedirectPolicy == CrossHostRedirectPolicy.Follow)
+            {
+                this.logger.LogInformation(
+                    "本轮跨主机跳转：照跟（只记日志，不拦；要限制请写 redirectPolicy.crossHostRedirects=same-host / allow-list）");
+            }
+            else
+            {
+                var hosts = this.runAllowedRedirectHosts ?? [];
+                if (this.runCrossHostRedirectPolicy == CrossHostRedirectPolicy.AllowList && hosts.Length == 0)
+                {
+                    this.logger.LogWarning(
+                        "本轮跨主机跳转：allow-list 但白名单为空 —— 所有换主机的跳转都会被拒（等于 same-host 且不看子域）");
+                }
+                else
+                {
+                    this.logger.LogInformation(
+                        "本轮跨主机跳转：{Policy}（白名单 {Count} 条，单链最多 {Hops} 跳）",
+                        CrossHostRedirectPolicies.ToText(this.runCrossHostRedirectPolicy),
+                        hosts.Length,
+                        this.EffectiveMaxRedirects);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 解析跨主机策略：请求体 → 配置 → 历史行为；写错的值按更严的方向处理.
+        /// </summary>
+        /// <param name="requested">请求体给的那串文本.</param>
+        /// <param name="configured">配置里那串文本.</param>
+        /// <returns>落地后的策略.</returns>
+        private CrossHostRedirectPolicy ResolveCrossHostPolicy(string? requested, string? configured)
+        {
+            if (!string.IsNullOrWhiteSpace(requested))
+            {
+                if (CrossHostRedirectPolicies.TryParse(requested, out var fromRequest))
+                {
+                    return fromRequest;
+                }
+
+                // 写错的值不退回 follow：这个策略唯一的用途就是限制，静默退回等于用户以为上了锁
+                this.logger.LogError(
+                    "redirectPolicy.crossHostRedirects=\"{Value}\" 无法识别（可用 follow / same-host / allow-list），"
+                    + "按最严的 same-host 处理：换主机的跳转会被拒，请改配置或请求体",
+                    requested);
+                return CrossHostRedirectPolicy.SameHost;
+            }
+
+            if (!string.IsNullOrWhiteSpace(configured))
+            {
+                if (CrossHostRedirectPolicies.TryParse(configured, out var fromConfig))
+                {
+                    return fromConfig;
+                }
+
+                this.logger.LogError(
+                    "配置里的 redirectPolicy.crossHostRedirects=\"{Value}\" 无法识别，按最严的 same-host 处理",
+                    configured);
+                return CrossHostRedirectPolicy.SameHost;
+            }
+
+            this.logger.LogDebug("请求体与配置都没有 crossHostRedirects，沿用历史行为：跨主机照跟");
+            return CrossHostRedirectPolicy.Follow;
+        }
+
+        /// <summary>
+        /// 判断主机是否落在白名单里（支持 <c>*.example.com</c> 与前缀点写法）.
+        /// </summary>
+        /// <param name="host">候选主机.</param>
+        /// <param name="patterns">白名单条目.</param>
+        /// <returns>命中返回 true.</returns>
+        /// <remarks>
+        /// 只做"标签边界"上的后缀匹配：<c>*.example.com</c> 命中 <c>cdn.example.com</c>，
+        /// 但不命中 <c>evil-example.com</c> —— 后者是"字符串以 example.com 结尾"，
+        /// 用 <c>EndsWith("example.com")</c> 就会把它放进来。
+        /// </remarks>
+        internal static bool HostMatchesAny(string host, IReadOnlyList<string>? patterns)
+        {
+            if (string.IsNullOrEmpty(host) || patterns is null || patterns.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (var raw in patterns)
+            {
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    continue;
+                }
+
+                var pattern = raw.Trim().ToLowerInvariant();
+                var wildcard = pattern.StartsWith("*.", StringComparison.Ordinal);
+                var suffixForm = !wildcard && pattern.StartsWith(".", StringComparison.Ordinal);
+                if (wildcard)
+                {
+                    pattern = pattern[2..];
+                }
+                else if (suffixForm)
+                {
+                    pattern = pattern[1..];
+                }
+
+                if (pattern.Length == 0)
+                {
+                    continue;
+                }
+
+                if (string.Equals(host, pattern, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                if ((wildcard || suffixForm)
+                    && host.EndsWith("." + pattern, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// 跨主机跳转的放行判定.
+        /// </summary>
+        /// <param name="currentUrl">这一跳的地址.</param>
+        /// <param name="next">下一跳地址.</param>
+        /// <param name="statusCode">这一跳的状态码.</param>
+        /// <param name="hop">这是第几跳.</param>
+        /// <returns>允许返回 <c>null</c>；拒绝返回可直接用作异常消息的文本.</returns>
+        /// <remarks>
+        /// 返回消息而不是就地抛异常，是为了让调用点先 <c>response.Dispose()</c> 再抛：
+        /// 跳转链上的每个响应都持有连接，被拒的每一跳漏一条连接，比拒绝本身更难查。
+        /// </remarks>
+        private string? DescribeCrossHostRejection(string currentUrl, Uri next, int statusCode, int hop)
+        {
+            var policy = this.runCrossHostRedirectPolicy;
+            if (policy == CrossHostRedirectPolicy.Follow)
+            {
+                return null;
+            }
+
+            var fromHost = new Uri(currentUrl).Host;
+
+            if (policy == CrossHostRedirectPolicy.AllowList
+                && HostMatchesAny(next.Host, this.runAllowedRedirectHosts))
+            {
+                this.logger.LogInformation(
+                    "重定向跨主机放行（allow-list）：{FromHost} → {ToHost}（第 {Hop} 跳，{Status}）",
+                    fromHost,
+                    next.Host,
+                    hop,
+                    statusCode);
+                return null;
+            }
+
+            var hosts = this.runAllowedRedirectHosts ?? [];
+            var reason = policy == CrossHostRedirectPolicy.SameHost
+                ? "策略 same-host 只允许同主机跳转"
+                : $"策略 allow-list，白名单（{hosts.Length} 条：{string.Join(", ", hosts)}）里没有这个主机";
+
+            return $"拒绝跨主机重定向：{fromHost} → {next.Host}（第 {hop} 跳，HTTP {statusCode}）；{reason}。"
+                + "要放行请把主机写进 redirectPolicy.allowedRedirectHosts，或把 crossHostRedirects 改回 follow";
         }
 
         /// <summary>
@@ -2116,13 +2373,11 @@ namespace CrawlerFramework.CrawlerDownloader
         }
 
         /// <summary>
-        /// 发送请求并在下载器内部跟随 3xx（跳数上限 <see cref="MaxManualRedirects"/>）.
+        /// 发送请求并在下载器内部跟随 3xx（跳数上限 <see cref="EffectiveMaxRedirects"/>，默认 5）.
         /// </summary>
         /// <param name="client">HttpClient.</param>
         /// <param name="request">原始爬取请求.</param>
         /// <param name="cancellationToken">调用方取消令牌.</param>
-        /// <param name="redirectHops">实际跟随的跳数.</param>
-        /// <param name="finalUrl">最后一跳的地址（未跟随则等于原地址）.</param>
         /// <returns>最后一跳的响应；跟随关闭时返回首个 3xx 响应.</returns>
         /// <remarks>
         /// <para>
@@ -2176,13 +2431,13 @@ namespace CrawlerFramework.CrawlerDownloader
                     return new RedirectSendResult(response, redirectHops, finalUrl);
                 }
 
-                if (redirectHops >= MaxManualRedirects)
+                if (redirectHops >= this.EffectiveMaxRedirects)
                 {
                     var loopStatus = (int)response.StatusCode;
                     response.Dispose();
                     throw new RedirectChainException(
                         currentUrl,
-                        $"重定向次数超过 {MaxManualRedirects} 次（本次链：{DescribeChain(request.Url, currentUrl, redirectHops)}）；"
+                        $"重定向次数超过 {this.EffectiveMaxRedirects} 次（本次链：{DescribeChain(request.Url, currentUrl, redirectHops)}）；"
                         + "疑似重定向环，放任下去只会把同一份流量打满一轮又一轮",
                         loopStatus);
                 }
@@ -2239,13 +2494,23 @@ namespace CrawlerFramework.CrawlerDownloader
 
                 if (!string.Equals(new Uri(currentUrl).Host, next.Host, StringComparison.OrdinalIgnoreCase))
                 {
-                    // 跨主机重定向意味着"这次抓取实际落在了另一个站上"：记下来，别让 /urls 里只看到起始地址
+                    // 跨主机 = "这次抓取实际落在了另一个站上"：以前只记一条日志就继续发，
+                    // 于是 allowedDomains 拦得住"爬出站外的新链接"，拦不住"站内页 302 到站外"。
+                    // 现在策略决定放不放行，默认仍是照跟（只记日志）
+                    var rejection = this.DescribeCrossHostRejection(currentUrl, next, statusCode, redirectHops + 1);
+                    if (rejection != null)
+                    {
+                        response.Dispose();
+                        throw new RedirectChainException(currentUrl, rejection, statusCode);
+                    }
+
                     this.logger.LogInformation(
-                        "重定向跨主机：{FromHost} → {ToHost}（第 {Hop} 跳，{Status}）",
+                        "重定向跨主机：{FromHost} → {ToHost}（第 {Hop} 跳，{Status}，策略 {Policy}）",
                         new Uri(currentUrl).Host,
                         next.Host,
                         redirectHops + 1,
-                        statusCode);
+                        statusCode,
+                        CrossHostRedirectPolicies.ToText(this.runCrossHostRedirectPolicy));
                 }
                 else
                 {

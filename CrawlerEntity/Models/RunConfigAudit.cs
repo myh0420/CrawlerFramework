@@ -53,6 +53,7 @@ namespace CrawlerFramework.CrawlerEntity.Models
             nameof(Configuration.AdvancedCrawlConfiguration.IncludeRawData),
             nameof(Configuration.AdvancedCrawlConfiguration.EnableCompression),
             nameof(Configuration.AdvancedCrawlConfiguration.RetryPolicy),
+            nameof(Configuration.AdvancedCrawlConfiguration.RedirectPolicy),
         ];
 
         /// <summary>
@@ -83,6 +84,7 @@ namespace CrawlerFramework.CrawlerEntity.Models
         [
             "ProxySettings.ProxyTestIntervalMinutes",
             "RetryPolicy.RetryableStatusCodes",
+            "RedirectPolicy.AllowedRedirectHosts",
         ];
 
         /// <summary>
@@ -93,7 +95,8 @@ namespace CrawlerFramework.CrawlerEntity.Models
             "applied 里的 RequestDelay 只收紧不放松：运行期只能把每域名间隔调大，调小（含关闭限速）请改 appsettings.json；" +
             "partiallyApplied 里的子字段仍只认 appsettings（如 proxyTestIntervalMinutes 由后台巡检读取）；" +
             "retryPolicy 的 maxRetries / initialDelay / backoffMultiplier / maxDelay 都认请求体，只有 retryableStatusCodes 不认" +
-            "（现有判据是 HttpStatusPolicy 的黑名单，而配置给的是白名单语义，两者在 403/451 上结论相反，需单独一批）";
+            "（现有判据是 HttpStatusPolicy 的黑名单，而配置给的是白名单语义，两者在 403/451 上结论相反，需单独一批）；" +
+            "redirectPolicy 的 crossHostRedirects / maxRedirects 都认请求体，allowedRedirectHosts 只在 crossHostRedirects=allow-list 时参与判定";
 
         /// <summary>
         /// 判断某个字段名是否被这两张表覆盖（大小写不敏感）.

@@ -17,7 +17,7 @@ namespace CrawlerFramework.CrawlerDownloader.Headless;
 /// <para>之所以用装饰器而不是纯插件：引擎的插件链优先于默认下载器，若直接把浏览器下载器注册为插件，会变成"浏览器优先"，
 /// 与本意相反。把它注册为容器中的 IDownloader 即可得到 HTTP 优先的顺序。</para>
 /// </remarks>
-public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IHeadlessRenderSink, IDownloadPolicySink, IRetryPolicySink
+public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IHeadlessRenderSink, IDownloadPolicySink, IRetryPolicySink, IRedirectPolicySink
 {
     /// <summary>
     /// 主下载器（直连）。
@@ -172,6 +172,30 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IReque
         if (this.fallback is IRetryPolicySink fallbackSink)
         {
             fallbackSink.ApplyRetryPolicy(options);
+        }
+    }
+
+    /// <summary>
+    /// 应用本轮重定向策略（跨主机要不要跟、跳数上限）.
+    /// </summary>
+    /// <param name="options">本轮策略.</param>
+    /// <remarks>
+    /// 同 <see cref="ApplyRetryPolicy"/>：只转发，判在真正跟跳转的那一层。
+    /// 这里漏实现的话，引擎的 <c>is IRedirectPolicySink</c> 直接不成立 —— 整块策略被静默跳过，
+    /// 日志里连一行都不会留（本项 E2E 第一次跑就是这么发现的：站点照样被跨主机打到）。
+    /// </remarks>
+    public void ApplyRedirectPolicy(RunRedirectOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        if (this.primary is IRedirectPolicySink primarySink)
+        {
+            primarySink.ApplyRedirectPolicy(options);
+        }
+
+        if (this.fallback is IRedirectPolicySink fallbackSink)
+        {
+            fallbackSink.ApplyRedirectPolicy(options);
         }
     }
 

@@ -35,6 +35,12 @@ public class AdvancedCrawlConfiguration : CrawlConfiguration
     /// </summary>
     public RetryPolicy RetryPolicy { get; set; } = new RetryPolicy();
 
+    // 重定向策略
+    /// <summary>
+    /// 重定向策略（跨主机要不要跟、跳数上限）
+    /// </summary>
+    public RedirectPolicy RedirectPolicy { get; set; } = new RedirectPolicy();
+
     // 代理设置
     /// <summary>
     /// 代理设置
@@ -160,6 +166,43 @@ public class RetryPolicy
     /// 白名单与黑名单在 403、451 这类码上结论相反，改语义要同时动三处调用点，单独一批做。
     /// </remarks>
     public string[] RetryableStatusCodes { get; set; } = ["5xx", "429", "408"];
+}
+/// <summary>
+/// 重定向策略
+/// </summary>
+public class RedirectPolicy
+{
+    /// <summary>
+    /// 跨主机跳转的态度：<c>follow</c>（默认，历史行为）/ <c>same-host</c> / <c>allow-list</c>；
+    /// null = 没表态，按 <c>follow</c> 走.
+    /// </summary>
+    /// <remarks>
+    /// 为什么用字符串：<c>allowedDomains</c> 只作用于"哪些 URL 能进队列"，管不到跳转链 ——
+    /// 一个白名单站点 302 到站外，下载器照样把请求打过去，只留一条"重定向跨主机"日志。
+    /// 要真限制就得在跳转循环里逐跳判，而这个决定不能默认打开：把 allowedDomains 套上来会
+    /// 顺手打断"正文在 CDN 子域"这类正常站点。
+    /// </remarks>
+    public string? CrossHostRedirects { get; set; }
+
+    /// <summary>
+    /// 跨主机白名单（仅在 <see cref="CrossHostRedirects"/> = <c>allow-list</c> 时参与判定），
+    /// 支持 <c>cdn.example.com</c> 与 <c>*.example.com</c>.
+    /// </summary>
+    /// <remarks>
+    /// 写在配置里但策略不是 allow-list 时它不产生任何效果 —— 这正是审计表把它单列进
+    /// <c>partiallyApplied</c> 的原因，免得整项记进 applied 让人误以为"填了就生效".
+    /// </remarks>
+    public string[] AllowedRedirectHosts { get; set; } = [];
+
+    /// <summary>
+    /// 单条链最多跟几跳；null = 没表态，用实际实现的 5.
+    /// </summary>
+    /// <remarks>
+    /// 5 来源于 HttpClient 的 <c>MaxAutomaticRedirections</c> 默认值，下载器自己跟随之后
+    /// 这个数就写死在代码里了，运维没有任何出口。小于 1 的写法按 1 处理：0 跳的意思
+    /// 其实就是"别跟随"，那是 <c>followRedirects=false</c> 的活，混在两个开关里只会让人猜。
+    /// </remarks>
+    public int? MaxRedirects { get; set; }
 }
 /// <summary>
 /// 代理设置

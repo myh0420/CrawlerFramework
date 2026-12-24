@@ -101,8 +101,36 @@ public partial class CrawlerEngine
             this.logger.LogInformation(
                 "本轮重定向跟随：{State}",
                 config.FollowRedirects
-                    ? "跟随（最多 5 跳；跨主机记日志；拒绝 https→http 降级）"
+                    ? "跟随（跳数上限见 redirectPolicy.maxRedirects，默认 5；跨主机按 redirectPolicy.crossHostRedirects，默认只记日志；拒绝 https→http 降级）"
                     : "不跟随（遇到 3xx 直接按确定失败记录，附 Location，不重试）");
+        }
+
+        // redirectPolicy 以前根本不存在：跳转链只判协议与 https→http 降级，换主机只写一条日志。
+        // allowedDomains 管的是"哪些 URL 能进队列"，管不到"站内页 302 到站外"。
+        // 三种跨主机态度默认 Follow（历史行为），限制必须显式打开，否则会打断"正文在 CDN 子域"的站点
+        if (this.downloader is IRedirectPolicySink redirectPolicySink)
+        {
+            var redirectPolicy = config.RedirectPolicy;
+            redirectPolicySink.ApplyRedirectPolicy(new RunRedirectOptions(
+                redirectPolicy?.CrossHostRedirects,
+                redirectPolicy?.AllowedRedirectHosts ?? [],
+                redirectPolicy?.MaxRedirects));
+
+            if (!string.IsNullOrWhiteSpace(redirectPolicy?.CrossHostRedirects))
+            {
+                this.logger.LogInformation(
+                    "本轮跨主机跳转策略：{Policy}（请求体 redirectPolicy.crossHostRedirects）",
+                    redirectPolicy.CrossHostRedirects);
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(config.RedirectPolicy?.CrossHostRedirects)
+            || config.RedirectPolicy?.MaxRedirects is not null)
+        {
+            // 下载器不实现 IRedirectPolicySink 时整块策略会被静默跳过：本项 E2E 第一次跑，
+            // 装饰器漏实现这个接口，站点照样被跨主机打到，日志里一行都没有
+            this.logger.LogWarning(
+                "下载器 {Type} 不接收重定向策略（未实现 IRedirectPolicySink），本轮 redirectPolicy 不生效",
+                this.downloader?.GetType().Name ?? "null");
         }
 
         // proxySettings 以前唯一的消费点是下载器构造函数（DI 启动时那份 appsettings），
