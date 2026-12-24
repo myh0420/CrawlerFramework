@@ -307,6 +307,88 @@ public class HeadlessFallbackDownloaderTests
     }
 
     [Fact]
+    public void RequestTimeout_ForwardsToWrappedDownloaders()
+    {
+        var primary = new Mock<IDownloader>();
+        var fallback = new Mock<IDownloader>();
+        var primarySink = primary.As<IRequestTimeoutSink>();
+        var fallbackSink = fallback.As<IRequestTimeoutSink>();
+
+        // Moq 默认属性不存值：不 SetupAllProperties 的话回读永远是 0，只能验"有没有人设过"
+        primarySink.SetupAllProperties();
+        fallbackSink.SetupAllProperties();
+
+        var budget = TimeSpan.FromSeconds(2);
+        var decorator = new HeadlessFallbackDownloader(primary.Object, fallback.Object)
+        {
+            RequestTimeout = budget,
+        };
+
+        // 壳上写了没用：真正发请求的是被包着的那个下载器
+        primarySink.VerifySet(s => s.RequestTimeout = It.IsAny<TimeSpan>(), Times.Once);
+        fallbackSink.VerifySet(s => s.RequestTimeout = It.IsAny<TimeSpan>(), Times.Once);
+        Assert.Equal(budget, primarySink.Object.RequestTimeout);
+        Assert.Equal(budget, decorator.RequestTimeout);
+    }
+
+    [Theory]
+    [InlineData("Timeout", "All retry attempts failed. Last error: HTTP error")]
+    [InlineData("", "All retry attempts failed. Last error: 请求超时：2s 内没有收到响应头")]
+    public async Task DownloadAsync_PrimaryTimedOut_SkipsHeadlessFallback(string errorType, string message)
+    {
+        var primary = new Mock<IDownloader>();
+        var fallback = new Mock<IDownloader>();
+
+        primary.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult
+            {
+                Url = "https://example.com/dynamic",
+                IsSuccess = false,
+                ErrorType = errorType,
+                ErrorMessage = message,
+            });
+
+        var decorator = new HeadlessFallbackDownloader(primary.Object, fallback.Object);
+        var result = await decorator.DownloadAsync(CreateRequest());
+
+        // 预算到点就该失败：拿浏览器再试一遍等于把 2 秒放大成 2 秒 + 一次渲染
+        Assert.False(result.IsSuccess);
+        Assert.Equal(message, result.ErrorMessage);
+        fallback.Verify(d => d.DownloadAsync(It.IsAny<CrawlRequest>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_PrimaryFailedForOtherReason_StillFallsBack()
+    {
+        var primary = new Mock<IDownloader>();
+        var fallback = new Mock<IDownloader>();
+
+        primary.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult
+            {
+                Url = "https://example.com/dynamic",
+                IsSuccess = false,
+                ErrorMessage = "All retry attempts failed. Last error: 连接被重置",
+            });
+
+        fallback.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ReturnsAsync(new DownloadResult
+            {
+                Url = "https://example.com/dynamic",
+                IsSuccess = true,
+                StatusCode = 200,
+                Content = "<html><body>rendered by headless</body></html>",
+            });
+
+        var decorator = new HeadlessFallbackDownloader(primary.Object, fallback.Object);
+        var result = await decorator.DownloadAsync(CreateRequest());
+
+        // 只有"预算用完"才跳过兜底，普通失败仍旧要试浏览器
+        Assert.True(result.IsSuccess);
+        fallback.Verify(d => d.DownloadAsync(It.IsAny<CrawlRequest>()), Times.Once);
+    }
+
+    [Fact]
     public async Task DownloadAsync_HeadlessFailure_KeepsOriginalHttpResult()
     {
         var primary = new Mock<IDownloader>();

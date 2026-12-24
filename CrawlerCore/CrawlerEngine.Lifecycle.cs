@@ -80,9 +80,30 @@ public partial class CrawlerEngine
             RunConfigAudit.Ignored.Length,
             string.Join('/', RunConfigAudit.Ignored));
 
+        // 请求体里的 timeoutSeconds 也是死配置：真正生效的是 DI 建 HttpClient 时读的 appsettings 值，
+        // 而 HttpClient.Timeout 发出第一个请求之后就不能再改。下发给下载器，由它给每次请求套取消预算。
+        if (this.downloader is IRequestTimeoutSink timeoutSink)
+        {
+            int timeoutSeconds = Math.Clamp(config.TimeoutSeconds > 0 ? config.TimeoutSeconds : 30, 1, 300);
+            timeoutSink.RequestTimeout = TimeSpan.FromSeconds(timeoutSeconds);
+            this.logger.LogInformation(
+                "本轮请求超时：{Seconds}s（响应头等待与正文单次读的上限；客户端自身 timeout 仍兜底，先到点的生效）",
+                timeoutSeconds);
+        }
+
         // 使用配置中的并发任务数，或默认值
         int workerCount = config.MaxConcurrentTasks > 0 ? config.MaxConcurrentTasks : 5;
         await this.StartAsync(workerCount, jobId);
+
+        // 请求体里的 seedUrls 以前完全没人读：走 API 必须再调一次 control/add-seeds，
+        // 只调 start 的调用方（脚本、SDK）会得到"启动成功、零页被抓"。
+        // 放在 StartAsync 之后入队：调度器与工作线程就绪后加种子，才有 worker 立刻接活。
+        var seedUrls = config.SeedUrls;
+        if (seedUrls is { Count: > 0 })
+        {
+            this.logger.LogInformation("本轮随启动入队 {Count} 条种子 URL（来自请求体 seedUrls）", seedUrls.Count);
+            await this.AddSeedUrlsAsync(seedUrls).ConfigureAwait(false);
+        }
     }
 
     /// <summary>

@@ -43,6 +43,8 @@ namespace CrawlerFramework.CrawlerEntity.Models
             nameof(Configuration.AdvancedCrawlConfiguration.PerDomainMaxConcurrency),
             nameof(Configuration.AdvancedCrawlConfiguration.DataCleaningSettings),
             nameof(Configuration.AdvancedCrawlConfiguration.PluginsDirectory),
+            nameof(Configuration.CrawlConfiguration.TimeoutSeconds),
+            nameof(Configuration.CrawlConfiguration.SeedUrls),
         ];
 
         /// <summary>
@@ -50,12 +52,10 @@ namespace CrawlerFramework.CrawlerEntity.Models
         /// </summary>
         public static readonly string[] Ignored =
         [
-            nameof(Configuration.CrawlConfiguration.TimeoutSeconds),
             nameof(Configuration.CrawlConfiguration.FollowRedirects),
             nameof(Configuration.CrawlConfiguration.StorageType),
             nameof(Configuration.CrawlConfiguration.ConnectionString),
             nameof(Configuration.CrawlConfiguration.OutputDirectory),
-            nameof(Configuration.CrawlConfiguration.SeedUrls),
             nameof(Configuration.AdvancedCrawlConfiguration.MemoryLimitMB),
             nameof(Configuration.AdvancedCrawlConfiguration.MaxQueueSize),
             nameof(Configuration.AdvancedCrawlConfiguration.EnableCompression),

@@ -68,13 +68,15 @@ public class RunConfigAuditTests
     }
 
     /// <summary>
-    /// 本轮新接线的三个字段必须在"生效"档里.
+    /// 本轮新接线的字段必须在"生效"档里.
     /// </summary>
     [Theory]
     [InlineData(nameof(AdvancedCrawlConfiguration.PerDomainMaxConcurrency))]
     [InlineData(nameof(CrawlConfiguration.MaxPages))]
     [InlineData(nameof(CrawlConfiguration.AllowedDomains))]
     [InlineData(nameof(CrawlConfiguration.BlockedPatterns))]
+    [InlineData(nameof(CrawlConfiguration.TimeoutSeconds))]
+    [InlineData(nameof(CrawlConfiguration.SeedUrls))]
     public void NewlyWiredFieldsAreMarkedApplied(string propertyName)
     {
         Assert.Contains(propertyName, RunConfigAudit.Applied);
@@ -85,9 +87,9 @@ public class RunConfigAuditTests
     /// 已知只认 appsettings 的字段不能悄悄变成"生效".
     /// </summary>
     [Theory]
-    [InlineData(nameof(CrawlConfiguration.TimeoutSeconds))]
     [InlineData(nameof(CrawlConfiguration.FollowRedirects))]
-    [InlineData(nameof(CrawlConfiguration.SeedUrls))]
+    [InlineData(nameof(CrawlConfiguration.StorageType))]
+    [InlineData(nameof(AdvancedCrawlConfiguration.IncludeRawData))]
     [InlineData(nameof(AdvancedCrawlConfiguration.EnableJavascript))]
     public void KnownIgnoredFieldsStayIgnored(string propertyName)
     {

@@ -36,7 +36,7 @@ namespace CrawlerFramework.CrawlerDownloader
     /// <summary>
     /// 高级下载器，用于异步下载URL内容.
     /// </summary>
-    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink
+    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink, IRequestTimeoutSink
     {
         /// <summary>
         /// 初始化AdvancedDownloader类的新实例.
@@ -120,6 +120,11 @@ namespace CrawlerFramework.CrawlerDownloader
         /// 超出部分交给域名级冷却（它有 <c>MaxCooldownSeconds</c> 管着，而且不占 worker）。
         /// </remarks>
         private const double MaxHonoredRetryAfterSeconds = 60;
+
+        /// <summary>
+        /// 单次请求的响应头等待预算；0 表示不额外设限（只靠客户端自身的 timeout）.
+        /// </summary>
+        private TimeSpan requestTimeout = TimeSpan.Zero;
 
         /// <summary>
         /// 代理客户端缓存，按代理地址组织，带活跃计数与最近使用时间.
@@ -263,6 +268,36 @@ namespace CrawlerFramework.CrawlerDownloader
         /// Gets or sets 超时时间.
         /// </summary>
         public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
+
+        /// <summary>
+        /// Gets or sets 单次请求的响应头等待预算；<see cref="TimeSpan.Zero"/> 表示不额外设限.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// 不能直接改 <c>HttpClient.Timeout</c>：那个属性在发出第一个请求之后就会抛
+        /// <see cref="InvalidOperationException"/>，而客户端是 DI 建好、跨轮复用的。
+        /// 这里用每次请求一个 <see cref="CancellationTokenSource.CancelAfter(TimeSpan)"/> 来兜，
+        /// 所以能在每轮 <c>StartAsync(config)</c> 时换值。
+        /// </para>
+        /// <para>
+        /// 赋值时同步把 <see cref="Timeout"/>（正文每次读的空闲上限）也设成同一个值：
+        /// 否则"超时 2 秒"只挡得住不返回响应头的站点，挡不住一个大响应慢慢滴。
+        /// </para>
+        /// </remarks>
+        public TimeSpan RequestTimeout
+        {
+            get => this.requestTimeout;
+            set
+            {
+                var normalized = value <= TimeSpan.Zero ? TimeSpan.Zero : this.ClampRequestTimeout(value);
+                this.requestTimeout = normalized;
+
+                if (normalized > TimeSpan.Zero)
+                {
+                    this.Timeout = normalized;
+                }
+            }
+        }
 
         /// <summary>
         /// Gets or sets 文本类正文一次性读取的最大字节数（默认 8MB）。超过后截断并置 IsTruncated.
@@ -938,20 +973,29 @@ namespace CrawlerFramework.CrawlerDownloader
             this.metrics?.RecordUrlFailed(new Uri(request.Url).Host, lastException?.GetType().Name ?? "Unknown");
 
             // 使用错误处理服务来处理最终异常
-            if (this.errorHandlingService != null)
+            DownloadResult failure = this.errorHandlingService != null
+                ? this.errorHandlingService.HandleDownloadException(request.Url, lastException ?? new Exception("Download failed after all retries"))
+                : new DownloadResult
+                {
+                    Url = request.Url,
+                    IsSuccess = false,
+                    ErrorMessage = $"All retry attempts failed. Last error: {lastException?.Message}",
+
+                    // 以前这里固定写 0，导致调用方拿不到 413/416 这类真实状态码，只能从文案里猜
+                    StatusCode = lastException is DownloadException { StatusCode: int status } ? status : 0,
+                };
+
+            // 响应头预算用完必须自己认领一个 ErrorType：统计的 timeoutErrors 和
+            // HeadlessFallbackDownloader 的"别再拿浏览器重试一遍"都靠这个标记，
+            // 留给调用方从中文文案里正则捞等于没接线
+            if (!failure.IsSuccess
+                && string.IsNullOrEmpty(failure.ErrorType)
+                && (lastException?.Message.Contains("请求超时", StringComparison.Ordinal) ?? false))
             {
-                return this.errorHandlingService.HandleDownloadException(request.Url, lastException ?? new Exception("Download failed after all retries"));
+                failure.ErrorType = "Timeout";
             }
 
-            return new DownloadResult
-            {
-                Url = request.Url,
-                IsSuccess = false,
-                ErrorMessage = $"All retry attempts failed. Last error: {lastException?.Message}",
-
-                // 以前这里固定写 0，导致调用方拿不到 413/416 这类真实状态码，只能从文案里猜
-                StatusCode = lastException is DownloadException { StatusCode: int status } ? status : 0,
-            };
+            return failure;
         }
 
         /// <summary>
@@ -1049,7 +1093,7 @@ namespace CrawlerFramework.CrawlerDownloader
 
                     try
                     {
-                        response = await httpClient.SendAsync(requestMessage, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+                        response = await this.SendWithTimeoutAsync(httpClient, requestMessage, request.Url, cancellationToken);
                     }
                     catch (Exception ex)
                     {
@@ -1068,7 +1112,7 @@ namespace CrawlerFramework.CrawlerDownloader
                     using var managedClient = await this.httpClientManager.GetClientAsync();
                     try
                     {
-                        response = await managedClient.Client.SendAsync(requestMessage, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+                        response = await this.SendWithTimeoutAsync(managedClient.Client, requestMessage, request.Url, cancellationToken);
                     }
                     catch (Exception ex)
                     {
@@ -1605,6 +1649,61 @@ namespace CrawlerFramework.CrawlerDownloader
             {
                 ArrayPool<byte>.Shared.Return(chunk);
             }
+        }
+
+        /// <summary>
+        /// 带"响应头等待预算"的发送：只有本轮配置了预算才生效，其余情况与直接 SendAsync 等价.
+        /// </summary>
+        /// <param name="client">HttpClient.</param>
+        /// <param name="requestMessage">请求消息.</param>
+        /// <param name="url">URL，仅用于错误信息.</param>
+        /// <param name="cancellationToken">外部取消令牌.</param>
+        /// <returns>响应.</returns>
+        /// <remarks>
+        /// 必须区分"预算到点"和"外部取消"：两者都抛 <see cref="OperationCanceledException"/>，
+        /// 混在一起会让用户主动停止爬虫被记成一条超时错误，统计就脏了。
+        /// </remarks>
+        private async Task<HttpResponseMessage> SendWithTimeoutAsync(
+            HttpClient client,
+            HttpRequestMessage requestMessage,
+            string url,
+            CancellationToken cancellationToken)
+        {
+            var budget = this.requestTimeout;
+            if (budget <= TimeSpan.Zero)
+            {
+                return await client.SendAsync(requestMessage, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            }
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(budget);
+
+            try
+            {
+                return await client.SendAsync(requestMessage, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new DownloadException(
+                    url,
+                    $"请求超时：{budget.TotalSeconds:0.##}s 内没有收到响应头（本轮 timeoutSeconds；"
+                    + "客户端自身的 timeout 仍会兜底，两者先到点的生效）");
+            }
+        }
+
+        /// <summary>
+        /// 把请求体里的超时收敛到 [1s, 300s].
+        /// </summary>
+        /// <param name="value">原始值.</param>
+        /// <returns>收敛后的值.</returns>
+        private TimeSpan ClampRequestTimeout(TimeSpan value)
+        {
+            if (value < TimeSpan.FromSeconds(1))
+            {
+                return TimeSpan.FromSeconds(1);
+            }
+
+            return value > TimeSpan.FromSeconds(300) ? TimeSpan.FromSeconds(300) : value;
         }
 
         /// <summary>

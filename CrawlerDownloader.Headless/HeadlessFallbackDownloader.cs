@@ -17,7 +17,7 @@ namespace CrawlerFramework.CrawlerDownloader.Headless;
 /// <para>之所以用装饰器而不是纯插件：引擎的插件链优先于默认下载器，若直接把浏览器下载器注册为插件，会变成"浏览器优先"，
 /// 与本意相反。把它注册为容器中的 IDownloader 即可得到 HTTP 优先的顺序。</para>
 /// </remarks>
-public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink
+public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IRequestTimeoutSink
 {
     /// <summary>
     /// 主下载器（直连）。
@@ -64,6 +64,31 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink
             if (this.primary is IRobotsPolicySink sink)
             {
                 sink.RespectRobotsTxt = value;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets or sets 本轮请求的响应头等待上限.
+    /// </summary>
+    /// <remarks>
+    /// 和 <see cref="RespectRobotsTxt"/> 同一个道理：引擎注入的 IDownloader 是这层壳，
+    /// 超时预算必须继续往里传给它包装的下载器，否则请求体里的 timeoutSeconds 只改到壳上，
+    /// 真正发请求的那个下载器一无所知（浏览器兜底那条路同样要收紧，不然 2 秒的预算会被渲染进程放大成几十秒）。
+    /// </remarks>
+    public TimeSpan RequestTimeout
+    {
+        get => this.primary is IRequestTimeoutSink sink ? sink.RequestTimeout : TimeSpan.Zero;
+        set
+        {
+            if (this.primary is IRequestTimeoutSink primarySink)
+            {
+                primarySink.RequestTimeout = value;
+            }
+
+            if (this.fallback is IRequestTimeoutSink fallbackSink)
+            {
+                fallbackSink.RequestTimeout = value;
             }
         }
     }
@@ -161,6 +186,18 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink
                 httpResult!.StatusCode,
                 httpResult.ErrorType,
                 request.Url);
+
+            return httpResult;
+        }
+
+        // 请求体给的 timeoutSeconds 到点先放弃，说明的是"这个站这段时间不回话"，不是"页面要 JS 渲染"：
+        // 交给浏览器重试等于把 2 秒的预算放大成 2 秒 + 一次渲染，还会把超时信号洗成一次成功的抓取。
+        if (IsRequestTimeoutResult(httpResult))
+        {
+            this.logger.LogWarning(
+                "Primary download timed out, skip headless fallback: {Url} ({Error})",
+                request.Url,
+                httpResult!.ErrorMessage);
 
             return httpResult;
         }
@@ -390,6 +427,26 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink
         return result.StatusCode == 429 ||
                string.Equals(result.ErrorType, "AntiBot", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(result.ErrorType, "RateLimited", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 判断下载结果是否属于"这一轮请求预算用完了"（响应头没在 timeoutSeconds 内回来）.
+    /// </summary>
+    /// <param name="result">主下载器结果.</param>
+    /// <returns>是否属于请求预算超时.</returns>
+    /// <remarks>
+    /// 两个判据取或：<c>ErrorType</c> 是正常路径打的标记；文案兜底是为了盖住
+    /// <c>IErrorHandlingService</c> 另建结果对象、字段填得不全的情况——两种都命中同一件事，不能漏。
+    /// </remarks>
+    private static bool IsRequestTimeoutResult(DownloadResult? result)
+    {
+        if (result == null || result.IsSuccess)
+        {
+            return false;
+        }
+
+        return string.Equals(result.ErrorType, "Timeout", StringComparison.OrdinalIgnoreCase)
+               || (result.ErrorMessage?.Contains("请求超时", StringComparison.Ordinal) ?? false);
     }
 
     /// <inheritdoc/>

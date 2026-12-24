@@ -93,4 +93,72 @@ public class CrawlerEngineRunScopeTests
         await engine.StopAsync(false);
         await engine.DisposeAsync();
     }
+
+    /// <summary>
+    /// 请求体里的 timeoutSeconds 要下发给下载器（HttpClient.Timeout 首发后不可改，只能由下载器套预算），
+    /// 请求体里的 seedUrls 要随启动入队，不能逼调用方再打一次 control/add-seeds.
+    /// </summary>
+    [Fact]
+    public async Task StartAsync_PushesRequestTimeoutAndEnqueuesSeedUrls()
+    {
+        this.scheduler.Setup(s => s.GetNextAsync()).ReturnsAsync((CrawlRequest?)null);
+        this.scheduler
+            .Setup(s => s.AddUrlsAsync(It.IsAny<IEnumerable<CrawlRequest>>()))
+            .ReturnsAsync(2);
+
+        var timeoutSink = this.downloader.As<IRequestTimeoutSink>();
+        var engine = new CrawlerEngine(
+            this.scheduler.Object,
+            this.downloader.Object,
+            this.parser.Object,
+            this.storage.Object,
+            this.logger.Object);
+
+        await engine.StartAsync(new AdvancedCrawlConfiguration
+        {
+            MaxConcurrentTasks = 1,
+            TimeoutSeconds = 7,
+            SeedUrls = ["http://seeded.example/1", "http://seeded.example/2"],
+        });
+
+        var expected = TimeSpan.FromSeconds(7);
+        timeoutSink.VerifySet(s => s.RequestTimeout = expected, Times.Once);
+        this.scheduler.Verify(
+            s => s.AddUrlsAsync(It.Is<IEnumerable<CrawlRequest>>(r => r.Count() == 2)),
+            Times.Once);
+
+        await engine.StopAsync(false);
+        await engine.DisposeAsync();
+    }
+
+    /// <summary>
+    /// 请求体没填 timeoutSeconds 时按 30 秒下发；填了超大值按 300 秒封顶.
+    /// </summary>
+    [Theory]
+    [InlineData(0, 30)]
+    [InlineData(9999, 300)]
+    public async Task StartAsync_ClampsRequestTimeout(int configuredSeconds, int expectedSeconds)
+    {
+        this.scheduler.Setup(s => s.GetNextAsync()).ReturnsAsync((CrawlRequest?)null);
+
+        var timeoutSink = this.downloader.As<IRequestTimeoutSink>();
+        var engine = new CrawlerEngine(
+            this.scheduler.Object,
+            this.downloader.Object,
+            this.parser.Object,
+            this.storage.Object,
+            this.logger.Object);
+
+        await engine.StartAsync(new AdvancedCrawlConfiguration
+        {
+            MaxConcurrentTasks = 1,
+            TimeoutSeconds = configuredSeconds,
+        });
+
+        var expected = TimeSpan.FromSeconds(expectedSeconds);
+        timeoutSink.VerifySet(s => s.RequestTimeout = expected, Times.Once);
+
+        await engine.StopAsync(false);
+        await engine.DisposeAsync();
+    }
 }
