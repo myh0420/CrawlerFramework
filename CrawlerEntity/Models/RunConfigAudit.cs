@@ -46,6 +46,7 @@ namespace CrawlerFramework.CrawlerEntity.Models
             nameof(Configuration.CrawlConfiguration.TimeoutSeconds),
             nameof(Configuration.CrawlConfiguration.SeedUrls),
             nameof(Configuration.CrawlConfiguration.FollowRedirects),
+            nameof(Configuration.AdvancedCrawlConfiguration.ProxySettings),
         ];
 
         /// <summary>
@@ -60,7 +61,6 @@ namespace CrawlerFramework.CrawlerEntity.Models
             nameof(Configuration.AdvancedCrawlConfiguration.MaxQueueSize),
             nameof(Configuration.AdvancedCrawlConfiguration.EnableCompression),
             nameof(Configuration.AdvancedCrawlConfiguration.RetryPolicy),
-            nameof(Configuration.AdvancedCrawlConfiguration.ProxySettings),
             nameof(Configuration.AdvancedCrawlConfiguration.CacheSettings),
             nameof(Configuration.AdvancedCrawlConfiguration.MonitoringSettings),
             nameof(Configuration.AdvancedCrawlConfiguration.EnableJavascript),
@@ -71,11 +71,26 @@ namespace CrawlerFramework.CrawlerEntity.Models
         ];
 
         /// <summary>
+        /// 一项字段里只有部分子字段生效的情况.
+        /// </summary>
+        /// <remarks>
+        /// 用"属性名.子字段"这种点号写法并不指向真实属性，所以不能混进 <see cref="Ignored"/>（那张表会被反射校验）。
+        /// 存在的理由：<c>proxySettings</c> 的 <c>enabled</c> / <c>proxyUrls</c> / <c>rotationStrategy</c>
+        /// 现在都认请求体，只有 <c>proxyTestIntervalMinutes</c> 不认 —— 决定它的是后台巡检任务，
+        /// 每轮从 appsettings 读。整项记进 Applied 会让人以为它也跟着生效，那正是这轮要消灭的"静默忽略"。
+        /// </remarks>
+        public static readonly string[] PartiallyApplied =
+        [
+            "ProxySettings.ProxyTestIntervalMinutes",
+        ];
+
+        /// <summary>
         /// 给响应和日志用的一句话说明.
         /// </summary>
         public const string Note =
             "ignored 里的字段只从 appsettings.json 读取，改请求体不生效；" +
-            "applied 里的 RequestDelay 只收紧不放松：运行期只能把每域名间隔调大，调小（含关闭限速）请改 appsettings.json";
+            "applied 里的 RequestDelay 只收紧不放松：运行期只能把每域名间隔调大，调小（含关闭限速）请改 appsettings.json；" +
+            "partiallyApplied 里的子字段仍只认 appsettings（如 proxyTestIntervalMinutes 由后台巡检读取）";
 
         /// <summary>
         /// 判断某个字段名是否被这两张表覆盖（大小写不敏感）.

@@ -953,6 +953,7 @@ public class MonitorController : ControllerBase
                 {
                     applied = RunConfigAudit.Applied,
                     ignored = RunConfigAudit.Ignored,
+                    partiallyApplied = RunConfigAudit.PartiallyApplied,
                     note = RunConfigAudit.Note,
                 },
             });

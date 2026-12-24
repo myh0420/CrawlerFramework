@@ -36,7 +36,7 @@ namespace CrawlerFramework.CrawlerDownloader
     /// <summary>
     /// 高级下载器，用于异步下载URL内容.
     /// </summary>
-    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink
+    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink
     {
         /// <summary>
         /// 初始化AdvancedDownloader类的新实例.
@@ -238,6 +238,7 @@ namespace CrawlerFramework.CrawlerDownloader
             this.dataExporter = dataExporter;
             this.blobStore = blobStore ?? new ContentBlobStore();
             this.useProxies = config.ProxySettings?.Enabled ?? false;
+
             this.RespectRobotsTxt = config.RespectRobotsTxt;
             this.semaphore = new SemaphoreSlim(config.MaxConcurrentTasks);
 
@@ -394,17 +395,105 @@ namespace CrawlerFramework.CrawlerDownloader
         /// <returns>实际生效的代理数量.</returns>
         public int ApplyProxyOptions(bool enabled, IEnumerable<string> proxyUrls, bool allowDirectFallback)
         {
+            return this.ApplyProxyOptionsCore(enabled, proxyUrls, allowDirectFallback, rotation: null);
+        }
+
+        /// <summary>
+        /// 应用本轮请求体里的 <c>proxySettings</c>（<c>control/start</c> 唯一的代理入口）.
+        /// </summary>
+        /// <param name="options">本轮代理设置.</param>
+        /// <returns>实际生效的代理地址数量.</returns>
+        /// <remarks>
+        /// 三个字段以前都只有构造函数读（DI 启动那一刻的 appsettings），请求体改不动。
+        /// <c>Enabled</c> 为 null 表示"没填"：此时一个字节都不改，否则控制台发个只带 seedUrls 的请求
+        /// 就会把运维配好的代理静默关掉。
+        /// </remarks>
+        public int ApplyProxyConfig(RunProxyOptions options)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+
+            if (options.Enabled is null)
+            {
+                var poolCount = this.proxyManager?.GetAllProxies().Count ?? 0;
+                this.logger.LogInformation(
+                    "本轮未指定 proxySettings.enabled，沿用当前代理设置：{State}（{Count} 个地址，策略 {Strategy}）",
+                    this.useProxies ? "启用" : "关闭",
+                    poolCount,
+                    this.proxyManager?.Strategy);
+                return poolCount;
+            }
+
+            if (!options.Enabled.Value)
+            {
+                if (this.useProxies)
+                {
+                    this.logger.LogWarning(
+                        "本轮请求体关闭了代理（proxySettings.enabled=false）：后续请求直接出网，真实出口 IP 不再被隐藏");
+                }
+                else
+                {
+                    this.logger.LogInformation("本轮代理：关闭（proxySettings.enabled=false）");
+                }
+
+                return this.ApplyProxyOptionsCore(
+                    enabled: false,
+                    proxyUrls: [],
+                    allowDirectFallback: this.allowDirectFallback,
+                    rotation: null,
+                    replacePool: false);
+            }
+
+            int count = this.ApplyProxyOptionsCore(
+                enabled: true,
+                proxyUrls: options.ProxyUrls,
+                allowDirectFallback: this.allowDirectFallback,
+                rotation: options.Strategy);
+
+            this.logger.LogInformation(
+                "本轮代理：启用 {Count} 个地址，策略 {Strategy}，代理不可用时{Policy}",
+                count,
+                options.Strategy,
+                this.allowDirectFallback ? "直连" : "拒绝直连（避免暴露真实 IP）");
+
+            return count;
+        }
+
+        /// <summary>
+        /// 代理设置的落地实现.
+        /// </summary>
+        /// <param name="enabled">是否启用代理.</param>
+        /// <param name="proxyUrls">代理地址列表.</param>
+        /// <param name="allowDirectFallback">代理不可用时是否放行直连.</param>
+        /// <param name="rotation">轮换策略；null 表示不改.</param>
+        /// <param name="replacePool">是否用 <paramref name="proxyUrls"/> 整体替换池子.</param>
+        /// <returns>池子里的代理数量.</returns>
+        private int ApplyProxyOptionsCore(
+            bool enabled,
+            IEnumerable<string> proxyUrls,
+            bool allowDirectFallback,
+            ProxyRotationStrategy? rotation,
+            bool replacePool = true)
+        {
             ArgumentNullException.ThrowIfNull(proxyUrls);
 
-            this.useProxies = enabled || this.useProxies;
+            // 以前是 enabled || this.useProxies：一旦开过就再也关不掉，
+            // 第二轮写 enabled=false 仍在偷偷走代理。请求体是每轮独立的，这里必须如实赋值。
+            this.useProxies = enabled;
             this.allowDirectFallback = allowDirectFallback;
 
             var count = 0;
             if (this.proxyManager != null)
             {
-                count = this.proxyManager.ReplaceProxies(proxyUrls);
+                count = replacePool
+                    ? this.proxyManager.ReplaceProxies(proxyUrls)
+                    : this.proxyManager.GetAllProxies().Count;
+
                 this.proxyManager.ProxyUsageEnabled = this.useProxies;
                 this.proxyManager.AllowDirectFallback = allowDirectFallback;
+                if (rotation is ProxyRotationStrategy strategy)
+                {
+                    this.proxyManager.Strategy = MapRotationStrategy(strategy);
+                }
             }
 
             this.proxyExhaustedWarned = 0;
@@ -415,7 +504,8 @@ namespace CrawlerFramework.CrawlerDownloader
             {
                 this.logger.LogError(
                     "代理已启用但没有任何代理地址：后续每个请求都会被拒绝（allowDirectFallback=false）。" +
-                    "请检查 crawlerConfig:Proxy:proxyUrls，或显式设 allowDirectFallback=true 放行直连");
+                    "请检查 proxySettings.proxyUrls（请求体）或 crawlerConfig:Proxy:proxyUrls（appsettings），" +
+                    "或显式设 allowDirectFallback=true 放行直连");
             }
             else if (this.useProxies && count > 0)
             {
@@ -427,6 +517,26 @@ namespace CrawlerFramework.CrawlerDownloader
             }
 
             return count;
+        }
+
+        /// <summary>
+        /// 把请求体的轮换策略映射到代理池的选择策略.
+        /// </summary>
+        /// <param name="rotation">请求体里的策略.</param>
+        /// <returns>代理池选择策略.</returns>
+        /// <remarks>
+        /// 两个枚举名字不同但取值重叠（RoundRobin / Random / ByLatency / Sticky），
+        /// 这里显式逐项映射而不是强转：以后任一侧加枚举值，强转会静默落到 0 号值。
+        /// </remarks>
+        private static ProxySelectionStrategy MapRotationStrategy(ProxyRotationStrategy rotation)
+        {
+            return rotation switch
+            {
+                ProxyRotationStrategy.Random => ProxySelectionStrategy.Random,
+                ProxyRotationStrategy.ByLatency => ProxySelectionStrategy.ByLatency,
+                ProxyRotationStrategy.Sticky => ProxySelectionStrategy.Sticky,
+                _ => ProxySelectionStrategy.RoundRobin,
+            };
         }
 
         /// <summary>

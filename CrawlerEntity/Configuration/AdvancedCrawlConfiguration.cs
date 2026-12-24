@@ -131,7 +131,11 @@ public class ProxySettings
     /// <summary>
     /// 是否启用代理
     /// </summary>
-    public bool Enabled { get; set; } = false;
+    /// <remarks>
+    /// 可空是刻意的：请求体只写 <c>seedUrls</c> 时这个字段的反序列化结果必须能和"明确写 false"区分开，
+    /// 否则控制台的"只抓这几个种子"会把 appsettings 里配好的代理一起关掉（详见 <c>RunProxyOptions</c>）。
+    /// </remarks>
+    public bool? Enabled { get; set; }
     /// <summary>
     /// 代理URL数组
     /// </summary>

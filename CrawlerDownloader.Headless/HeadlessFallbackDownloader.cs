@@ -17,7 +17,7 @@ namespace CrawlerFramework.CrawlerDownloader.Headless;
 /// <para>之所以用装饰器而不是纯插件：引擎的插件链优先于默认下载器，若直接把浏览器下载器注册为插件，会变成"浏览器优先"，
 /// 与本意相反。把它注册为容器中的 IDownloader 即可得到 HTTP 优先的顺序。</para>
 /// </remarks>
-public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink
+public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink
 {
     /// <summary>
     /// 主下载器（直连）。
@@ -115,6 +115,33 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IReque
                 fallbackSink.FollowRedirects = value;
             }
         }
+    }
+
+    /// <summary>
+    /// 应用本轮代理设置.
+    /// </summary>
+    /// <param name="options">本轮设置.</param>
+    /// <returns>主下载器生效的代理数量.</returns>
+    /// <remarks>
+    /// 同 <see cref="FollowRedirects"/>：这一层不自己发请求，只负责把设置交给真正发请求的下载器。
+    /// 漏了这一步，引擎侧写得再对也到不了发请求那一层（第 60 项就是这么栽的）。
+    /// </remarks>
+    public int ApplyProxyConfig(RunProxyOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        var applied = 0;
+        if (this.primary is IProxyConfigSink primarySink)
+        {
+            applied = primarySink.ApplyProxyConfig(options);
+        }
+
+        if (this.fallback is IProxyConfigSink fallbackSink)
+        {
+            fallbackSink.ApplyProxyConfig(options);
+        }
+
+        return applied;
     }
 
     /// <summary>

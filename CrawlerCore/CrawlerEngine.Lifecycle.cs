@@ -74,11 +74,13 @@ public partial class CrawlerEngine
         // 请求体有 30 多个字段，只有一部分真的参与运行；把"没生效的那些"一次说清，
         // 免得下一个"为什么我配了没用"的疑问又要靠读代码回答
         this.logger.LogInformation(
-            "本轮生效 {Applied} 项（{AppliedList}）；{Ignored} 项只认 appsettings：{IgnoredList}",
+            "本轮生效 {Applied} 项（{AppliedList}）；{Ignored} 项只认 appsettings：{IgnoredList}；{Partial} 项子字段仍只认 appsettings：{PartialList}",
             RunConfigAudit.Applied.Length,
             string.Join('/', RunConfigAudit.Applied),
             RunConfigAudit.Ignored.Length,
-            string.Join('/', RunConfigAudit.Ignored));
+            string.Join('/', RunConfigAudit.Ignored),
+            RunConfigAudit.PartiallyApplied.Length,
+            string.Join('/', RunConfigAudit.PartiallyApplied));
 
         // 请求体里的 timeoutSeconds 也是死配置：真正生效的是 DI 建 HttpClient 时读的 appsettings 值，
         // 而 HttpClient.Timeout 发出第一个请求之后就不能再改。下发给下载器，由它给每次请求套取消预算。
@@ -101,6 +103,38 @@ public partial class CrawlerEngine
                 config.FollowRedirects
                     ? "跟随（最多 5 跳；跨主机记日志；拒绝 https→http 降级）"
                     : "不跟随（遇到 3xx 直接按确定失败记录，附 Location，不重试）");
+        }
+
+        // proxySettings 以前唯一的消费点是下载器构造函数（DI 启动时那份 appsettings），
+        // 请求体里的 enabled / proxyUrls / rotationStrategy 全都没有出口。
+        // enabled 可空：没写就沿用当前设置，别把运维配好的代理悄悄关掉
+        if (this.downloader is IProxyConfigSink proxySink)
+        {
+            var proxySettings = config.ProxySettings;
+            var proxyCount = proxySink.ApplyProxyConfig(new RunProxyOptions(
+                proxySettings?.Enabled,
+                proxySettings?.ProxyUrls ?? [],
+                proxySettings?.RotationStrategy ?? ProxyRotationStrategy.RoundRobin));
+
+            if (proxySettings?.Enabled == true)
+            {
+                this.logger.LogInformation(
+                    "本轮代理：{Count} 个地址，策略 {Strategy}（来自请求体 proxySettings）",
+                    proxyCount,
+                    proxySettings.RotationStrategy);
+            }
+            else if (proxySettings?.Enabled == false)
+            {
+                this.logger.LogInformation("本轮代理：关闭（请求体 proxySettings.enabled=false，直接出网）");
+            }
+
+            // 巡检间隔是后台任务的事，读的是 appsettings；请求体这个值本轮不参与，明说出来
+            if (proxySettings is { ProxyTestIntervalMinutes: > 0 and not 30 })
+            {
+                this.logger.LogInformation(
+                    "proxySettings.proxyTestIntervalMinutes={Minutes} 本轮不生效：代理巡检间隔只从 appsettings 的 crawlerConfig:Proxy:testIntervalMinutes 读取",
+                    proxySettings.ProxyTestIntervalMinutes);
+            }
         }
 
         // 使用配置中的并发任务数，或默认值
