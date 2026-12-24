@@ -226,7 +226,8 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                     retryStrategy: sp.GetService<AdaptiveRetryStrategy>(),
                     robotsTxtParser: sp.GetService<RobotsTxtParser>(),
                     metrics: sp.GetService<ICrawlerMetrics>(),
-                    pluginLoader: sp.GetService<IPluginLoader>());
+                    pluginLoader: sp.GetService<IPluginLoader>(),
+                    failureLedger: sp.GetService<CrawlerFramework.CrawlerCore.Metrics.RunFailureLedger>());
             });
 
             return services;
@@ -268,6 +269,10 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                     config.RetryPolicy?.MaxRetries ?? 3));
             services.TryAddSingleton<DataExportService>();
             services.TryAddSingleton<ICrawlerMetrics, CrawlerMetrics>();
+
+            // 运行期失败账本：终局失败（进死信）不落库，只能记在内存里，
+            // /api/Monitor/errors/statistics 用它把"日志里有、数字里没有"的失败补上
+            services.TryAddSingleton<CrawlerFramework.CrawlerCore.Metrics.RunFailureLedger>();
             services.TryAddSingleton<RobotsTxtParser>();
             
             // 默认仍是本地规则实现；启用 LLM 时由 AddLlmAIHelper 覆盖为装饰器实现

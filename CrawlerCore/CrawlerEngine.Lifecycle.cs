@@ -39,6 +39,10 @@ public partial class CrawlerEngine
         ArgumentNullException.ThrowIfNull(config);
         this.currentConfig = config;
 
+        // 新一轮从零开始记：账本是"这一轮有多少条进了死信"，
+        // 跨轮累加会让面板上的数字永远比这一轮的实际失败多
+        this.failureLedger?.Reset();
+
         // 下载器手里是 DI 自建的那份配置（类型默认值），和这里的请求体不是同一个对象：
         // 不同步的话，请求体里 respectRobotsTxt=false 只关掉了引擎这层，下载器仍会去抓 robots.txt
         if (this.downloader is IRobotsPolicySink robotsSink)

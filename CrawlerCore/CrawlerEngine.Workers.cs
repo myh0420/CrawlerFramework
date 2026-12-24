@@ -233,7 +233,12 @@ public partial class CrawlerEngine
             {
                 // "没跟随重定向"是确定结果：同一个 302 重试三次还是同一个 302，
                 // 浏览器兜底也不会让它变成 200。按不可重试上报，别白打三倍流量。
-                var retryable = !HttpStatusPolicy.IsPermanentFailure(downloadResult.StatusCode)
+                // 反爬拦截同理、而且更明显：这一支下面会立刻给整个域名上冷却，
+                // 再把这条 URL 投回队列只会在冷却窗口里干等（实测：15 秒窗口内一次重试都没发生，
+                // URL 既不成功、也不记失败，成了"既没成也没败"的悬空条目）。
+                var antiBotBlocked = string.Equals(downloadResult.ErrorType, "AntiBot", StringComparison.OrdinalIgnoreCase);
+                var retryable = !antiBotBlocked
+                    && !HttpStatusPolicy.IsPermanentFailure(downloadResult.StatusCode)
                     && !string.Equals(downloadResult.ErrorType, "Redirect", StringComparison.OrdinalIgnoreCase);
 
                 // 429 与反爬拦截不是"这一页运气不好"，而是整个域名在拒绝我们：
@@ -253,10 +258,23 @@ public partial class CrawlerEngine
                     downloadResult.StatusCode,
                     retryable);
                 this.metrics?.RecordUrlFailed(request.Url);
-                await this.scheduler.FailAsync(
+                var requeued = await this.scheduler.FailAsync(
                     request,
                     $"HTTP {downloadResult.StatusCode}: {downloadResult.ErrorMessage}",
                     retryable);
+
+                // FailAsync 返回 false = 这条 URL 进了死信（不可重试，或重试次数已用尽）。
+                // 只有这种终局失败才记账：重试中途也记的话，一条 URL 会被记成三条，
+                // 面板上的"反爬 N 条"就变成了"重试了 N 次"。
+                if (!requeued)
+                {
+                    this.failureLedger?.Record(
+                        request.Url,
+                        downloadResult.StatusCode,
+                        downloadResult.ErrorType,
+                        downloadResult.ErrorMessage);
+                }
+
                 return;
             }
 
@@ -289,7 +307,14 @@ public partial class CrawlerEngine
             {
                 this.logger.LogWarning("Failed to parse {Url}", request.Url);
                 this.metrics?.RecordUrlFailed(request.Url);
-                await this.scheduler.FailAsync(request, "parse returned no result");
+                var parseRequeued = await this.scheduler.FailAsync(request, "parse returned no result");
+
+                // 解析失败同样不落库：终局之后要让面板看得见，否则"解析 N 条失败"只活在这行日志里
+                if (!parseRequeued)
+                {
+                    this.failureLedger?.Record(request.Url, 0, "Parse", "parse returned no result");
+                }
+
                 return;
             }
 

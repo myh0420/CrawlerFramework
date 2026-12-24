@@ -98,6 +98,11 @@ public class MonitorController : ControllerBase
     private readonly ThinContentDiagnostics? thinContentDiagnostics;
 
     /// <summary>
+    /// 运行期失败账本（未注册时为 null，此时 /errors/statistics 不带 runtime 段）.
+    /// </summary>
+    private readonly CrawlerFramework.CrawlerCore.Metrics.RunFailureLedger? failureLedger;
+
+    /// <summary>
     /// 当前生效的正文最小长度阈值（0 = 不判），只用于把"诊断为什么是空的"说清楚.
     /// </summary>
     private readonly int minContentLength;
@@ -137,6 +142,7 @@ public class MonitorController : ControllerBase
     /// <param name="selectorDiagnostics">字段选择器命中率统计.</param>
     /// <param name="proxyPoolRefresher">代理供应商续期器.</param>
     /// <param name="thinContentDiagnostics">薄正文按域名诊断.</param>
+    /// <param name="failureLedger">运行期失败账本（未注册时为 null，此时 /errors/statistics 不带 runtime 段）.</param>
     public MonitorController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider,
         IMetadataStore metadataStore, CapabilityProbe capabilityProbe, ILogger<MonitorController> logger,
         IConfiguration? configuration = null, BlobGarbageCollector? blobGarbageCollector = null,
@@ -149,7 +155,8 @@ public class MonitorController : ControllerBase
         CrawlerFramework.CrawlerDownloader.Services.ProxyHealthMonitor? proxyHealthMonitor = null,
         CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitDiagnostics? selectorDiagnostics = null,
         CrawlerFramework.CrawlerDownloader.Services.ProxyPoolRefresher? proxyPoolRefresher = null,
-        ThinContentDiagnostics? thinContentDiagnostics = null)
+        ThinContentDiagnostics? thinContentDiagnostics = null,
+        CrawlerFramework.CrawlerCore.Metrics.RunFailureLedger? failureLedger = null)
     {
         this.crawlerEngine = crawlerEngine ?? throw new ArgumentNullException(nameof(crawlerEngine), "爬虫引擎参数不能为空");
         this.storageProvider = storageProvider ?? throw new ArgumentNullException(nameof(storageProvider), "存储提供程序参数不能为空");
@@ -168,6 +175,7 @@ public class MonitorController : ControllerBase
         this.selectorDiagnostics = selectorDiagnostics;
         this.proxyPoolRefresher = proxyPoolRefresher;
         this.thinContentDiagnostics = thinContentDiagnostics;
+        this.failureLedger = failureLedger;
         this.minContentLength = ReadMinContentLength(configuration);
     }
 
@@ -1051,6 +1059,29 @@ public class MonitorController : ControllerBase
             var summary = await this.storageProvider.GetErrorSummaryAsync();
             var byType = summary.Distribution.ToDictionary(b => b.ErrorType, b => b.Count, StringComparer.OrdinalIgnoreCase);
 
+            // 上面那组数只覆盖**落库**的记录。下载失败、解析失败这类终局失败根本不会落库，
+            // 所以反爬拦截真的发生了、页面上 antiBotErrors 也可能一直是 0。
+            // 这里把运行期死信账本单独一段列出来，不和历史计数相加：
+            // 两者口径不同（已落库记录 vs 本进程死信），混成一个数等于新的假数据。
+            var runtimeCounts = this.failureLedger?.GetCounts();
+            var runtime = runtimeCounts == null
+                ? null
+                : new
+                {
+                    Ledger = "runtime-deadletter",
+                    Since = this.failureLedger!.SinceUtc,
+                    Total = runtimeCounts.Values.Sum(),
+                    ShellOnly = GetCount(runtimeCounts, "ContentInsufficient"),
+                    Network = GetCount(runtimeCounts, "Network"),
+                    AntiBot = GetCount(runtimeCounts, "AntiBot"),
+                    Timeout = GetCount(runtimeCounts, "Timeout"),
+                    Http = GetCount(runtimeCounts, "Http"),
+                    Parse = GetCount(runtimeCounts, "Parse"),
+                    Unknown = GetCount(runtimeCounts, "Unknown"),
+                    Recent = this.failureLedger.GetRecent(10),
+                    Note = "本进程本轮进了死信的终局失败（不落库，故不在上面的历史计数里）",
+                };
+
             var errorStats = new
             {
                 TotalProcessed = summary.TotalProcessed,
@@ -1063,6 +1094,7 @@ public class MonitorController : ControllerBase
                 ParseErrors = GetCount(byType, "Parse"),
                 OtherErrors = GetCount(byType, "Unknown"),
                 ErrorRate = summary.ErrorRate,
+                Runtime = runtime,
                 Timestamp = DateTime.UtcNow,
             };
 
