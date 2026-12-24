@@ -231,7 +231,10 @@ public partial class CrawlerEngine
             // 下载失败的结果不该继续交给解析器：错误页会被当成正文入库
             if (!downloadResult.IsSuccess)
             {
-                var retryable = !HttpStatusPolicy.IsPermanentFailure(downloadResult.StatusCode);
+                // "没跟随重定向"是确定结果：同一个 302 重试三次还是同一个 302，
+                // 浏览器兜底也不会让它变成 200。按不可重试上报，别白打三倍流量。
+                var retryable = !HttpStatusPolicy.IsPermanentFailure(downloadResult.StatusCode)
+                    && !string.Equals(downloadResult.ErrorType, "Redirect", StringComparison.OrdinalIgnoreCase);
 
                 // 429 与反爬拦截不是"这一页运气不好"，而是整个域名在拒绝我们：
                 // 交给调度器做域名级退避，否则重试队列会继续按原速率铺满同一域名。

@@ -17,7 +17,7 @@ namespace CrawlerFramework.CrawlerDownloader.Headless;
 /// <para>之所以用装饰器而不是纯插件：引擎的插件链优先于默认下载器，若直接把浏览器下载器注册为插件，会变成"浏览器优先"，
 /// 与本意相反。把它注册为容器中的 IDownloader 即可得到 HTTP 优先的顺序。</para>
 /// </remarks>
-public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IRequestTimeoutSink
+public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink
 {
     /// <summary>
     /// 主下载器（直连）。
@@ -89,6 +89,30 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IReque
             if (this.fallback is IRequestTimeoutSink fallbackSink)
             {
                 fallbackSink.RequestTimeout = value;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether 本轮是否跟随重定向.
+    /// </summary>
+    /// <remarks>
+    /// 同 <see cref="RequestTimeout"/>：透传给被包装的下载器。跟随逻辑在下载器里，
+    /// 壳这一层不自己拼请求，所以只转发、不判断。
+    /// </remarks>
+    public bool FollowRedirects
+    {
+        get => this.primary is IFollowRedirectSink sink && sink.FollowRedirects;
+        set
+        {
+            if (this.primary is IFollowRedirectSink primarySink)
+            {
+                primarySink.FollowRedirects = value;
+            }
+
+            if (this.fallback is IFollowRedirectSink fallbackSink)
+            {
+                fallbackSink.FollowRedirects = value;
             }
         }
     }
@@ -204,6 +228,20 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IReque
 
         if (!HeadlessRenderPolicy.ShouldRender(httpResult, this.minVisibleTextLength))
         {
+            return httpResult;
+        }
+
+        // 重定向链被拒（followRedirects=false 的 3xx / 跳数超限 / 协议不允许 / https→http 降级）
+        // 是"这条链本身不该跟"，浏览器发同一个请求只会再撞一次同样的 3xx，还会把失败洗成一次成功抓取
+        if (httpResult != null
+            && !httpResult.IsSuccess
+            && string.Equals(httpResult.ErrorType, "Redirect", StringComparison.OrdinalIgnoreCase))
+        {
+            this.logger.LogWarning(
+                "Primary download rejected the redirect chain, skip headless fallback: {Url} ({Error})",
+                request.Url,
+                httpResult.ErrorMessage);
+
             return httpResult;
         }
 

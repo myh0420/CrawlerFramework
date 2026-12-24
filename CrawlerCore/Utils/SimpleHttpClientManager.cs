@@ -576,7 +576,9 @@ namespace CrawlerFramework.CrawlerCore.Utils
         /// <returns>新创建的 HttpClient 实例。</returns>
         private static HttpClient CreateNewClient()
         {
-            return new HttpClient
+            // 关掉 handler 的自动重定向：下载器要按请求体的 followRedirects 决定跟不跟，
+            // 还要自己数跳数、记跨主机、拒 https→http 降级；handler 先跟掉的话这些全成空话。
+            return new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
             {
                 Timeout = TimeSpan.FromSeconds(30),
                 DefaultRequestHeaders =

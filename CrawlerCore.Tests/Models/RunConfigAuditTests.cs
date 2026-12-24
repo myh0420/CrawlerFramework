@@ -77,6 +77,7 @@ public class RunConfigAuditTests
     [InlineData(nameof(CrawlConfiguration.BlockedPatterns))]
     [InlineData(nameof(CrawlConfiguration.TimeoutSeconds))]
     [InlineData(nameof(CrawlConfiguration.SeedUrls))]
+    [InlineData(nameof(CrawlConfiguration.FollowRedirects))]
     public void NewlyWiredFieldsAreMarkedApplied(string propertyName)
     {
         Assert.Contains(propertyName, RunConfigAudit.Applied);
@@ -87,7 +88,6 @@ public class RunConfigAuditTests
     /// 已知只认 appsettings 的字段不能悄悄变成"生效".
     /// </summary>
     [Theory]
-    [InlineData(nameof(CrawlConfiguration.FollowRedirects))]
     [InlineData(nameof(CrawlConfiguration.StorageType))]
     [InlineData(nameof(AdvancedCrawlConfiguration.IncludeRawData))]
     [InlineData(nameof(AdvancedCrawlConfiguration.EnableJavascript))]

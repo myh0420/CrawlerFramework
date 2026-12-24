@@ -847,14 +847,24 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         /// <summary>
         /// 创建使用代理的 HttpClientHandler
         /// </summary>
-        public HttpClientHandler CreateHttpClientHandler(ProxyServer proxy)
+        /// <summary>
+        /// 创建带指定代理的 HttpClientHandler.
+        /// </summary>
+        /// <param name="proxy">代理服务器；为 null 时走直连.</param>
+        /// <param name="allowAutoRedirect">
+        /// 是否由 handler 自动跟随重定向。默认 true（robots.txt 抓取、代理健康探测都靠它）；
+        /// 抓页面的下载器传 false，改由 <see cref="AdvancedDownloader"/> 自己跟，
+        /// 否则"本轮不跟随重定向"这个配置在 handler 这层就被无视了。
+        /// </param>
+        /// <returns>Handler.</returns>
+        public HttpClientHandler CreateHttpClientHandler(ProxyServer proxy, bool allowAutoRedirect = true)
         {
             var handler = new HttpClientHandler
             {
                 UseProxy = proxy != null,
                 Proxy = proxy?.ToWebProxy(),
                 UseCookies = false,
-                AllowAutoRedirect = true,
+                AllowAutoRedirect = allowAutoRedirect,
                 MaxAutomaticRedirections = 5
             };
 

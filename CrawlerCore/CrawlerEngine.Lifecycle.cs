@@ -91,6 +91,18 @@ public partial class CrawlerEngine
                 timeoutSeconds);
         }
 
+        // 请求体里的 followRedirects 以前没有任何消费点：AllowAutoRedirect 写死在 handler 上，
+        // 写 false 也照样自动跟。现在跟随由下载器自己做，开关才真的能关。
+        if (this.downloader is IFollowRedirectSink redirectSink)
+        {
+            redirectSink.FollowRedirects = config.FollowRedirects;
+            this.logger.LogInformation(
+                "本轮重定向跟随：{State}",
+                config.FollowRedirects
+                    ? "跟随（最多 5 跳；跨主机记日志；拒绝 https→http 降级）"
+                    : "不跟随（遇到 3xx 直接按确定失败记录，附 Location，不重试）");
+        }
+
         // 使用配置中的并发任务数，或默认值
         int workerCount = config.MaxConcurrentTasks > 0 ? config.MaxConcurrentTasks : 5;
         await this.StartAsync(workerCount, jobId);

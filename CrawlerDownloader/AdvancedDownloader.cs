@@ -36,7 +36,7 @@ namespace CrawlerFramework.CrawlerDownloader
     /// <summary>
     /// 高级下载器，用于异步下载URL内容.
     /// </summary>
-    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink, IRequestTimeoutSink
+    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink
     {
         /// <summary>
         /// 初始化AdvancedDownloader类的新实例.
@@ -125,6 +125,16 @@ namespace CrawlerFramework.CrawlerDownloader
         /// 单次请求的响应头等待预算；0 表示不额外设限（只靠客户端自身的 timeout）.
         /// </summary>
         private TimeSpan requestTimeout = TimeSpan.Zero;
+
+        /// <summary>
+        /// 手动跟随重定向的最大跳数（与原 handler 的 MaxAutomaticRedirections 对齐）.
+        /// </summary>
+        private const int MaxManualRedirects = 5;
+
+        /// <summary>
+        /// 本轮是否跟随重定向；默认跟随，对齐旧的 handler 自动跟随行为.
+        /// </summary>
+        private volatile bool followRedirects = true;
 
         /// <summary>
         /// 代理客户端缓存，按代理地址组织，带活跃计数与最近使用时间.
@@ -297,6 +307,25 @@ namespace CrawlerFramework.CrawlerDownloader
                     this.Timeout = normalized;
                 }
             }
+        }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether 本轮是否跟随 3xx 重定向（默认跟随）.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// 为 false 时不在下载器里跟随，3xx 原样返回给调用方，由 <c>DownloadInternalAsync</c>
+        /// 记成 <c>ErrorType=Redirect</c> 的确定失败（附 Location），不参与重试。
+        /// </para>
+        /// <para>
+        /// 默认 true 是为了对齐旧行为（handler 的 <c>AllowAutoRedirect</c>）。区别在于现在是自己跟：
+        /// 跳数有上限、每一跳都重新解析相对地址、跨主机会留日志、https→http 降级直接拒绝。
+        /// </para>
+        /// </remarks>
+        public bool FollowRedirects
+        {
+            get => this.followRedirects;
+            set => this.followRedirects = value;
         }
 
         /// <summary>
@@ -583,7 +612,9 @@ namespace CrawlerFramework.CrawlerDownloader
         {
             var entry = this.proxyClientCache.GetOrAdd(proxy.Address, address =>
             {
-                var handler = this.proxyManager!.CreateHttpClientHandler(proxy);
+                // allowAutoRedirect 必须关掉：跟随是下载器自己做（跳数上限 / 跨主机日志 / 拒绝 https→http 降级），
+                // 交给 handler 自动跟的话，请求体里的 followRedirects 在代理这条路上等于没配
+                var handler = this.proxyManager!.CreateHttpClientHandler(proxy, allowAutoRedirect: false);
 
                 // disposeHandler 置 false：handler 由缓存项统一释放，避免 HttpClient 提前把共享 handler 干掉
                 var client = new HttpClient(handler, disposeHandler: false)
@@ -805,6 +836,20 @@ namespace CrawlerFramework.CrawlerDownloader
                     }
                     else
                     {
+                        // 3xx 且本轮关闭了跟随 = 确定失败：同一个 302 重试三次还是 302，
+                        // 而且这里有 ErrorType=Redirect 这个更准的判据（302 不在 PermanentFailureStatusCodes 里）
+                        if (string.Equals(result.ErrorType, "Redirect", StringComparison.OrdinalIgnoreCase))
+                        {
+                            this.logger.LogWarning(
+                                "Redirect not followed for {Url} (HTTP {Status}), skip remaining retries (attempt {Attempt})",
+                                request.Url,
+                                result.StatusCode,
+                                retryCount + 1);
+
+                            this.metrics?.RecordUrlFailed(new Uri(request.Url).Host, "http_redirect");
+                            return result;
+                        }
+
                         // 429 是域名级限流，不是这一页的问题：下载器内部循环重试等于继续顶着限流打，
                         // 直接带着 429 交给引擎，由调度器对该域名整体退避后再来。
                         // 4xx 中的确定性失败（404/410 等）重试不会改变结果，直接返回省掉两轮空转
@@ -828,6 +873,16 @@ namespace CrawlerFramework.CrawlerDownloader
                 {
                     lastException = ex;
                     this.logger.LogError(ex, "Download failed for {Url} (attempt {Attempt})", request.Url, retryCount + 1);
+
+                    // 重定向链不成立属于确定失败：同一个 302 循环再打一次还是循环，白烧十几请求
+                    if (ex is RedirectChainException)
+                    {
+                        this.logger.LogWarning(
+                            "Redirect chain rejected for {Url}, skip remaining retries: {Reason}",
+                            request.Url,
+                            ex.Message);
+                        break;
+                    }
 
                     // 检查是否可以自动恢复
                     if (this.errorHandlingService != null && this.errorHandlingService.CanAutoRecover(ex))
@@ -995,6 +1050,18 @@ namespace CrawlerFramework.CrawlerDownloader
                 failure.ErrorType = "Timeout";
             }
 
+            // 重定向链被拒同样是确定失败：带上 ErrorType 让引擎不打重试队列，也让浏览器兜底跳过；
+            // 状态码取真实那一跳（错误处理服务会给 CrawlerException 默认填 500，等于把 302 说成服务端崩了）
+            if (!failure.IsSuccess
+                && lastException is RedirectChainException redirectFailure)
+            {
+                failure.ErrorType = "Redirect";
+                if (redirectFailure.StatusCode is int redirectStatus)
+                {
+                    failure.StatusCode = redirectStatus;
+                }
+            }
+
             return failure;
         }
 
@@ -1019,8 +1086,9 @@ namespace CrawlerFramework.CrawlerDownloader
 
             var stopwatch = System.Diagnostics.Stopwatch.StartNew();
             ProxyServer? currentProxy = null;
-            HttpRequestMessage? requestMessage = null;
             HttpResponseMessage? response = null;
+            int redirectHops = 0;
+            string finalUrl = request.Url;
 
             // 创建OpenTelemetry追踪
             var tracer = TracerProvider.Default.GetTracer("CrawlerDownloader");
@@ -1079,7 +1147,6 @@ namespace CrawlerFramework.CrawlerDownloader
                 }
             }
 
-            requestMessage = this.CreateHttpRequestMessage(request);
             HttpClient? httpClient = null;
 
             try
@@ -1093,7 +1160,15 @@ namespace CrawlerFramework.CrawlerDownloader
 
                     try
                     {
-                        response = await this.SendWithTimeoutAsync(httpClient, requestMessage, request.Url, cancellationToken);
+                        var sent = await this.SendFollowingRedirectsAsync(httpClient, request, cancellationToken);
+                        response = sent.Response;
+                        redirectHops = sent.Hops;
+                        finalUrl = sent.FinalUrl;
+                    }
+                    catch (RedirectChainException)
+                    {
+                        // 链本身不成立（跳数超限 / 协议不允许 / 降级）：这不是代理的错，也不必包一层
+                        throw;
                     }
                     catch (Exception ex)
                     {
@@ -1112,12 +1187,53 @@ namespace CrawlerFramework.CrawlerDownloader
                     using var managedClient = await this.httpClientManager.GetClientAsync();
                     try
                     {
-                        response = await this.SendWithTimeoutAsync(managedClient.Client, requestMessage, request.Url, cancellationToken);
+                        var sent = await this.SendFollowingRedirectsAsync(managedClient.Client, request, cancellationToken);
+                        response = sent.Response;
+                        redirectHops = sent.Hops;
+                        finalUrl = sent.FinalUrl;
+                    }
+                    catch (RedirectChainException)
+                    {
+                        // 保留异常类型：调用方靠它判断"重试也不会变"
+                        throw;
                     }
                     catch (Exception ex)
                     {
                         throw new DownloadException(request.Url, ex.Message, null, ex);
                     }
+                }
+
+                // 走到这里还是 3xx，只有一个原因：本轮把跟随关了（跟随开启时要么跟到终点，要么在链上抛错）。
+                // 这种情况必须作为"确定失败"上报：重试同一个 302 结果不会变，浏览器兜底也没有意义。
+                if (IsRedirectStatus(response.StatusCode))
+                {
+                    var location = response.Headers.Location?.ToString() ?? string.Empty;
+                    this.logger.LogWarning(
+                        "未跟随重定向（followRedirects=false）：{Url} 返回 {Status} → {Location}",
+                        request.Url,
+                        (int)response.StatusCode,
+                        location.Length > 0 ? location : "(缺少 Location)");
+
+                    if (currentProxy != null)
+                    {
+                        this.proxyManager?.RecordSuccess(currentProxy, stopwatch.Elapsed.TotalMilliseconds);
+                    }
+
+                    return new DownloadResult
+                    {
+                        Url = request.Url,
+                        StatusCode = (int)response.StatusCode,
+                        IsSuccess = false,
+                        ErrorType = "Redirect",
+                        ErrorMessage = location.Length > 0
+                            ? $"未跟随重定向：HTTP {(int)response.StatusCode} → {location}（followRedirects=false）"
+                            : $"未跟随重定向：HTTP {(int)response.StatusCode} 且响应缺少 Location（followRedirects=false）",
+                        Content = string.Empty,
+                        RawData = [],
+                        ContentLength = 0,
+                        DownloadTimeMs = stopwatch.ElapsedMilliseconds,
+                        Headers = CollectResponseHeaders(response),
+                    };
                 }
 
                 // 304 必须先接住：HttpResponseMessage.IsSuccessStatusCode 对 304 返回 false（它属于 3xx），
@@ -1194,10 +1310,14 @@ namespace CrawlerFramework.CrawlerDownloader
             }
             finally
             {
-                requestMessage?.Dispose();
                 response?.Dispose();
                 stopwatch.Stop();
                 span.SetAttribute("duration_ms", stopwatch.Elapsed.TotalMilliseconds);
+                span.SetAttribute("redirect.hops", redirectHops);
+                if (!string.Equals(finalUrl, request.Url, StringComparison.Ordinal))
+                {
+                    span.SetAttribute("redirect.final_url", finalUrl);
+                }
             }
         }
 
@@ -1211,14 +1331,23 @@ namespace CrawlerFramework.CrawlerDownloader
         /// 此方法用于创建HttpRequestMessage，设置方法、URL、User-Agent和Referrer等头信息。.
         /// </remarks>
         private HttpRequestMessage CreateHttpRequestMessage(CrawlRequest request)
+            => this.CreateHttpRequestMessage(request, request.Url, isFirstHop: true, method: request.Method == CrawlMethod.GET ? HttpMethod.Get : HttpMethod.Post);
+
+        /// <summary>
+        /// 创建某一跳的 HttpRequestMessage.
+        /// </summary>
+        /// <param name="request">原始爬取请求（提供头、Referrer、续传信息）.</param>
+        /// <param name="url">这一跳的实际地址；重定向后与 <see cref="CrawlRequest.Url"/> 不同.</param>
+        /// <param name="isFirstHop">是否首跳；续传票只在首跳生效（换了资源就不能接着上次的字节拼）.</param>
+        /// <param name="method">这一跳的方法；303 之类的语义转换由调用方决定.</param>
+        /// <returns>新的请求消息.</returns>
+        private HttpRequestMessage CreateHttpRequestMessage(CrawlRequest request, string url, bool isFirstHop, HttpMethod method)
         {
-            var message = new HttpRequestMessage(
-                request.Method == CrawlMethod.GET ? HttpMethod.Get : HttpMethod.Post,
-                request.Url);
+            var message = new HttpRequestMessage(method, url);
 
             // 断点续传：上次没下完的二进制文件，这次带 Range + If-Range 从断点继续。
             // If-Range 保证服务端文件变了就回 200 整体重下，不会把两个版本拼在一起。
-            if (request.Method == CrawlMethod.GET)
+            if (method == HttpMethod.Get && isFirstHop)
             {
                 var ticket = this.blobStore.TryGetResumeTicket(request.Url);
                 if (ticket != null)
@@ -1232,7 +1361,7 @@ namespace CrawlerFramework.CrawlerDownloader
 
                     this.logger.LogDebug(
                         "Resuming {Url} from offset {Offset} (validator: {Validator})",
-                        request.Url,
+                        url,
                         ticket.Offset,
                         validator ?? "none");
                 }
@@ -1241,7 +1370,7 @@ namespace CrawlerFramework.CrawlerDownloader
             // 如果启用了反爬规避服务，使用它来配置请求
             if (this.antiBotEvasionService != null)
             {
-                this.antiBotEvasionService.ConfigureRequest(message, request.Url);
+                this.antiBotEvasionService.ConfigureRequest(message, url);
             }
             else
             {
@@ -1652,43 +1781,235 @@ namespace CrawlerFramework.CrawlerDownloader
         }
 
         /// <summary>
-        /// 带"响应头等待预算"的发送：只有本轮配置了预算才生效，其余情况与直接 SendAsync 等价.
+        /// 判断状态码是否属于"需要跟随"的重定向.
+        /// </summary>
+        /// <param name="statusCode">HTTP 状态码.</param>
+        /// <returns>true 表示 301/302/303/307/308.</returns>
+        private static bool IsRedirectStatus(HttpStatusCode statusCode) =>
+            statusCode is HttpStatusCode.MovedPermanently
+                or HttpStatusCode.Found
+                or HttpStatusCode.SeeOther
+                or HttpStatusCode.TemporaryRedirect
+                or HttpStatusCode.PermanentRedirect;
+
+        /// <summary>
+        /// 计算下一跳该用的方法.
+        /// </summary>
+        /// <param name="method">当前跳的方法.</param>
+        /// <param name="statusCode">当前跳的状态码.</param>
+        /// <returns>下一跳的方法.</returns>
+        /// <remarks>
+        /// 301/302 的"POST 改 GET"是浏览器的既成事实（RFC 允许但历史上都这么干），303 是规范要求；
+        /// 307/308 明确要求保持方法，所以只在 301/302/303 上降级。
+        /// </remarks>
+        private static HttpMethod MethodAfterRedirect(HttpMethod method, HttpStatusCode statusCode)
+        {
+            if (method != HttpMethod.Post)
+            {
+                return method;
+            }
+
+            return statusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Found or HttpStatusCode.SeeOther
+                ? HttpMethod.Get
+                : method;
+        }
+
+        /// <summary>
+        /// 发送请求并在下载器内部跟随 3xx（跳数上限 <see cref="MaxManualRedirects"/>）.
         /// </summary>
         /// <param name="client">HttpClient.</param>
-        /// <param name="requestMessage">请求消息.</param>
-        /// <param name="url">URL，仅用于错误信息.</param>
-        /// <param name="cancellationToken">外部取消令牌.</param>
-        /// <returns>响应.</returns>
+        /// <param name="request">原始爬取请求.</param>
+        /// <param name="cancellationToken">调用方取消令牌.</param>
+        /// <param name="redirectHops">实际跟随的跳数.</param>
+        /// <param name="finalUrl">最后一跳的地址（未跟随则等于原地址）.</param>
+        /// <returns>最后一跳的响应；跟随关闭时返回首个 3xx 响应.</returns>
         /// <remarks>
-        /// 必须区分"预算到点"和"外部取消"：两者都抛 <see cref="OperationCanceledException"/>，
-        /// 混在一起会让用户主动停止爬虫被记成一条超时错误，统计就脏了。
+        /// <para>
+        /// 以前这里靠 <c>HttpClientHandler.AllowAutoRedirect</c>：跳数不可见、不记日志、相对地址由框架解析，
+        /// 请求体里的 <c>followRedirects</c> 更是没有任何消费点。改成自己跟之后，
+        /// 跳数、每一跳的主机变化、以及"https 被降级成 http"都能看见并拦住。
+        /// </para>
+        /// <para>
+        /// 预算是**整条链**的：<see cref="RequestTimeout"/> 只建一个 deadline，
+        /// 否则"2 秒超时"会被 N 跳放大成 N×2 秒。
+        /// </para>
         /// </remarks>
-        private async Task<HttpResponseMessage> SendWithTimeoutAsync(
+        private async Task<RedirectSendResult> SendFollowingRedirectsAsync(
             HttpClient client,
-            HttpRequestMessage requestMessage,
-            string url,
+            CrawlRequest request,
             CancellationToken cancellationToken)
         {
+            int redirectHops = 0;
+            var finalUrl = request.Url;
+
             var budget = this.requestTimeout;
-            if (budget <= TimeSpan.Zero)
+            using var deadline = budget > TimeSpan.Zero
+                ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+                : null;
+            deadline?.CancelAfter(budget);
+            var token = deadline?.Token ?? cancellationToken;
+
+            var currentUrl = request.Url;
+            var method = request.Method == CrawlMethod.GET ? HttpMethod.Get : HttpMethod.Post;
+
+            while (true)
             {
-                return await client.SendAsync(requestMessage, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+                HttpResponseMessage response;
+                using (var message = this.CreateHttpRequestMessage(request, currentUrl, isFirstHop: redirectHops == 0, method))
+                {
+                    try
+                    {
+                        response = await client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && budget > TimeSpan.Zero)
+                    {
+                        throw new DownloadException(
+                            currentUrl,
+                            $"请求超时：{budget.TotalSeconds:0.##}s 内没有收到响应头（本轮 timeoutSeconds；"
+                            + "客户端自身的 timeout 仍会兜底，两者先到点的生效）");
+                    }
+                }
+
+                if (!this.followRedirects || !IsRedirectStatus(response.StatusCode))
+                {
+                    return new RedirectSendResult(response, redirectHops, finalUrl);
+                }
+
+                if (redirectHops >= MaxManualRedirects)
+                {
+                    var loopStatus = (int)response.StatusCode;
+                    response.Dispose();
+                    throw new RedirectChainException(
+                        currentUrl,
+                        $"重定向次数超过 {MaxManualRedirects} 次（本次链：{DescribeChain(request.Url, currentUrl, redirectHops)}）；"
+                        + "疑似重定向环，放任下去只会把同一份流量打满一轮又一轮",
+                        loopStatus);
+                }
+
+                var location = response.Headers.Location;
+                if (location == null)
+                {
+                    var statusWithoutLocation = (int)response.StatusCode;
+                    response.Dispose();
+                    throw new RedirectChainException(
+                        currentUrl,
+                        $"HTTP {statusWithoutLocation} 重定向但响应缺少 Location，无法继续",
+                        statusWithoutLocation);
+                }
+
+                Uri next;
+                try
+                {
+                    // 相对 Location 必须按"当前这一跳"的地址解析，不是按最初的 request.Url：
+                    // A → B → "../c" 里那个相对路径是相对 B 的
+                    var baseUri = new Uri(currentUrl, UriKind.Absolute);
+                    next = location.IsAbsoluteUri ? location : new Uri(baseUri, location);
+                }
+                catch (UriFormatException ex)
+                {
+                    response.Dispose();
+                    throw new RedirectChainException(currentUrl, $"重定向 Location 无法解析：{location}（{ex.Message}）", null, ex);
+                }
+
+                // 只允许 http/https：file:// 之类一旦被跟进来，等于把本地文件读进抓取结果
+                if (next.Scheme != Uri.UriSchemeHttp && next.Scheme != Uri.UriSchemeHttps)
+                {
+                    var schemeStatus = (int)response.StatusCode;
+                    response.Dispose();
+                    throw new RedirectChainException(
+                        currentUrl,
+                        $"重定向目标协议不被允许：{next.Scheme}://（只允许 http/https）→ {next}",
+                        schemeStatus);
+                }
+
+                // https → http 是明文降级：内容可能在链路上被改写，抓到的正文不能当可信原件
+                if (IsHttpsToHttpDowngrade(currentUrl, next.AbsoluteUri))
+                {
+                    var downgradeStatus = (int)response.StatusCode;
+                    response.Dispose();
+                    throw new RedirectChainException(
+                        currentUrl,
+                        $"拒绝重定向降级：https → http（{currentUrl} → {next}）。要放行请直接用 http 起始地址",
+                        downgradeStatus);
+                }
+
+                var statusCode = (int)response.StatusCode;
+                var nextMethod = MethodAfterRedirect(method, response.StatusCode);
+
+                if (!string.Equals(new Uri(currentUrl).Host, next.Host, StringComparison.OrdinalIgnoreCase))
+                {
+                    // 跨主机重定向意味着"这次抓取实际落在了另一个站上"：记下来，别让 /urls 里只看到起始地址
+                    this.logger.LogInformation(
+                        "重定向跨主机：{FromHost} → {ToHost}（第 {Hop} 跳，{Status}）",
+                        new Uri(currentUrl).Host,
+                        next.Host,
+                        redirectHops + 1,
+                        statusCode);
+                }
+                else
+                {
+                    this.logger.LogDebug(
+                        "重定向跟随：{From} → {To}（第 {Hop} 跳，{Status}）",
+                        currentUrl,
+                        next,
+                        redirectHops + 1,
+                        statusCode);
+                }
+
+                if (nextMethod != method)
+                {
+                    this.logger.LogInformation(
+                        "重定向改变方法：{From} → {To}（HTTP {Status}）",
+                        method,
+                        nextMethod,
+                        statusCode);
+                    method = nextMethod;
+                }
+
+                response.Dispose();
+                redirectHops++;
+                currentUrl = next.AbsoluteUri;
+                finalUrl = currentUrl;
+            }
+        }
+
+        /// <summary>
+        /// 把重定向链描述成一段可读文本，用于失败信息.
+        /// </summary>
+        /// <param name="startUrl">起始地址.</param>
+        /// <param name="lastUrl">最后一跳地址.</param>
+        /// <param name="hops">已跟随跳数.</param>
+        /// <returns>链描述.</returns>
+        private static string DescribeChain(string startUrl, string lastUrl, int hops)
+        {
+            if (hops == 0)
+            {
+                return startUrl;
             }
 
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(budget);
+            return hops == 1 ? $"{startUrl} → {lastUrl}" : $"{startUrl} → …（{hops} 跳）→ {lastUrl}";
+        }
 
-            try
+        /// <summary>
+        /// 判断这次重定向是不是 https → http 的明文降级.
+        /// </summary>
+        /// <param name="fromUrl">当前这一跳的地址.</param>
+        /// <param name="toUrl">重定向目标地址.</param>
+        /// <returns>true 表示是降级.</returns>
+        /// <remarks>
+        /// 单独抽出来是为了能直接钉住判据：真实 https 站点的降级重定向在本地假站上造不出来
+        /// （起 TLS 服务要证书，而下载器的 handler 不接外部信任链）。
+        /// </remarks>
+        internal static bool IsHttpsToHttpDowngrade(string fromUrl, string toUrl)
+        {
+            if (!Uri.TryCreate(fromUrl, UriKind.Absolute, out var from)
+                || !Uri.TryCreate(toUrl, UriKind.Absolute, out var to))
             {
-                return await client.SendAsync(requestMessage, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
+                return false;
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                throw new DownloadException(
-                    url,
-                    $"请求超时：{budget.TotalSeconds:0.##}s 内没有收到响应头（本轮 timeoutSeconds；"
-                    + "客户端自身的 timeout 仍会兜底，两者先到点的生效）");
-            }
+
+            return string.Equals(from.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(to.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -1863,6 +2184,18 @@ namespace CrawlerFramework.CrawlerDownloader
 
             return Encoding.UTF8;
         }
+
+        /// <summary>
+        /// 跟随重定向之后的结果：最终响应 + 跳数 + 最后一跳地址.
+        /// </summary>
+        /// <remarks>
+        /// 异步方法不能带 <c>out</c> 参数，所以用一个小结构把这三个值一起带回；
+        /// 跳数与最终地址要进日志和 OpenTelemetry，光返回 <see cref="HttpResponseMessage"/> 就丢了。
+        /// </remarks>
+        /// <param name="Response">最终响应（跟随关闭时是首个 3xx）.</param>
+        /// <param name="Hops">实际跟随的跳数.</param>
+        /// <param name="FinalUrl">最后一跳的地址.</param>
+        private readonly record struct RedirectSendResult(HttpResponseMessage Response, int Hops, string FinalUrl);
 
         /// <summary>
         /// 单个代理的 HttpClient 缓存项，记录活跃使用数便于淘汰时跳过正在用的连接.
