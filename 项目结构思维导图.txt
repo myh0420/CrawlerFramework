@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 732 个测试
+    ├── CrawlerCore.Tests                     # 741 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -885,3 +885,16 @@ CrawlerMonitor
    - 抖动来源: 门控被挡下后按 `DomainGateRequeueMilliseconds`(200ms) 重排队 → 间隔是"不早于"语义，不是精确节拍（不改成精确等待是因为会让 worker 占着线程睡）
    - 边界: 想临时跑快只能改 appsettings 或减并发，不能靠 body 调小；`Crawl-delay` 的取大与计时口径不变；请求体仍有 14 个字段只认 appsettings（下一批：`timeoutSeconds` / `followRedirects` / `seedUrls`）
    - 计数: 单测 725 → 732（+7：门控真被拖慢 / 只收紧 2 组 / 钳位 3 组 / 调度器转发 / 引擎下发断言）
+60. **`timeoutSeconds` / `seedUrls` 接线（顺带挖出 Headless 装饰器只透传了 robots）**
+   - 缺陷一: `timeoutSeconds` 真正生效的是 DI 建 `HttpClient` 时读的 appsettings 值（`CrawlerServiceCollectionExtensions.cs:397`）；`HttpClient.Timeout` 发出首个请求后不可再改，请求体这个字段等于摆设；`AdvancedDownloader.Timeout`（正文单次读空闲上限，默认 30s）从未从配置赋过值
+   - 缺陷二: `seedUrls` 全仓库无人读 → 只调 `control/start` 的调用方拿到"启动成功、零页被抓"
+   - 修法（超时）: 新增 `IRequestTimeoutSink`；`AdvancedDownloader.RequestTimeout`（`<=0` → Zero 不设预算，否则钳 [1s,300s] 并同步 `Timeout`）；`SendWithTimeoutAsync` 用 linked CTS + `CancelAfter`，`catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)` → `DownloadException`「请求超时：{X}s 内没有收到响应头」；引擎 `StartAsync(config)` 下发 `Math.Clamp(config.TimeoutSeconds>0?:30,1,300)`
+   - 修法（种子）: `StartAsync(workerCount, jobId)` **之后**读 `config.SeedUrls` → 日志「本轮随启动入队 N 条种子 URL」+ `AddSeedUrlsAsync`
+   - 关键坑: 注入到 `IDownloader` 上的是 `HeadlessFallbackDownloader` 装饰器（只实现 `IRobotsPolicySink` 并透传），第一版下发在壳上就 `is` false → 构建 0 error、单测全绿、日志也打了，E2E 里 `/slow` 仍然等满 5 秒；用 `TEMP-PROBE downloader={Type} robots={} timeout={}` 一次跑定位（`robots=True timeout=False`），确认后删探针
+   - 补法: 装饰器实现 `IRequestTimeoutSink` 并向 `primary`/`fallback` 双向转发；新增 `IsRequestTimeoutResult`（`ErrorType=="Timeout"` 或文案命中「请求超时」）**跳过浏览器兜底**（`ShouldRender` 对 `!IsSuccess` 一律 true，不拦会把 2s 变成 2s+一次渲染）；最终失败结果打 `ErrorType="Timeout"`
+   - 实测（假站 3 快页 + `/slow` 睡 5 秒；body `timeoutSeconds=2` + `seedUrls` 3 条、不调 add-seeds；appsettings `requestDelay` 压 0）:
+     修前: 种子页 0 条（totalProcessed=0）；`/slow` `END after=5.02s`、totalProcessed 0→1、无超时日志
+     修后: 种子页 3 条（totalProcessed=3）；`/slow` `CLIENT-GONE after=2.01s`、客户端 2.32s 打出「请求超时」、慢页未入库；configAudit 12/18 → 14/16
+   - 未做: `followRedirects` 仍只认 appsettings（`AllowAutoRedirect` 写死，要自实现跳转链）；`/errors/statistics` 的 `timeoutErrors` 仍为 0（取自存储层落库记录，下载阶段超时不入库；**未伪造计数**，试过没人消费的 `RecordError("Timeout")` 后撤掉）；超时仍可重试且重试重新计预算
+   - 边界: 请求体只能让请求更早放弃，不能放大超过 appsettings 的 `HttpClient.Timeout`；`AdvancedDownloader.Timeout` 语义被改成"与预算同值"，正文慢流的站会更早失败；Moq 验属性转发必须 `SetupAllProperties()`，否则回读恒为 `00:00:00`
+   - 计数: 单测 737 → 741（+4：壳透传 1 / 超时跳过兜底理论 2 / 非超时失败仍兜底 1）

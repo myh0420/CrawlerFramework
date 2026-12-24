@@ -1634,6 +1634,39 @@ URL 过滤规则已按本轮配置重置：白名单 1 个域名，黑名单 0 �
 > **边界**：① 均值 853ms 比 800ms 高约 50ms，原因是门控被挡下后按 200ms 粒度重排队（`DomainGateRequeueMilliseconds`），间隔本身带 ±0.2s 抖动，`min 0.618 / max 0.99` 就是它；② 想临时跑快只能改 `appsettings.json` 或减并发，不能用 body 把 `requestDelay` 写小；③ 站点声明 `Crawl-delay` 时的"取大"逻辑与计时口径不变；④ 请求体里仍有 14 个字段只认 `appsettings.json`，其中 `timeoutSeconds` / `followRedirects` / `seedUrls` 最值得下一步接线。
 
 
+
+### 7.18 `timeoutSeconds` 与 `seedUrls` 接线：一个被 `HttpClient` 锁死，一个根本没人读
+
+这两个字段的毛病不一样：`timeoutSeconds` **有代码在读**（DI 建 `HttpClient` 时用的是 `appsettings.json` 的值），所以"我配了、看起来也对"；`seedUrls` 则是**全仓库无人读**，只调 `control/start` 的调用方会拿到"启动成功、零页被抓"。
+
+| 字段 | 以前 | 现在 |
+| --- | --- | --- |
+| `timeoutSeconds` | 只认 `appsettings.json`；请求体写了等于没写（`HttpClient.Timeout` 发出首个请求后不可改） | 每轮下发到下载器：**等响应头超过预算就放弃**，客户端自身的 timeout 仍兜底，两者先到点的生效 |
+| `seedUrls` | 无人读；必须再调一次 `control/add-seeds` | `control/start` 成功后自动入队，日志写明"本轮随启动入队 N 条" |
+| `followRedirects` | 无运行时消费点（`AllowAutoRedirect` 写死为 true） | **仍未接线**（要自己实现跳转链跟随与上限），继续只认 `appsettings.json` |
+
+```powershell
+# 一条请求就能起跑：种子随启动入队，不用再补 add-seeds
+$body = '{"maxConcurrentTasks":2,"timeoutSeconds":5,"seedUrls":["https://a.example/","https://a.example/p2"]}'
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:5000/api/Monitor/control/start -Body $body -ContentType 'application/json'
+```
+
+失败时日志与返回结果都带明确标记（不再让调用方从中文文案里猜）：
+
+```
+本轮请求超时：2s（响应头等待与正文单次读的上限；客户端自身 timeout 仍兜底，先到点的生效）
+请求超时：2s 内没有收到响应头（本轮 timeoutSeconds；客户端自身的 timeout 仍会兜底，两者先到点的生效）
+```
+
+**实测**（假站：3 个快页 + 1 个睡 5 秒才给响应头的 `/slow`；body `timeoutSeconds=2`、`seedUrls` 3 条、**不调** `add-seeds`；`appsettings` 的 `requestDelay` 压 0）
+
+| 二进制 | 阶段一：只调 start，收到种子页 | 阶段二：`add-seeds` 送 `/slow` | 客户端日志 |
+| --- | --- | --- | --- |
+| 修前 | **0 条**（`totalProcessed=0`） | `END after=5.02s`，等满 5 秒，`totalProcessed` 0→1 | 无"超时"字样 |
+| 修后 | **3 条**（`totalProcessed=3`） | **`CLIENT-GONE after=2.01s`**（站点侧探测到对端关闭），慢页未入库 | 2.32 s 处出现"请求超时" |
+
+> **边界**：① 超时仍算"可重试"失败，重试会**重新计一轮预算**，本次观察窗口内只看到 1 次请求，多轮总耗时未实测；② `AdvancedDownloader.Timeout`（正文单次读空闲上限）现在与预算同值，"响应头快、正文慢慢流"的站会更早失败；③ 请求体只能让请求**更早**放弃，不能放大到超过 `appsettings.json` 的 `HttpClient.Timeout`；④ `seedUrls` 是"随启动入队"，`maxPages`、白名单、去重规则照常生效；⑤ `/errors/statistics` 的 `timeoutErrors` 仍为 0——它取存储层落库记录，下载阶段超时根本不入库，这一项没修也不会为了好看去伪造。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
