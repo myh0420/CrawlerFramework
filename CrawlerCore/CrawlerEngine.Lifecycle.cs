@@ -196,6 +196,23 @@ public partial class CrawlerEngine
             }
         }
 
+        // retryPolicy 以前只有 MaxRetries 有消费者，而它读的是 DI 时那份 config：
+        // 请求体写"这一轮只打一次"完全无效。另外四个子字段（InitialDelay / BackoffMultiplier /
+        // MaxDelay / RetryableStatusCodes）在下载器里没有消费者（延迟由 AdaptiveRetryStrategy 算、
+        // 状态码由 HttpStatusPolicy 判），所以只接 maxRetries，其余归入 partiallyApplied
+        if (this.downloader is IRetryPolicySink retrySink)
+        {
+            var requested = config.RetryPolicy?.MaxRetries;
+            retrySink.ApplyRetryPolicy(new RunRetryOptions(requested));
+
+            if (requested is int maxRetries)
+            {
+                this.logger.LogInformation(
+                    "本轮重试次数：{Count}（请求体 retryPolicy.maxRetries；初始延迟/退避乘数/最大延迟/可重试状态码本轮不认请求体）",
+                    maxRetries);
+            }
+        }
+
         // 使用配置中的并发任务数，或默认值
         int workerCount = config.MaxConcurrentTasks > 0 ? config.MaxConcurrentTasks : 5;
         await this.StartAsync(workerCount, jobId);

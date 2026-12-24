@@ -36,7 +36,7 @@ namespace CrawlerFramework.CrawlerDownloader
     /// <summary>
     /// 高级下载器，用于异步下载URL内容.
     /// </summary>
-    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IDownloadPolicySink
+    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IDownloadPolicySink, IRetryPolicySink
     {
         /// <summary>
         /// 初始化AdvancedDownloader类的新实例.
@@ -361,6 +361,22 @@ namespace CrawlerFramework.CrawlerDownloader
         public bool EnableCompression { get; set; } = true;
 
         /// <summary>
+        /// Gets or sets 本轮有效的最大重试次数；<c>null</c> 表示用构造配置里的值.
+        /// </summary>
+        /// <remarks>
+        /// 重试循环读的是 <c>this.config.RetryPolicy.MaxRetries</c>，而 <c>this.config</c> 是 DI 启动时
+        /// 那份配置：请求体换来的值不经过这里就永远不影响循环。存成可空字段而不是直接改
+        /// <c>this.config</c>，是为了让"请求体没表态"与"明确写 0"保持可区分，也让同一实例
+        /// 在下一轮 start 时能干净地回落到配置值。
+        /// </remarks>
+        private int? runMaxRetries;
+
+        /// <summary>
+        /// Gets 本轮已落地的重试次数（仅测试读取；null 表示沿用配置）.
+        /// </summary>
+        internal int? RunMaxRetriesForTest => this.runMaxRetries;
+
+        /// <summary>
         /// Gets or sets 单个文件落盘的大小上限（默认 64MB）。超过即按 413 确定性失败，不重试、不留分片.
         /// </summary>
         /// <remarks>
@@ -520,6 +536,42 @@ namespace CrawlerFramework.CrawlerDownloader
             {
                 this.logger.LogDebug("请求体没有 enableCompression，沿用当前值：{Value}", this.EnableCompression);
             }
+        }
+
+        /// <summary>
+        /// 应用本轮重试设置.
+        /// </summary>
+        /// <param name="options">本轮设置.</param>
+        /// <remarks>
+        /// 只接 <c>maxRetries</c>。退避延迟与可重试状态码不在这一层决定：
+        /// 延迟由 <c>AdaptiveRetryStrategy</c> 按域名状态算，状态码由 <c>HttpStatusPolicy</c> 判，
+        /// 硬接进来会造出四个"改了不生效"的字段。
+        /// </remarks>
+        public void ApplyRetryPolicy(RunRetryOptions options)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+
+            if (options.MaxRetries is not int requested)
+            {
+                this.logger.LogDebug(
+                    "请求体没有 retryPolicy.maxRetries，沿用配置值：{Value}",
+                    this.config.RetryPolicy.MaxRetries ?? 3);
+                return;
+            }
+
+            var effective = Math.Max(0, requested);
+            if (effective != requested)
+            {
+                this.logger.LogWarning(
+                    "retryPolicy.maxRetries={Requested} 是负数，按 0 处理（只打一次，不重试）",
+                    requested);
+            }
+
+            this.runMaxRetries = effective;
+            this.logger.LogInformation(
+                "本轮重试：最多重试 {Count} 次（请求体 retryPolicy.maxRetries，单页最多请求 {Total} 次）",
+                effective,
+                effective + 1);
         }
 
         /// <summary>
@@ -930,7 +982,9 @@ namespace CrawlerFramework.CrawlerDownloader
             Exception? lastException = null;
             ProxyServer? lastProxy = null;
 
-            while (retryCount <= this.config.RetryPolicy.MaxRetries)
+            // 请求体的 retryPolicy.maxRetries 优先；没表态才回落到 DI 那份配置（再没有就是 3 次）
+            var maxRetries = this.runMaxRetries ?? this.config.RetryPolicy.MaxRetries ?? 3;
+            while (retryCount <= maxRetries)
             {
                 try
                 {

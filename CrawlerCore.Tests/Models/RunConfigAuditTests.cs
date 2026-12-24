@@ -84,6 +84,7 @@ public class RunConfigAuditTests
     [InlineData(nameof(AdvancedCrawlConfiguration.JavascriptTimeoutSeconds))]
     [InlineData(nameof(AdvancedCrawlConfiguration.IncludeRawData))]
     [InlineData(nameof(AdvancedCrawlConfiguration.EnableCompression))]
+    [InlineData(nameof(AdvancedCrawlConfiguration.RetryPolicy))]
     public void NewlyWiredFieldsAreMarkedApplied(string propertyName)
     {
         Assert.Contains(propertyName, RunConfigAudit.Applied);

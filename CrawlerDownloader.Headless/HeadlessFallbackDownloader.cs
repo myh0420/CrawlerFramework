@@ -17,7 +17,7 @@ namespace CrawlerFramework.CrawlerDownloader.Headless;
 /// <para>之所以用装饰器而不是纯插件：引擎的插件链优先于默认下载器，若直接把浏览器下载器注册为插件，会变成"浏览器优先"，
 /// 与本意相反。把它注册为容器中的 IDownloader 即可得到 HTTP 优先的顺序。</para>
 /// </remarks>
-public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IHeadlessRenderSink, IDownloadPolicySink
+public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IHeadlessRenderSink, IDownloadPolicySink, IRetryPolicySink
 {
     /// <summary>
     /// 主下载器（直连）。
@@ -149,6 +149,29 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IReque
         if (this.fallback is IDownloadPolicySink fallbackSink)
         {
             fallbackSink.ApplyDownloadPolicy(options);
+        }
+    }
+
+    /// <summary>
+    /// 应用本轮重试设置.
+    /// </summary>
+    /// <param name="options">本轮设置.</param>
+    /// <remarks>
+    /// 重试循环在真正发请求的主下载器里；这一层只转发。浏览器兜底那条路径没有自己的重试循环，
+    /// 但它包在主下载器外侧的调用链上，漏转会让"这一轮别重试"停在壳这一层。
+    /// </remarks>
+    public void ApplyRetryPolicy(RunRetryOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        if (this.primary is IRetryPolicySink primarySink)
+        {
+            primarySink.ApplyRetryPolicy(options);
+        }
+
+        if (this.fallback is IRetryPolicySink fallbackSink)
+        {
+            fallbackSink.ApplyRetryPolicy(options);
         }
     }
 

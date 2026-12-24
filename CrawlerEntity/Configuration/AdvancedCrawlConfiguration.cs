@@ -117,9 +117,14 @@ public class AdvancedCrawlConfiguration : CrawlConfiguration
 public class RetryPolicy
 {
     /// <summary>
-    /// 最大重试次数
+    /// 最大重试次数；null = 请求体没表态，沿用下载器配置.
     /// </summary>
-    public int MaxRetries { get; set; } = 3;
+    /// <remarks>
+    /// 可空且**不给初值**是刻意的：<c>System.Text.Json</c> 对缺失属性保留 C# 初值，
+    /// 写了 <c>= 3</c> 就等于把"没写"变成"写 3"，一个把 appsettings 配成 5 次的部署
+    /// 会被一次 <c>control/start</c> 静默改成 3 次。缺省时的 3 次由下载器兜底。
+    /// </remarks>
+    public int? MaxRetries { get; set; }
     /// <summary>
     /// 初始延迟时间（秒）
     /// </summary>
