@@ -10,6 +10,7 @@ namespace  CrawlerFramework.CrawlerCore.ErrorHandling
     using CrawlerFramework.CrawlerCore.Exceptions;
     using CrawlerFramework.CrawlerEntity.Enums;
     using CrawlerFramework.CrawlerEntity.Models;
+    using CrawlerFramework.CrawlerInterFaces.Interfaces;
     using Microsoft.Extensions.Logging;
 
     /// <summary>
@@ -142,8 +143,12 @@ namespace  CrawlerFramework.CrawlerCore.ErrorHandling
         /// </summary>
         /// <param name="ex">异常对象.</param>
         /// <param name="retryCount">当前重试次数.</param>
+        /// <param name="backoff">
+        /// 这一轮的退避参数；<c>null</c> 时与历史行为逐字一致
+        /// （错误类型基数 × 1.5^重试次数，60 秒封顶）.
+        /// </param>
         /// <returns>推荐的重试延迟时间.</returns>
-        TimeSpan GetRecommendedDelay(Exception ex, int retryCount = 0);
+        TimeSpan GetRecommendedDelay(Exception ex, int retryCount = 0, RetryBackoff? backoff = null);
     }
 
     /// <summary>
@@ -318,11 +323,22 @@ namespace  CrawlerFramework.CrawlerCore.ErrorHandling
         /// </summary>
         /// <param name="ex">异常对象.</param>
         /// <param name="retryCount">当前重试次数.</param>
+        /// <param name="backoff">这一轮的退避参数，为空时用历史默认.</param>
         /// <returns>推荐的重试延迟时间.</returns>
-        public TimeSpan GetRecommendedDelay(Exception ex, int retryCount = 0)
+        /// <remarks>
+        /// <para>
+        /// 历史版本写死"错误类型基数 × 1.5^重试次数，60 秒封顶"，而 <c>RetryPolicy</c> 里摆着的
+        /// 1s / 2.0 / 5min 从来没被任何代码读过 —— 配置改 initialDelay 完全无感。
+        /// </para>
+        /// <para>
+        /// 现在三个参数都可以由请求体覆盖，但**缺省值必须等于历史实现**（1.5、60 秒、按错误类型取基数），
+        /// 否则一次升级就会让所有没表态的部署退避节奏变慢或变快。
+        /// </para>
+        /// </remarks>
+        public TimeSpan GetRecommendedDelay(Exception ex, int retryCount = 0, RetryBackoff? backoff = null)
         {
             var errorType = this.GetErrorType(ex);
-            var baseDelay = errorType switch
+            var defaultBaseDelay = errorType switch
             {
                 ErrorType.Network => TimeSpan.FromSeconds(2),
                 ErrorType.Timeout => TimeSpan.FromSeconds(5),
@@ -331,11 +347,31 @@ namespace  CrawlerFramework.CrawlerCore.ErrorHandling
                 _ => TimeSpan.FromSeconds(3),
             };
 
+            // 请求体给了基数就用它：这是"我不管什么错误，统一先等 1 秒"的这种诉求
+            var baseDelay = backoff?.InitialDelay ?? defaultBaseDelay;
+            if (baseDelay < TimeSpan.Zero)
+            {
+                baseDelay = TimeSpan.Zero;
+            }
+
+            var multiplier = backoff?.Multiplier ?? 1.5;
+            if (multiplier < 1d)
+            {
+                // 乘数小于 1 会让重试越等越短，看起来像"退避"其实是"加急"，一律按 1 处理
+                multiplier = 1d;
+            }
+
+            var cap = backoff?.MaxDelay ?? TimeSpan.FromSeconds(60);
+            if (cap < TimeSpan.Zero)
+            {
+                cap = TimeSpan.Zero;
+            }
+
             // 指数退避策略
-            var delay = baseDelay * Math.Pow(1.5, retryCount);
+            var delay = baseDelay * Math.Pow(multiplier, retryCount);
 
             // 限制最大延迟时间
-            return TimeSpan.FromMilliseconds(Math.Min(delay.TotalMilliseconds, 60000));
+            return TimeSpan.FromMilliseconds(Math.Min(delay.TotalMilliseconds, cap.TotalMilliseconds));
         }
     }
 }

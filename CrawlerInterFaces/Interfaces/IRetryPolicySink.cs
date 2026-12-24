@@ -4,20 +4,58 @@
 
 namespace CrawlerFramework.CrawlerInterFaces.Interfaces
 {
+    using System;
+
     /// <summary>
-    /// 本轮的重试次数设置.
+    /// 这一轮该等多久再重试.
+    /// </summary>
+    /// <param name="InitialDelay">
+    /// 第一次重试前的基础等待；<c>null</c> = 没表态，按错误类型取基数（网络 2s / 超时 5s / 反爬 10s / 其余 3s）.
+    /// </param>
+    /// <param name="Multiplier">
+    /// 每次重试的放大倍数；<c>null</c> = 没表态，用实际实现的 1.5.
+    /// </param>
+    /// <param name="MaxDelay">
+    /// 单次等待的上限；<c>null</c> = 没表态，用实际实现的 60 秒.
+    /// </param>
+    /// <remarks>
+    /// 这三个字段以前在 <c>RetryPolicy</c> 里写着 1s / 2.0 / 5min，但**没有任何代码读过它们**：
+    /// 下载器的重试等待来自 <c>ErrorHandlingService.GetRecommendedDelay</c>，那是一段
+    /// 写死的"错误类型基数 × 1.5^重试次数，60 秒封顶"。
+    /// 于是配置把 initialDelay 调成 1 秒也毫无作用，实测第一次重试仍等 4.5 秒（3 × 1.5）。
+    /// 现在把真实实现的默认值当成"没表态"的答案，显式写才生效 ——
+    /// 这样接上之后，不写请求体的部署行为与升级前完全一致。
+    /// </remarks>
+    public sealed record RetryBackoff(
+        TimeSpan? InitialDelay = null,
+        double? Multiplier = null,
+        TimeSpan? MaxDelay = null)
+    {
+        /// <summary>
+        /// Gets 完全没表态的一组值（全部沿用实际实现的默认）.
+        /// </summary>
+        public static RetryBackoff Default { get; } = new();
+
+        /// <summary>
+        /// Gets a value indicating whether 三个字段都没表态.
+        /// </summary>
+        public bool IsEmpty => this.InitialDelay is null && this.Multiplier is null && this.MaxDelay is null;
+    }
+
+    /// <summary>
+    /// 本轮的重试设置.
     /// </summary>
     /// <param name="MaxRetries">
     /// 最大重试次数（0 = 只打一次，不再重试）；<c>null</c> 表示请求体没表态，沿用当前值.
     /// </param>
+    /// <param name="Backoff">本轮的退避参数；<c>null</c> 等同全都没表态.</param>
     /// <remarks>
-    /// 只有一个字段，是因为 <c>RetryPolicy</c> 的另外四个子字段
-    /// （<c>InitialDelay</c> / <c>BackoffMultiplier</c> / <c>MaxDelay</c> / <c>RetryableStatusCodes</c>）
-    /// 在下载器里**没有消费者**：退避延迟由 <c>AdaptiveRetryStrategy</c> 按域名状态自己算，
-    /// 可重试状态码由 <c>HttpStatusPolicy</c> 决定。把它们一起"接线"只会造出四个
-    /// "改了不生效"的新字段，所以它们被显式列进 <c>RunConfigAudit.PartiallyApplied</c>。
+    /// <c>RetryPolicy</c> 里还剩一个 <c>RetryableStatusCodes</c> 没接：现在的判据是
+    /// <c>HttpStatusPolicy</c> 的黑名单（400/404/405/410/413/422 不重试），而配置给的是白名单语义
+    /// （<c>["5xx","429","408"]</c>）。两者在 403、451 这类码上结论相反，改语义要同时动
+    /// 下载器、headless 兜底与引擎 worker 三处调用点，单独一批做，不混在这里。
     /// </remarks>
-    public sealed record RunRetryOptions(int? MaxRetries);
+    public sealed record RunRetryOptions(int? MaxRetries, RetryBackoff? Backoff = null);
 
     /// <summary>
     /// 接收本轮重试设置的接口.

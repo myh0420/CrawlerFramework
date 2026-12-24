@@ -126,20 +126,39 @@ public class RetryPolicy
     /// </remarks>
     public int? MaxRetries { get; set; }
     /// <summary>
-    /// 初始延迟时间（秒）
+    /// 初始延迟时间（秒）；null = 没表态，沿用 appsettings，再没有才按错误类型取基数.
     /// </summary>
-    public TimeSpan InitialDelay { get; set; } = TimeSpan.FromSeconds(1);
+    /// <remarks>
+    /// 可空且不给初值是同一套理由（见 <see cref="MaxRetries"/>）。这里的初值尤其容易骗人：
+    /// 它写的是 1 秒，而下载器的实际退避基数按错误类型是 2/5/10/3 秒 ——
+    /// 一个从来没人读过的数字摆在配置里，比空着更糟。
+    /// </remarks>
+    public TimeSpan? InitialDelay { get; set; }
+
     /// <summary>
-    /// 退避乘数
+    /// 退避乘数；null = 没表态，沿用实际实现的 1.5.
     /// </summary>
-    public double BackoffMultiplier { get; set; } = 2.0;
+    /// <remarks>
+    /// 初值写的 2.0 与实际实现的 1.5 不一致，正是"配置写着、行为不认"的标本。
+    /// 接上之后不表态就仍是 1.5，只有显式写才改，升级不会让现有部署的退避悄悄变慢。
+    /// </remarks>
+    public double? BackoffMultiplier { get; set; }
+
     /// <summary>
-    /// 最大延迟时间（秒）
+    /// 最大延迟时间（秒）；null = 没表态，沿用实际实现的 60 秒封顶.
     /// </summary>
-    public TimeSpan MaxDelay { get; set; } = TimeSpan.FromMinutes(5);
+    /// <remarks>
+    /// 初值写的 5 分钟比实际封顶（60 秒）大 5 倍，同样是没人读过的数字。
+    /// </remarks>
+    public TimeSpan? MaxDelay { get; set; }
+
     /// <summary>
-    /// 可重试的HTTP状态码数组
+    /// 可重试的HTTP状态码数组（白名单语义，支持 <c>5xx</c> 通配）.
     /// </summary>
+    /// <remarks>
+    /// 本轮仍不认请求体：现在的判据是 <c>HttpStatusPolicy</c> 的黑名单（400/404/405/410/413/422 不重试），
+    /// 白名单与黑名单在 403、451 这类码上结论相反，改语义要同时动三处调用点，单独一批做。
+    /// </remarks>
     public string[] RetryableStatusCodes { get; set; } = ["5xx", "429", "408"];
 }
 /// <summary>

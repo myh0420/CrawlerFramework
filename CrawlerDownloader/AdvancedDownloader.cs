@@ -372,9 +372,19 @@ namespace CrawlerFramework.CrawlerDownloader
         private int? runMaxRetries;
 
         /// <summary>
+        /// 本轮退避参数（null = 全都没表态，沿用历史实现）.
+        /// </summary>
+        private RetryBackoff? runBackoff;
+
+        /// <summary>
         /// Gets 本轮已落地的重试次数（仅测试读取；null 表示沿用配置）.
         /// </summary>
         internal int? RunMaxRetriesForTest => this.runMaxRetries;
+
+        /// <summary>
+        /// Gets 本轮已落地的退避参数（仅测试读取；null 表示沿用历史实现）.
+        /// </summary>
+        internal RetryBackoff? RunBackoffForTest => this.runBackoff;
 
         /// <summary>
         /// Gets or sets 单个文件落盘的大小上限（默认 64MB）。超过即按 413 确定性失败，不重试、不留分片.
@@ -543,9 +553,19 @@ namespace CrawlerFramework.CrawlerDownloader
         /// </summary>
         /// <param name="options">本轮设置.</param>
         /// <remarks>
-        /// 只接 <c>maxRetries</c>。退避延迟与可重试状态码不在这一层决定：
-        /// 延迟由 <c>AdaptiveRetryStrategy</c> 按域名状态算，状态码由 <c>HttpStatusPolicy</c> 判，
-        /// 硬接进来会造出四个"改了不生效"的字段。
+        /// <para>
+        /// 退避三个参数在本轮第一次真接上。以前 <c>RetryPolicy</c> 里摆着 1s / 2.0 / 5min，
+        /// 但下载器的等待时间来自 <c>ErrorHandlingService.GetRecommendedDelay</c> 里写死的
+        /// "错误类型基数 × 1.5^重试次数，60 秒封顶" —— 那三个数字没有任何代码读过。
+        /// </para>
+        /// <para>
+        /// 逐字段回落：请求体 → DI 那份 config → 历史实现。<c>RetryPolicy</c> 的三个字段也改成了
+        /// 可空无初值，否则"没表态"会被组件初值（1s/2.0/5min）顶掉，反而把现有部署的退避悄悄改掉。
+        /// </para>
+        /// <para>
+        /// <c>retryableStatusCodes</c> 仍不接：配置是白名单语义（509 之外的 403/451 应不重试），
+        /// 而现有判据是 <c>HttpStatusPolicy</c> 的黑名单（默认重试它们），改语义要同时动三处调用点。
+        /// </para>
         /// </remarks>
         public void ApplyRetryPolicy(RunRetryOptions options)
         {
@@ -556,22 +576,60 @@ namespace CrawlerFramework.CrawlerDownloader
                 this.logger.LogDebug(
                     "请求体没有 retryPolicy.maxRetries，沿用配置值：{Value}",
                     this.config.RetryPolicy.MaxRetries ?? 3);
-                return;
             }
-
-            var effective = Math.Max(0, requested);
-            if (effective != requested)
+            else
             {
-                this.logger.LogWarning(
-                    "retryPolicy.maxRetries={Requested} 是负数，按 0 处理（只打一次，不重试）",
-                    requested);
+                var effective = Math.Max(0, requested);
+                if (effective != requested)
+                {
+                    this.logger.LogWarning(
+                        "retryPolicy.maxRetries={Requested} 是负数，按 0 处理（只打一次，不重试）",
+                        requested);
+                }
+
+                this.runMaxRetries = effective;
+                this.logger.LogInformation(
+                    "本轮重试：最多重试 {Count} 次（请求体 retryPolicy.maxRetries，单页最多请求 {Total} 次）",
+                    effective,
+                    effective + 1);
             }
 
-            this.runMaxRetries = effective;
+            this.runBackoff = this.ResolveBackoff(options.Backoff);
+        }
+
+        /// <summary>
+        /// 退避参数的逐字段回落：请求体 → DI 那份 config → null（沿用历史实现）.
+        /// </summary>
+        /// <param name="requested">请求体给的值.</param>
+        /// <returns>落地后的退避参数；三个字段都没着落时返回 null.</returns>
+        private RetryBackoff? ResolveBackoff(RetryBackoff? requested)
+        {
+            var initial = requested?.InitialDelay ?? this.config.RetryPolicy.InitialDelay;
+            var multiplier = requested?.Multiplier ?? this.config.RetryPolicy.BackoffMultiplier;
+            var max = requested?.MaxDelay ?? this.config.RetryPolicy.MaxDelay;
+
+            if (initial is null && multiplier is null && max is null)
+            {
+                this.logger.LogDebug("请求体与配置都没有退避参数，沿用历史实现（错误类型基数 × 1.5^n，60 秒封顶）");
+                return null;
+            }
+
+            // 请求体与配置都可能写出反直觉的值，落地前先纠正并说一声：
+            // 乘数 < 1 会让"退避"变成"越重试越急"，上限 < 基数会让第一次重试就被削到上限
+            if (multiplier is double m && m < 1d)
+            {
+                this.logger.LogWarning("退避乘数 {Value} 小于 1，按 1 处理（否则越重试等待越短）", m);
+                multiplier = 1d;
+            }
+
+            var backoff = new RetryBackoff(initial, multiplier, max);
             this.logger.LogInformation(
-                "本轮重试：最多重试 {Count} 次（请求体 retryPolicy.maxRetries，单页最多请求 {Total} 次）",
-                effective,
-                effective + 1);
+                "本轮退避：基数 {Initial}、乘数 {Multiplier}、上限 {Max}（未写的字段沿用配置或历史实现）",
+                initial is TimeSpan i ? i.TotalSeconds + "s" : "按错误类型",
+                multiplier?.ToString("0.##") ?? "1.5",
+                max is TimeSpan c ? c.TotalSeconds + "s" : "60s");
+
+            return backoff;
         }
 
         /// <summary>
@@ -1209,7 +1267,8 @@ namespace CrawlerFramework.CrawlerDownloader
                     TimeSpan delay = TimeSpan.FromSeconds(1);
                     if (this.errorHandlingService != null)
                     {
-                        delay = this.errorHandlingService.GetRecommendedDelay(lastException, retryCount);
+                        // runBackoff 为空时 GetRecommendedDelay 与历史行为逐字一致
+                        delay = this.errorHandlingService.GetRecommendedDelay(lastException, retryCount, this.runBackoff);
                     }
 
                     // 站点在 Retry-After 里点名了间隔（多见 503 维护窗口）：按自己的 1s/2s/4s 退避往上撞，
