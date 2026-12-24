@@ -847,6 +847,37 @@ public class PriorityScheduler : IScheduler
     }
 
     /// <summary>
+    /// 按本轮配置设置默认请求间隔（每域名最小间隔），只收紧不放松.
+    /// </summary>
+    /// <param name="requested">请求体里的 requestDelay；小于等于 0 表示"没填".</param>
+    /// <returns>实际生效的默认间隔.</returns>
+    public TimeSpan SetDefaultRequestDelay(TimeSpan requested)
+    {
+        var effective = _delayManager.SetDefaultRequestDelay(requested);
+
+        if (effective <= TimeSpan.Zero)
+        {
+            _logger.LogInformation(
+                "本轮请求间隔：不限速（appsettings 的 requestDelay 为 0，且请求体 {Requested} 没有更保守的值要收紧）",
+                requested);
+        }
+        else if (effective > requested)
+        {
+            _logger.LogInformation(
+                "本轮请求间隔按 {Effective} 生效：请求体要 {Requested}，不高于现值 {Current}——运行期只收紧不放松",
+                effective,
+                requested <= TimeSpan.Zero ? "（未填）" : requested,
+                effective);
+        }
+        else
+        {
+            _logger.LogInformation("本轮请求间隔按 {Effective} 生效（来自请求体 requestDelay）", effective);
+        }
+
+        return effective;
+    }
+
+    /// <summary>
     /// 标记请求处理失败，未超过重试上限时自动回到队列
     /// </summary>
     /// <param name="request">失败的请求</param>

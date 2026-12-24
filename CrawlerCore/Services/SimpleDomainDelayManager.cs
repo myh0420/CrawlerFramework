@@ -37,18 +37,14 @@ namespace  CrawlerFramework.CrawlerCore.Services
         private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, TimeSpan>> domainRequestTypeDelays = [];
 
         /// <summary>
-        /// 默认延迟时间，可由 <see cref="Configure"/> 按配置覆盖.
-        /// </summary>
-        private TimeSpan defaultDelay = TimeSpan.FromMilliseconds(1000);
-
-        /// <summary>
-        /// 是否已按配置关闭每域名限速（requestDelay = 0）.
+        /// 默认延迟时间（ticks），可由 <see cref="Configure"/> 或 <see cref="SetDefaultRequestDelay"/> 覆盖.
         /// </summary>
         /// <remarks>
-        /// 关的是"两次请求之间的最小间隔"，不管封禁退避和同域并发上限：
-        /// 前者是站点明确回报 429 之后的自我保护，后者是同时打开多少个连接，都跟限速不是一回事。
+        /// 存 ticks 而不是 <see cref="TimeSpan"/> 字段，是为了能走 <see cref="Volatile"/> 热改：
+        /// 请求体可以在运行期下发 requestDelay，取许可的线程必须立刻看到新值。0 即"关闭限速"，
+        /// 不再单独维护一个 <c>rateLimitDisabled</c> 标志——两个字段表达同一件事就会有不一致的那一天。
         /// </remarks>
-        private bool rateLimitDisabled;
+        private long defaultDelayTicks = TimeSpan.FromMilliseconds(1000).Ticks;
 
         /// <summary>
         /// 最小延迟时间.
@@ -112,22 +108,51 @@ namespace  CrawlerFramework.CrawlerCore.Services
         {
             if (delay == TimeSpan.Zero)
             {
-                this.rateLimitDisabled = true;
-                this.defaultDelay = TimeSpan.Zero;
+                this.StoreDefaultDelay(TimeSpan.Zero);
             }
             else if (delay < TimeSpan.Zero)
             {
                 // 负数没有"比不限速还快"的含义，只能当写错了处理：宁可慢，不可失控
-                this.rateLimitDisabled = false;
-                this.defaultDelay = TimeSpan.FromSeconds(1);
+                this.StoreDefaultDelay(TimeSpan.FromSeconds(1));
             }
             else
             {
-                this.rateLimitDisabled = false;
-                this.defaultDelay = this.ClampDelay(delay);
+                this.StoreDefaultDelay(this.ClampDelay(delay));
             }
 
             this.defaultMaxConcurrency = maxConcurrency > 0 ? maxConcurrency : 1;
+        }
+
+        /// <summary>
+        /// 按本轮请求体设置默认请求间隔，只收紧不放松.
+        /// </summary>
+        /// <param name="requested">请求体里的 requestDelay.</param>
+        /// <returns>实际生效的默认间隔（可能仍是原值）.</returns>
+        /// <remarks>
+        /// 三个语义都在这里定死了：
+        /// 一是"只收紧"——请求体只能把间隔调大，调小一律忽略。限速是安全方向的约束，
+        /// 运行期随手把它放宽（甚至放宽到 0）是这类系统最容易出的事故，想放宽请改 appsettings.json。
+        /// 二是"0 不是关闭"——<see cref="TimeSpan.Zero"/> 在 DTO 上是默认值，无法区分"没填"和"我想关掉限速"，
+        /// 所以这里只当作"没填"：沿用现值。真正关限速仍只有 appsettings.json 的 requestDelay = 0。
+        /// 三是钳位复用 <see cref="ClampDelay"/>：[100ms, 10s]。
+        /// </remarks>
+        public TimeSpan SetDefaultRequestDelay(TimeSpan requested)
+        {
+            var current = this.DefaultDelay;
+
+            if (requested <= TimeSpan.Zero)
+            {
+                return current;
+            }
+
+            var clamped = this.ClampDelay(requested);
+            if (clamped <= current)
+            {
+                return current;
+            }
+
+            this.StoreDefaultDelay(clamped);
+            return clamped;
         }
 
         /// <summary>
@@ -143,6 +168,20 @@ namespace  CrawlerFramework.CrawlerCore.Services
         {
             int clamped = maxConcurrency <= 0 ? 1 : Math.Min(maxConcurrency, 64);
             Volatile.Write(ref this.defaultMaxConcurrency, clamped);
+        }
+
+        /// <summary>
+        /// Gets 当前默认请求间隔；<see cref="TimeSpan.Zero"/> 表示限速已关闭.
+        /// </summary>
+        private TimeSpan DefaultDelay => TimeSpan.FromTicks(Volatile.Read(ref this.defaultDelayTicks));
+
+        /// <summary>
+        /// 写入默认请求间隔（ticks 单字段，读写都走 Volatile）.
+        /// </summary>
+        /// <param name="delay">间隔.</param>
+        private void StoreDefaultDelay(TimeSpan delay)
+        {
+            Volatile.Write(ref this.defaultDelayTicks, delay.Ticks);
         }
 
         /// <summary>
@@ -465,7 +504,7 @@ namespace  CrawlerFramework.CrawlerCore.Services
             }
             else
             {
-                var newDelay = this.ClampDelay(this.defaultDelay * this.dynamicDelayFactor);
+                var newDelay = this.ClampDelay(this.DefaultDelay * this.dynamicDelayFactor);
                 this.domainDelays[domain] = newDelay;
             }
         }
@@ -588,7 +627,7 @@ namespace  CrawlerFramework.CrawlerCore.Services
                 return domainDelay;
             }
 
-            return this.rateLimitDisabled ? TimeSpan.Zero : this.defaultDelay;
+            return this.DefaultDelay;
         }
 
         /// <summary>

@@ -138,6 +138,18 @@ public interface IScheduler : ICrawlerComponent
     /// </summary>
     /// <param name="maxPages">上限，小于等于 0 表示不限制</param>
     void SetMaxPages(int maxPages);
+
+    /// <summary>
+    /// 按本轮配置设置默认请求间隔（每域名最小间隔），只收紧不放松
+    /// </summary>
+    /// <param name="requested">请求体里的 requestDelay；小于等于 0 表示"没填"，沿用现值</param>
+    /// <returns>实际生效的默认间隔</returns>
+    /// <remarks>
+    /// 以前请求体里的 requestDelay 只在站点 robots.txt 声明了 <c>Crawl-delay</c> 时才参与"取大"，
+    /// 没声明就等于完全没限速。这里把它接到域名门控的默认间隔上，才是它字面上的意思。
+    /// 只收紧不放松：限速是安全方向的约束，运行期把它放宽到比 appsettings 更松属于事故。
+    /// </remarks>
+    TimeSpan SetDefaultRequestDelay(TimeSpan requested);
     /// <summary>
     /// 等待队列中的请求数量
     /// </summary>

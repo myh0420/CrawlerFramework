@@ -66,6 +66,11 @@ public partial class CrawlerEngine
         this.scheduler.SetPerDomainConcurrency(config.PerDomainMaxConcurrency);
         this.scheduler.SetMaxPages(config.MaxPages);
 
+        // requestDelay 以前只在站点 robots.txt 声明了 Crawl-delay 时才参与"取大"（见 ApplyRobotsCrawlDelay），
+        // 站点没声明就等于完全没限速 —— 配置写着 500ms、行为上是背靠背地打。
+        // 接到域名门控的默认间隔上，才是这个字段字面上的意思；只收紧不放松。
+        this.scheduler.SetDefaultRequestDelay(config.RequestDelay);
+
         // 请求体有 30 多个字段，只有一部分真的参与运行；把"没生效的那些"一次说清，
         // 免得下一个"为什么我配了没用"的疑问又要靠读代码回答
         this.logger.LogInformation(

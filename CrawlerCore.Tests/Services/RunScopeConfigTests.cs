@@ -177,4 +177,75 @@ public class RunScopeConfigTests
         Assert.Equal(64, granted);
         Assert.Equal(64, manager.GetCurrentConcurrency("b.example"));
     }
+
+    /// <summary>
+    /// 请求体里的 requestDelay 要真的改变域名门控的最小间隔.
+    /// </summary>
+    [Fact]
+    public async Task SetDefaultRequestDelay_SlowsDownGate()
+    {
+        var manager = new SimpleDomainDelayManager();
+        manager.Configure(TimeSpan.Zero, 2);
+
+        // 关闭限速时同一域名连续两次都能立刻拿到许可
+        Assert.True(manager.TryReserveSlot("slow.example", "default").Granted);
+
+        var effective = manager.SetDefaultRequestDelay(TimeSpan.FromMilliseconds(600));
+        manager.ReleaseConcurrencyPermit("slow.example");
+
+        Assert.Equal(TimeSpan.FromMilliseconds(600), effective);
+
+        // 刚放行过，600ms 内的第二次必须被挡下
+        var decision = manager.TryReserveSlot("slow.example", "default");
+        Assert.False(decision.Granted);
+        Assert.True(decision.Remaining > TimeSpan.Zero);
+    }
+
+    /// <summary>
+    /// 只收紧不放松：请求体给的间隔比现值小（含 0）时保持现值，不能把限速放宽.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(200)]
+    public void SetDefaultRequestDelay_NeverLoosens(int requestedMs)
+    {
+        var manager = new SimpleDomainDelayManager();
+        manager.Configure(TimeSpan.FromSeconds(2), 2);
+
+        var effective = manager.SetDefaultRequestDelay(TimeSpan.FromMilliseconds(requestedMs));
+
+        Assert.Equal(TimeSpan.FromSeconds(2), effective);
+    }
+
+    /// <summary>
+    /// 钳位与非法值：低于 100ms 抬到 100ms，超过 10s 压到 10s，负值视为"没填".
+    /// </summary>
+    [Theory]
+    [InlineData(-5, 0)]
+    [InlineData(10, 100)]
+    [InlineData(60_000, 10_000)]
+    public void SetDefaultRequestDelay_Clamps(int requestedMs, int expectedMs)
+    {
+        var manager = new SimpleDomainDelayManager();
+        manager.Configure(TimeSpan.Zero, 2);
+
+        var effective = manager.SetDefaultRequestDelay(TimeSpan.FromMilliseconds(requestedMs));
+
+        Assert.Equal(TimeSpan.FromMilliseconds(expectedMs), effective);
+    }
+
+    /// <summary>
+    /// 调度器把请求体间隔转给门控，并返回实际生效值.
+    /// </summary>
+    [Fact]
+    public void SetDefaultRequestDelay_ForwardsToDelayManager()
+    {
+        var requested = TimeSpan.FromMilliseconds(750);
+        this.delayManager.Setup(d => d.SetDefaultRequestDelay(requested)).Returns(TimeSpan.FromSeconds(1));
+
+        var effective = this.scheduler.SetDefaultRequestDelay(requested);
+
+        this.delayManager.Verify(d => d.SetDefaultRequestDelay(requested), Times.Once);
+        Assert.Equal(TimeSpan.FromSeconds(1), effective);
+    }
 }

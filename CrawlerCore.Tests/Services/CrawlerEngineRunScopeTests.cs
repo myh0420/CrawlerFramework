@@ -4,6 +4,7 @@
 
 namespace CrawlerCore.Tests.Services;
 
+using System;
 using System.Linq;
 using System.Threading.Tasks;
 using CrawlerFramework.CrawlerCore;
@@ -52,6 +53,10 @@ public class CrawlerEngineRunScopeTests
 
         this.scheduler.Verify(s => s.SetPerDomainConcurrency(1), Times.Once);
         this.scheduler.Verify(s => s.SetMaxPages(7), Times.Once);
+
+        // 表达式树里不能调带可选参数的方法（.NET 9 的 TimeSpan.FromMilliseconds 多了一个重载），先算好再比
+        var bodyDelay = TimeSpan.FromMilliseconds(500);
+        this.scheduler.Verify(s => s.SetDefaultRequestDelay(bodyDelay), Times.Once);
         this.scheduler.Verify(
             s => s.ApplyUrlFilter(
                 It.Is<string[]>(a => a.Length == 1 && a[0] == "example.com"),

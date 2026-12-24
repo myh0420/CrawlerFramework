@@ -72,6 +72,13 @@ namespace CrawlerFramework.CrawlerInterFaces.Interfaces
         void SetDefaultMaxConcurrency(int maxConcurrency);
 
         /// <summary>
+        /// 按本轮配置设置默认请求间隔（只收紧不放松）
+        /// </summary>
+        /// <param name="requested">请求体里的 requestDelay；小于等于 0 表示"没填"，沿用现值</param>
+        /// <returns>实际生效的默认间隔</returns>
+        TimeSpan SetDefaultRequestDelay(TimeSpan requested);
+
+        /// <summary>
         /// 尝试获取域名的并发许可
         /// </summary>
         /// <returns>是否获取到许可</returns>
