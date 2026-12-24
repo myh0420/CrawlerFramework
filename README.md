@@ -1694,6 +1694,59 @@ POST /api/Monitor/control/start
 
 已知边界：跨主机重定向**不会**重新过 `allowedDomains` 白名单（与旧行为一致，只记日志）；`/api/Monitor/urls` 里看到的仍是起始地址，最终地址只进日志与 trace；5 跳是常量，暂不可配。
 
+
+### 7.20 `proxySettings` 接线：代理的开/关/池/策略现在真的由请求体决定
+
+`POST /api/Monitor/control/start` 的 body 里一直有 `proxySettings`，但此前它只到控制器为止：`AdvancedDownloader` 构造函数读的是 **DI 启动时那份 `appsettings`**，请求体换不进新实例；`ApplyProxyOptions` 全仓只有测试在调；`RotationStrategy` 没有消费点。
+
+更关键的是旧语义 `this.useProxies = enabled || this.useProxies` —— **代理开过就再也关不掉**，body 里写 `enabled:false` 等于没写。
+
+**现在**
+
+```json
+{
+  "seedUrls": ["https://example.com/"],
+  "proxySettings": {
+    "enabled": true,
+    "proxyUrls": ["http://127.0.0.1:8080", "http://127.0.0.1:8081"],
+    "rotationStrategy": "roundRobin"
+  }
+}
+```
+
+- `enabled: true` → 换池（`ReplaceProxies`）并下发策略，日志「本轮代理：启用 N 个地址，策略 X，代理不可用时拒绝直连」。
+- `enabled: false` → 真关（**粘滞已修**），日志「本轮请求体关闭了代理…后续请求直接出网，真实出口 IP 不再被隐藏」。
+- **不写 `proxySettings`**（或 `enabled` 缺省）→ 池子与策略都不动。注意这是本轮唯一的语义变更：`ProxySettings.Enabled` 由 `bool`（默认 `false`）改为 `bool?`（默认 `null`）。过去"省略 = 关闭"，现在"省略 = 沿用"；`appsettings` 里显式写值不受影响。
+- `rotationStrategy` 支持 `roundRobin` / `random` / `byLatency` / `sticky`（请求体枚举）→ 显式 `switch` 映射到代理池的 6 个 `ProxySelectionStrategy`。**不做数值强转**：`byLatency` 在两侧的序号分别是 2 和 4，强转会静默错位。
+- **代理不可用时拒绝直连**：不会因为代理挂了就偷偷直连出去暴露真实出口 IP。
+
+**配置审计**
+
+`start` 响应的 `configAudit` 现在是三段：
+
+```json
+{ "applied": [ ... 16 项 ... ],
+  "ignored": [ ... 14 项 ... ],
+  "partiallyApplied": ["ProxySettings.ProxyTestIntervalMinutes"],
+  "note": "..." }
+```
+
+`ProxySettings` 从"只认 appsettings"移入 `applied`；`ProxyTestIntervalMinutes` 单独放 `partiallyApplied`，因为它由后台巡检 `ProxyHealthHostedService` 每轮从 `appsettings` 读，**按轮下发会让用户改一个值就重建一条后台计时器**，本轮明确不做。
+
+**实测（同一进程 `on → off` 两轮 + 一组代理不通）**
+
+| 组 | 修前 | 修后 |
+| --- | --- | --- |
+| on（`enabled=true`，种子 `/seed1`） | 代理日志只有 `LISTEN`，**零条 `PROXIED`**；`ProxySettings` 被列进"15 项只认 appsettings" | 代理日志出现 `PROXIED GET http://…/seed1`；`configAudit` 16/14/partial=1；日志确认启用 1 个地址、`RoundRobin` |
+| off（同进程第二轮，`enabled=false`，`/seed2`） | 无从关闭（一直直连） | 代理日志**不再增长**，`/seed2` 直连入库，日志确认关闭 —— 粘滞已修 |
+| 代理不通（`enabled=true` + 死端口） | 站点照常收到请求、入库 1 条 `200`、`totalErrors=0`（**假绿**：代理没被使用，直连出网） | 站点**零请求**、入库 **0 条**、日志 `Switching proxy due to Network error` |
+
+**边界（如实）**
+
+① `proxyTestIntervalMinutes` 不认请求体（只进 `partiallyApplied`）。② **headless 兜底不走代理池**：页面被判 shell-only 时 Playwright 那条请求直连，站点日志会多出一条；本轮没动（要给 Playwright 传 `Proxy` 启动参数，属另一项）。③ 代理不通时的失败**不进 `/errors/statistics`**（统计取自落库记录，下载阶段失败不入库，与 `timeoutErrors` 同一个洞，未伪造计数）。④ 4 个策略只验"下发正确"，端到端只跑了 `RoundRobin`；单地址池里任何策略结果都相同，**多地址下的策略差异没有真跑**。
+
+单测 753 → **762**。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。

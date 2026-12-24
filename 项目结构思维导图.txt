@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 753 个测试
+    ├── CrawlerCore.Tests                     # 762 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -907,3 +907,14 @@ CrawlerMonitor
      B 组 `followRedirects=true` + `/loop` 修前: 站点被请求 102 次；修后: 6 次（首发 1 + 5 跳）、日志「重定向次数超过 5 次」、引擎按 `HTTP 302` 记确定失败
    - 未做: 跨主机不过 `allowedDomains` 白名单（只记日志，与旧行为一致）；`DownloadResult.Url` 仍记起始地址（最终地址只进 span/日志）；5 跳是常量不可配；降级判据只有纯函数单测（本地起 TLS 要证书）
    - 计数: 单测 741 → 753（+12：重定向行为 5 + 降级真值表 5 + 重试抑制 1 + 异常类型 1）
+62. **`proxySettings` 接线（请求体的代理开/关/池/策略真正进下载层）**
+   - 审计: `AdvancedDownloader` 构造函数确实读 `ProxySettings`，但读的是 DI 启动时那份 appsettings，`control/start` 的请求体换不来新实例；`ApplyProxyOptions` 零生产调用方（只有 `ProxyTests.cs` 三处测试）；`CrawlerEngine.Lifecycle.StartAsync` 里没有任何代理代码；`RotationStrategy` 无消费点；`ProxyTestIntervalMinutes` 只被 `ProxyHealthHostedService` 每轮从 appsettings 读
+   - 关键坑: 旧语义 `useProxies = enabled || useProxies` 是**粘滞** —— 代理开过就再也关不掉，body 写 `enabled:false` 等于没写；两个枚举取值集合不同（请求体 4 个 vs 代理池 6 个，`ByLatency` 序号 2 vs 4），**强转会静默错位**，必须显式 switch 映射
+   - 改动: 新增 `IProxyConfigSink` + `RunProxyOptions(bool? Enabled, IReadOnlyList<string> ProxyUrls, ProxyRotationStrategy Strategy)`；`ProxySettings.Enabled` 由 `bool`(默认 false) → **`bool?`(默认 null)**，区分"没填"与"明确关闭"；`AdvancedDownloader` 实现 sink，实体落 `ApplyProxyOptionsCore`，`useProxies` 改如实赋值（修粘滞），`enabled=false` 打 warning「真实出口 IP 不再被隐藏」；`HeadlessFallbackDownloader` 实现并双向转发；引擎在 followRedirects 块之后下发；`RunConfigAudit` `ProxySettings` → `Applied`(15/15)，新增**第三张表** `PartiallyApplied = ["ProxySettings.ProxyTestIntervalMinutes"]`（点号伪名不能进被反射测试校验的 `Ignored`），`configAudit` 响应加 `partiallyApplied`
+   - 实测（假站 + 自写最小正向代理；`before` = `git stash push -u` 后重建的二进制；on/off 同一进程两轮 + 一组 fail-closed）:
+     A 组 on（`enabled=true`，`/seed1`）修前: 代理日志只有 `LISTEN`、零条 `PROXIED`，站点收到 `/seed1`、入库 1 条 200，`ProxySettings` 列在"15 项只认 appsettings"；修后: 代理日志出现 `PROXIED GET http://…/seed1`、`configAudit` 16/14/partial=1、日志「本轮代理：启用 1 个地址，策略 RoundRobin，代理不可用时拒绝直连」
+     B 组 off（同进程第二轮 `enabled=false`，`/seed2`）修前: 无从关闭（一直直连）；修后: 代理日志**不再增长**、`/seed2` 直连入库、日志「本轮请求体关闭了代理…真实出口 IP 不再被隐藏」——**粘滞已修**
+     C 组 fail-closed（`enabled=true` + 死端口）修前: 站点收到 `GET /seed1`、入库 1 条 200、`totalErrors=0`（**假绿**：代理没被使用，直连出网）；修后: 站点**零请求**、入库 0 条、日志 `Switching proxy due to Network error`
+   - 未做: `proxyTestIntervalMinutes` 不认请求体（只进 `partiallyApplied`）；headless 兜底不走代理池（Playwright 直连，需传 `Proxy` 启动参数，属另一项）；代理不通的失败不进 `/errors/statistics`（与 `timeoutErrors` 同一个洞，未伪造计数）；4 个策略只验下发，端到端只跑 `RoundRobin`（多地址下的策略差异没有真跑）
+   - 语义变更: `ProxySettings.Enabled` 变 `bool?` 后，"省略 enabled" 从"关闭"变成"沿用"，靠省略关代理的调用方需补 `false`
+   - 计数: 单测 753 → 762（+9：缺省 null 1 / 显式 false 1 / 装池+策略 1 / 防粘滞 1 / null 不动 1 / 四策略映射 Theory 4 / 装饰器转发 1）
