@@ -1827,6 +1827,56 @@ POST /api/Monitor/control/start
 
 单测 773 → **784**。
 
+
+### 7.23 `retryPolicy` 接线：重试次数改由本轮请求体决定
+
+**问题**：`AdvancedDownloader.DownloadWithRetryAsync` 的重试循环读的是 `this.config.RetryPolicy.MaxRetries` —— `this.config` 是 DI 启动时注入的那一份，请求体进不来。所以 `control/start` 里写 `"retryPolicy": { "maxRetries": 0 }` 想让它"只打一次"，服务端照打 4 次（首请求 + 3 次默认重试），日志和界面都不提"这条没生效"。
+
+**接线方式**
+
+```csharp
+// 引擎侧（CrawlerEngine.Lifecycle，位于 IDownloadPolicySink 块之后）
+if (this.downloader is IRetryPolicySink retrySink)
+{
+    var requested = config.RetryPolicy?.MaxRetries;
+    retrySink.ApplyRetryPolicy(new RunRetryOptions(requested));
+}
+
+// 下载器侧
+var maxRetries = this.runMaxRetries ?? this.config.RetryPolicy.MaxRetries ?? 3;
+while (retryCount <= maxRetries) { ... }
+```
+
+只接 `maxRetries` 一个字段。`initialDelay` / `backoffMultiplier` / `maxDelay` / `retryableStatusCodes` 在下载器里**没有消费者**（退避由 `AdaptiveRetryStrategy` 按域名算，可重试状态码由 `HttpStatusPolicy` 判），硬接进来会造出四个"改了不生效"的开关，所以它们留在 `partiallyApplied`。
+
+**`MaxRetries` 由 `int` 改 `int?`，且不给初值**
+
+`System.Text.Json` 反序列化时对缺失属性保留 C# 初值。若写成 `int? MaxRetries { get; set; } = 3;`，`null` 永远不出现，"没写"和"写 3"仍然分不开 —— 一个在 `appsettings` 里把重试配成 5 次的部署，会被一次不写该字段的 `control/start` 静默改回 3。所以属性不带初值，缺省的 3 次由下载器兜底。
+
+三种取值的行为：
+
+| 请求体 | 行为 | 日志 |
+| --- | --- | --- |
+| `"maxRetries": 1` | 最多重试 1 次（单页最多 2 次请求） | info「本轮重试：最多重试 1 次」 |
+| `"maxRetries": 0` | 不重试，单页只打 1 次 | info「…最多请求 1 次」 |
+| 不写 / `null` | 沿用 `appsettings` 或 `Program.cs` 的值 | debug「沿用配置值」 |
+| 负数 | 按 0 处理 | warning |
+
+负数按 0 而不是原样传：循环条件是 `retryCount <= maxRetries`，传 -1 会**一次都不打**，那不叫"不重试"，叫"不请求"。
+
+**审计表**：`RetryPolicy` 移入 `applied`（22 项），`ignored` 8 项，`partiallyApplied` 5 项。
+
+**实测**（假站 `/fail` 恒 500，判据 = 站点收到几次请求，统一 15 秒观测窗口）
+
+| 组 | 请求体 | 修前 | 修后 |
+| --- | --- | --- | --- |
+| A | `maxRetries = 1` | 3 | **2** |
+| B | `maxRetries = 0` | 3 | **1** |
+
+修前 A 与 B 相同 → 请求体写了等于没写；修后 A = B + 1 → 正好是"1 次首请求 + N 次重试"。
+
+夹具上有两个坑值得记：500 的响应体不能太短（否则被判 shell-only、触发直连的 headless 兜底，多打一次）；观测窗口要短于引擎的失败 requeue 间隔（实测约 23 秒）。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。

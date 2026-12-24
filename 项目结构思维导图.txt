@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 784 个测试
+    ├── CrawlerCore.Tests                     # 790 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -938,3 +938,14 @@ CrawlerMonitor
    - 未做: `includeRawData` 的落盘效果**没有在 E2E 上验证通过**（单测钉住 `RawData` 字节数，但 `%LOCALAPPDATA%\CrawlerFramework\blobs` 修前修后都无新增块，`crawler_data` 文件数 3→3、7→7，`>1MB` 走 blobs 那一支没拿到证据，不写成已验证）；小页面本就无磁盘差异（≤1MB 内联）；`enableCompression` 只改请求头声明不改解压逻辑
    - 语义变更: 两个字段由 `bool` 改 `bool?`，"省略"从 false/true 变成"沿用"，靠省略取默认值的调用方需显式写
    - 计数: 单测 773 → 784（+11：`DownloadPolicyWiringTests` 9 条 = 缺省 null / 显式绑定 / 两开关落地 / 沿用 / identity / gzip / RawData 跟策略 2 / 装饰器转发；`RunConfigAuditTests` 2 条 InlineData 从 Ignored 档搬到 Applied 档）
+
+- 功能点 65: retryPolicy 接线（重试次数改由本轮请求体决定）
+   - 问题: `AdvancedDownloader.DownloadWithRetryAsync` 的循环读 `this.config.RetryPolicy.MaxRetries`，而 `this.config` 是 DI 启动时那份；请求体的 `retryPolicy.maxRetries` 进不来，写 0 也照打 4 次（首请求 + 3 次默认重试），日志与界面都不提"没生效"。不属于"死代码"类，属于"有消费者但读错源"
+   - 关键坑: `System.Text.Json` 反序列化对缺失属性**保留 C# 初值** —— 写成 `int? MaxRetries { get; set; } = 3;` 时 null 永不出现，"没写"与"写 3"仍分不开，会把 appsettings 配 5 次的部署静默改成 3 次；必须不给初值，缺省的 3 由下载器 `?? 3` 兜底
+   - 关键坑2: 负数不能原样透传 —— 循环是 `retryCount <= maxRetries`，传 -1 一次都不打，那不叫"不重试"而是"不请求"，故负数按 0 处理并打 warning
+   - 改动: 新增 `IRetryPolicySink` + `RunRetryOptions(int? MaxRetries)`（只接一个字段）；`AdvancedDownloader` 实现 sink 并新增 `runMaxRetries`，循环改 `runMaxRetries ?? config.RetryPolicy.MaxRetries ?? 3`；`HeadlessFallbackDownloader` 转发；`CrawlerEngine.Lifecycle` 在下载策略块之后下发并打 info；`RunConfigAudit` 把 `RetryPolicy` 移入 `Applied`（22/8），`PartiallyApplied` 增到 5 项（4 个 `RetryPolicy.*` 子字段，真实决定者分别是 `AdaptiveRetryStrategy` 与 `HttpStatusPolicy`）
+   - 不接四个子字段的理由: `initialDelay` / `backoffMultiplier` / `maxDelay` 由 `AdaptiveRetryStrategy` 按域名算，`retryableStatusCodes` 由 `HttpStatusPolicy` 判；接了却没有消费者，审计表会从"只认 appsettings"变成"已生效"而行为不变，比现在谎更大
+   - 实测（假站 `/fail` 恒 500，判据 = 站点收到几次请求，统一 15 秒窗口）: 修前 `maxRetries=1` 与 `=0` 都是 3 次（请求体完全无效）；修后 `=1` 为 2 次、`=0` 为 1 次（A = B + 1，正好 1 次首请求 + N 次重试）；`configAudit` 21/9/1 → 22/8/5，`RetryPolicy` 从 ignored 移到 applied；修后打「本轮重试：最多重试 N 次」，修前全无
+   - 夹具陷阱: 500 响应体不能太短（9 字符的 `retry me` 被判 shell-only → 触发直连的 headless 兜底，凭空多一次请求，判据失真），改成 396 字节 HTML 错误页；观测窗口须短于引擎失败 requeue 间隔（实测约 23 秒），否则"再入队又打一轮"与"下载器内部重试"分不开；修前第 4 次退避 4.5s+7s 落在 15 秒窗外，绝对次数被截断但"两组相同"这一判据不受影响
+   - 语义变更: `MaxRetries` 由 `int` 改 `int?` 且无初值；对 C# 调用方源码级兼容（`int` 隐式转 `int?`），对反射读属性类型的代码不兼容（本仓无）
+   - 计数: 单测 784 → 790（+5 Fact：JSON 缺省保持 null / 显式 0 绑定 / 三态落地 / 负数按 0 / 装饰器转发；+1 InlineData：`RetryPolicy` 搬进 Applied 档）
