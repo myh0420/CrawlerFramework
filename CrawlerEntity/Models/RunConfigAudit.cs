@@ -54,6 +54,7 @@ namespace CrawlerFramework.CrawlerEntity.Models
             nameof(Configuration.AdvancedCrawlConfiguration.EnableCompression),
             nameof(Configuration.AdvancedCrawlConfiguration.RetryPolicy),
             nameof(Configuration.AdvancedCrawlConfiguration.RedirectPolicy),
+            nameof(Configuration.AdvancedCrawlConfiguration.EnableAntiBotDetection),
         ];
 
         /// <summary>
@@ -68,7 +69,6 @@ namespace CrawlerFramework.CrawlerEntity.Models
             nameof(Configuration.AdvancedCrawlConfiguration.MaxQueueSize),
             nameof(Configuration.AdvancedCrawlConfiguration.CacheSettings),
             nameof(Configuration.AdvancedCrawlConfiguration.MonitoringSettings),
-            nameof(Configuration.AdvancedCrawlConfiguration.EnableAntiBotDetection),
         ];
 
         /// <summary>
@@ -96,7 +96,8 @@ namespace CrawlerFramework.CrawlerEntity.Models
             "partiallyApplied 里的子字段仍只认 appsettings（如 proxyTestIntervalMinutes 由后台巡检读取）；" +
             "retryPolicy 的 maxRetries / initialDelay / backoffMultiplier / maxDelay 都认请求体，只有 retryableStatusCodes 不认" +
             "（现有判据是 HttpStatusPolicy 的黑名单，而配置给的是白名单语义，两者在 403/451 上结论相反，需单独一批）；" +
-            "redirectPolicy 的 crossHostRedirects / maxRedirects 都认请求体，allowedRedirectHosts 只在 crossHostRedirects=allow-list 时参与判定";
+            "redirectPolicy 的 crossHostRedirects / maxRedirects 都认请求体，allowedRedirectHosts 只在 crossHostRedirects=allow-list 时参与判定；" +
+            "enableAntiBotDetection 认请求体，但需要容器里注册了 AntiBotDetectionService，否则检测仍被跳过（启动时会打警告）";
 
         /// <summary>
         /// 判断某个字段名是否被这两张表覆盖（大小写不敏感）.

@@ -36,7 +36,7 @@ namespace CrawlerFramework.CrawlerDownloader
     /// <summary>
     /// 高级下载器，用于异步下载URL内容.
     /// </summary>
-    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IDownloadPolicySink, IRetryPolicySink, IRedirectPolicySink
+    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IDownloadPolicySink, IRetryPolicySink, IRedirectPolicySink, IAntiBotDetectionSink
     {
         /// <summary>
         /// 初始化AdvancedDownloader类的新实例.
@@ -279,7 +279,7 @@ namespace CrawlerFramework.CrawlerDownloader
                     "RespectRobotsTxt 已开启，但未注入 RobotsTxtParser，robots.txt 校验实际被跳过");
             }
 
-            if (config.EnableAntiBotDetection && this.antiBotService == null)
+            if (config.EnableAntiBotDetection == true && this.antiBotService == null)
             {
                 this.logger.LogWarning(
                     "EnableAntiBotDetection 已开启，但未注入 AntiBotDetectionService，反爬检测实际被跳过");
@@ -666,6 +666,63 @@ namespace CrawlerFramework.CrawlerDownloader
                 max is TimeSpan c ? c.TotalSeconds + "s" : "60s");
 
             return backoff;
+        }
+
+        /// <summary>
+        /// 本轮是否跑反爬检测；null = 沿用 <see cref="config"/>（appsettings）里的值.
+        /// </summary>
+        private bool? runAntiBotDetection;
+
+        /// <summary>
+        /// Gets 本轮已落地的反爬检测开关（仅测试读取；null 表示沿用配置）.
+        /// </summary>
+        internal bool? RunAntiBotDetectionForTest => this.runAntiBotDetection;
+
+        /// <summary>
+        /// Gets 实际生效的反爬检测开关.
+        /// </summary>
+        internal bool EffectiveAntiBotDetection => this.runAntiBotDetection ?? this.config.EnableAntiBotDetection == true;
+
+        /// <summary>
+        /// 应用本轮反爬检测设置.
+        /// </summary>
+        /// <param name="options">本轮设置.</param>
+        /// <remarks>
+        /// 检测的判据原来读 <c>this.config.EnableAntiBotDetection</c>，那份 config 是 DI 启动时
+        /// 从 appsettings 装配的，请求体换进来的值到不了这里：写 <c>true</c> 不会开始检测，
+        /// 写 <c>false</c> 也关不掉已配好的检测。现在逐字段回落（请求体 → 配置），
+        /// 并且没表态时保持原值 —— 缺省 <c>false</c> 不能把 appsettings 的 <c>true</c> 顶掉。
+        /// </remarks>
+        public void ApplyAntiBotDetection(RunAntiBotOptions options)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+
+            this.runAntiBotDetection = options.Enabled;
+            var effective = this.EffectiveAntiBotDetection;
+
+            if (options.Enabled is null)
+            {
+                this.logger.LogDebug(
+                    "请求体没有 enableAntiBotDetection，沿用配置值：{Value}",
+                    effective);
+                return;
+            }
+
+            if (!effective)
+            {
+                this.logger.LogInformation("本轮反爬检测：关闭（请求体 enableAntiBotDetection=false，抓取成功后不做检测）");
+                return;
+            }
+
+            if (this.antiBotService == null)
+            {
+                // 与构造期那条警告同一个问题：开关开了但没有服务，检测实际被跳过
+                this.logger.LogWarning(
+                    "本轮反爬检测：请求体要求开启（enableAntiBotDetection=true），但未注入 AntiBotDetectionService，检测仍被跳过");
+                return;
+            }
+
+            this.logger.LogInformation("本轮反爬检测：开启（请求体 enableAntiBotDetection=true，抓取成功后检测是否被拦）");
         }
 
         /// <summary>
@@ -1324,8 +1381,8 @@ namespace CrawlerFramework.CrawlerDownloader
 
                     if (result.IsSuccess)
                     {
-                        // 检查反爬虫
-                        if (this.antiBotService != null && this.config.EnableAntiBotDetection)
+                        // 检查反爬虫（开关取本轮值：请求体写了就听请求体，没写才用 appsettings）
+                        if (this.antiBotService != null && this.EffectiveAntiBotDetection)
                         {
                             var antiBotResult = await this.antiBotService.DetectAsync(
                                 CreateMockResponse(result),
@@ -1352,6 +1409,11 @@ namespace CrawlerFramework.CrawlerDownloader
                                     }
 
                                     retryCount++;
+
+                                    // 重试预算用尽时会落到循环外的统一失败处理：把这次的反爬异常留给它，
+                                    // 否则拦截结论会丢成 ErrorType=Other（实测表现：/errors/statistics 的 antiBotErrors 恒为 0，
+                                    // 而页面明明被判了 JS 挑战）
+                                    lastException = antiBotException;
                                     continue;
                                 }
                                 else

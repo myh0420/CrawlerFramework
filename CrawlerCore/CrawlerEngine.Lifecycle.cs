@@ -133,6 +133,28 @@ public partial class CrawlerEngine
                 this.downloader?.GetType().Name ?? "null");
         }
 
+        // enableAntiBotDetection 以前只从 appsettings 的 AntiBot:EnableDetection 读：
+        // 请求体写 true 不会开始检测，写 false 也关不掉已配好的检测。
+        // 字段改可空之后，"没表态"沿用当前值，"明确写"才生效
+        if (this.downloader is IAntiBotDetectionSink antiBotSink)
+        {
+            antiBotSink.ApplyAntiBotDetection(new RunAntiBotOptions(config.EnableAntiBotDetection));
+
+            if (config.EnableAntiBotDetection is bool antiBot)
+            {
+                this.logger.LogInformation(
+                    "本轮反爬检测：{State}（请求体 enableAntiBotDetection={Value}）",
+                    antiBot ? "开启" : "关闭",
+                    antiBot);
+            }
+        }
+        else if (config.EnableAntiBotDetection is not null)
+        {
+            this.logger.LogWarning(
+                "下载器 {Type} 不接收反爬检测设置（未实现 IAntiBotDetectionSink），本轮 enableAntiBotDetection 不生效",
+                this.downloader?.GetType().Name ?? "null");
+        }
+
         // proxySettings 以前唯一的消费点是下载器构造函数（DI 启动时那份 appsettings），
         // 请求体里的 enabled / proxyUrls / rotationStrategy 全都没有出口。
         // enabled 可空：没写就沿用当前设置，别把运维配好的代理悄悄关掉

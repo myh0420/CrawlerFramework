@@ -107,9 +107,14 @@ public class AdvancedCrawlConfiguration : CrawlConfiguration
     /// </summary>
     public DataCleaningSettings DataCleaningSettings { get; set; } = new DataCleaningSettings();
     /// <summary>
-    /// 是否启用反机器人检测
+    /// 是否在抓取成功后跑一遍反爬检测；null = 沿用 appsettings 的 <c>AntiBot:EnableDetection</c>.
     /// </summary>
-    public bool EnableAntiBotDetection { get; set; }
+    /// <remarks>
+    /// 原来是非空 <c>bool</c> 默认 <c>false</c>：请求体不写这个字段，反序列化结果就是 <c>false</c>，
+    /// 一旦接线就会把 appsettings 里配着 <c>true</c> 的部署静默关掉。改成可空之后，
+    /// "没表态"与"明确关掉"才分得开。
+    /// </remarks>
+    public bool? EnableAntiBotDetection { get; set; }
 
     // 插件配置
     /// <summary>

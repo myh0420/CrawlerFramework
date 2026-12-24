@@ -85,6 +85,8 @@ public class RunConfigAuditTests
     [InlineData(nameof(AdvancedCrawlConfiguration.IncludeRawData))]
     [InlineData(nameof(AdvancedCrawlConfiguration.EnableCompression))]
     [InlineData(nameof(AdvancedCrawlConfiguration.RetryPolicy))]
+    [InlineData(nameof(AdvancedCrawlConfiguration.RedirectPolicy))]
+    [InlineData(nameof(AdvancedCrawlConfiguration.EnableAntiBotDetection))]
     public void NewlyWiredFieldsAreMarkedApplied(string propertyName)
     {
         Assert.Contains(propertyName, RunConfigAudit.Applied);
@@ -96,7 +98,6 @@ public class RunConfigAuditTests
     /// </summary>
     [Theory]
     [InlineData(nameof(CrawlConfiguration.StorageType))]
-    [InlineData(nameof(AdvancedCrawlConfiguration.EnableAntiBotDetection))]
     public void KnownIgnoredFieldsStayIgnored(string propertyName)
     {
         Assert.Contains(propertyName, RunConfigAudit.Ignored);

@@ -17,7 +17,7 @@ namespace CrawlerFramework.CrawlerDownloader.Headless;
 /// <para>之所以用装饰器而不是纯插件：引擎的插件链优先于默认下载器，若直接把浏览器下载器注册为插件，会变成"浏览器优先"，
 /// 与本意相反。把它注册为容器中的 IDownloader 即可得到 HTTP 优先的顺序。</para>
 /// </remarks>
-public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IHeadlessRenderSink, IDownloadPolicySink, IRetryPolicySink, IRedirectPolicySink
+public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IHeadlessRenderSink, IDownloadPolicySink, IRetryPolicySink, IRedirectPolicySink, IAntiBotDetectionSink
 {
     /// <summary>
     /// 主下载器（直连）。
@@ -172,6 +172,29 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IReque
         if (this.fallback is IRetryPolicySink fallbackSink)
         {
             fallbackSink.ApplyRetryPolicy(options);
+        }
+    }
+
+    /// <summary>
+    /// 应用本轮反爬检测设置.
+    /// </summary>
+    /// <param name="options">本轮设置.</param>
+    /// <remarks>
+    /// 只转发。检测在真正抓取的那一层（以及兜底渲染那一层）里跑，壳这一层不重复判 ——
+    /// 上一项（第 67 项）就是因为壳漏实现 sink 接口，引擎的 <c>is</c> 判断不成立，整块设置被静默跳过。
+    /// </remarks>
+    public void ApplyAntiBotDetection(RunAntiBotOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        if (this.primary is IAntiBotDetectionSink primarySink)
+        {
+            primarySink.ApplyAntiBotDetection(options);
+        }
+
+        if (this.fallback is IAntiBotDetectionSink fallbackSink)
+        {
+            fallbackSink.ApplyAntiBotDetection(options);
         }
     }
 
