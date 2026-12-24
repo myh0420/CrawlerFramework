@@ -1969,6 +1969,39 @@ A 组修后严格 `1s × 2^n`，日志打「本轮退避：基数 1s、乘数 2�
 
 **注意**：`same-host` 是严格主机相等，不看端口也不看子域 —— `example.com` 跳 `www.example.com` 会被拒，要容忍子域请用 `allow-list` + `*.example.com`。
 
+### 7.26 反爬检测开关（`enableAntiBotDetection`）
+
+`control/start` 的 `enableAntiBotDetection` 以前是一个没有电线的开关：下载器判据读的是 DI 启动时那份配置，请求体里的值没有任何下发通道，写 `true` 不会开始检测、写 `false` 也关不掉已配好的检测，两种情况都没有日志。
+
+现在是字段级三态：
+
+| 请求体 | 行为 |
+| --- | --- |
+| `true` | 本轮开启；`AntiBotDetectionService` 没注入时打警告并跳过 |
+| `false` | 本轮关闭（显式关，优先于配置） |
+| 不写 | 沿用配置值，不覆盖 |
+
+为什么必须是"三态"而不是 `bool`：`false` 和"没写"在 JSON 里都是 falsy，如果下发层收 `bool`，每次 `control/start` 都会顺手把运维配好的检测关掉。
+
+**开启后会做什么**：抓取成功且内容体非空时跑检测（内置判据含 JS 挑战页特征词），命中即判失败：`ErrorType=AntiBot`、`StatusCode=403`，并且**不落无头浏览器兜底**（换个客户端去撞同一堵墙只会再被拦一次）。
+
+**关于 appsettings 的 `crawlerConfig:AntiBot:enableDetection`**：这个键在 Monitor 里**不生效**。宿主调的是 `AddAdvancedCrawler()`（不带 configure 回调），容器里的 `AdvancedCrawlConfiguration` 是出厂默认对象，appsettings 的这份值进不去。启动时如果两边不一致会打一条警告，把事实说清楚；本轮没有把它接上，因为仓库默认值是 `true`，接上等于让所有按默认配置启动的实例升级后立刻开始检测 —— 那是一个需要单独决定的默认行为变更。要按轮次控制，请用请求体。
+
+**实测**（假站返回含 `Checking your browser` 的正文页，判据 = 站点收到的请求行 + `/api/Monitor/urls`）
+
+| 请求体 | 修前 | 修后 |
+| --- | --- | --- |
+| `true` | 200 / 569 字符，判定成功（检测没跑） | 403 `AntiBot`，`JavaScript challenge detected`，站点只收 1 次请求 |
+| `false` | 200 / 569 | 200 / 569，日志「本轮反爬检测：关闭」 |
+| 不写 | 200 / 569 | 200 / 569，无检测日志（沿用出厂默认 `false`） |
+
+`configAudit` 变为 `24 / 7 / 3`：`EnableAntiBotDetection` 从"只认 appsettings"挪进 applied。
+
+**顺带修掉的一个记账错误**：反爬拦截属于"可自动恢复"，会先走一次重试；以前重试预算用尽后落到统一失败处理时，反爬异常没被带出去，结果被记成 `ErrorType=Other`，兜底层认不出来就去起了浏览器。现在拦截结论一路带到终局（403 + `AntiBot`），日志里会出现 `skip headless fallback`。
+
+**遗留**：`/api/Monitor/errors/statistics` 的 `antiBotErrors` 目前仍是 `0`，反爬失败没有进这个计数通道（既有口径问题，未在本轮修改）。
+
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。

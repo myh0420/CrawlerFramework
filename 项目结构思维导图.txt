@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 836 个测试
+    ├── CrawlerCore.Tests                     # 844 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -974,3 +974,14 @@ CrawlerMonitor
    - 边界: `same-host` 是严格主机相等，`example.com → www.example.com` 会被拒（要容忍子域用 `allow-list` + `*.example.com`）；只比 Host 字符串，端口变化不算跨主机；https 场景未复现（假站为 http 明文），判据全部来自 http
    - 顺带: 清掉 `SendFollowingRedirectsAsync` 上两个早已不存在的 param 文档（CS1572），cref 从 `MaxManualRedirects` 改成 `EffectiveMaxRedirects`
    - 计数: 单测 803 → 836（+33：策略名解析 12 / 主机标签边界 9 / 空名单 1 / 不表态保持历史 1 / 写错往严 1 / 上限小于 1 按 1 1 / 回落配置 1 / same-host 拦截 1 / 默认照跟护栏 1 / allow-list 放行 1 / allow-list 空名单 1 / maxRedirects 生效 1 / 审计分档 1 / 装饰器转发 1）
+
+- 功能点 68: 反爬检测开关接线（`enableAntiBotDetection`）
+   - 问题: `enableAntiBotDetection` 是个没有电线的开关。`AdvancedCrawlConfiguration.EnableAntiBotDetection` 是 `bool`（缺省 false），下载器运行期判据读的是 DI 启动时注入的那份 config，请求体换进来的值没有任何下发通道。写 `true` 不会开始检测、写 `false` 关不掉已配好的检测，且两种情况都没有日志 —— 漏报（以为在检测其实没检测，挑战页当正文入库）与误关（请求体若按 `bool` 下发，不带字段就会把配置关掉）同时存在
+   - 改动: 新增 `IAntiBotDetectionSink` + `RunAntiBotOptions(bool? Enabled)`（三态：true / false / 不写沿用配置）；`EnableAntiBotDetection` 改 `bool?`；`AdvancedDownloader` 实现 sink 并改运行期判据为 `antiBotService != null && EffectiveAntiBotDetection`；`HeadlessFallbackDownloader` 补实现并转发；引擎 Lifecycle 下发本轮值 + 不支持接口时 Warning；`RunConfigAudit` Applied 23→24、Ignored 8→7
+   - 关键坑1（新发现，影响面比本项大）: Monitor 宿主调的是 `services.AddAdvancedCrawler()`（不带 configure 回调），容器里的 `AdvancedCrawlConfiguration` 是出厂默认对象 → `appsettings` 的 `crawlerConfig:AntiBot:enableDetection` **从未进过容器**。第 66 项写的"没表态就沿用配置"，在 Monitor 里沿用的其实是出厂默认。本批不擅自把 appsettings 接上（仓库默认 true，接上等于让所有默认实例升级后立刻开检测），改为启动时值不一致打 Warning
+   - 关键坑2: 装饰器壳漏实现接口 = 整块策略静默跳过。这是第 67 项的原样复现，接线时优先确认 `HeadlessFallbackDownloader` 是否实现新接口
+   - 关键坑3: 反爬拦截被记成 `ErrorType=Other`。`AntiBotException` 属于可自动恢复 → 先重试一次 → 预算用尽落到循环外统一失败处理，而反爬这一支没把异常交给它 → `GetErrorType` 给 `Other` → 兜底层 `IsBlockedResult`（只认 403/429/AntiBot/RateLimited）认不出 → 起无头浏览器再撞同一个站，被封页面多挨一次请求。修法：重试前把 `antiBotException` 留给统一失败处理，终局变成 403 + AntiBot
+   - 实测（假站返回含 `Checking your browser` 的正文页，判据 = 站点收到的请求行）: 核心组 body `true` 修前 200/569 判成功（检测没跑）、修后 403 AntiBot 只收 1 次请求；护栏组 body `false` 修前修后均 200/569（修后日志「本轮反爬检测：关闭」）；护栏组不写字段修前修后均 200/569（沿用出厂默认 false）；`configAudit` 23/8/3 → 24/7/3
+   - 边界: 没有真实 Cloudflare/Turnstile 环境，判定"检测已执行"靠假站 + 内置 JS 挑战判据词，不断言真实反爬站识别率；请求体字段名写错不会被识别也不告警
+   - 遗留: `/api/Monitor/errors/statistics` 的 `antiBotErrors` 仍为 0，反爬失败没进该计数通道（既有口径问题，未扩大改动面）
+   - 计数: 单测 836 → 844（+8：三态不覆盖配置 1 / true 开 1 / false 关 1 / 开启时真判 AntiBot 失败 1 / 关闭时同页成功 1 / 自动恢复重试耗尽仍保 AntiBot+403 1 / 装饰器转发 1 / 审计分档 1）
