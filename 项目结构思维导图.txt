@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 687 个测试
+    ├── CrawlerCore.Tests                     # 703 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -838,3 +838,23 @@ CrawlerMonitor
    - 边界: 站点要求超 `MaxCooldownSeconds` 时按上限执行（要 3600s → 600s，日志标注"已知偏差"）；下载器内部只遵守到 60s；多个 `Retry-After` 头只取第一个可解析值；503 不做整域冷却；不加开关（不是可选项）；`RateLimitDetector` 那段死代码保持原样（改它要先改 `IsSuccess` 的前置条件）
    - 测试坑: 接口加可选参数后，既有 Moq 断言 `Verify(s => s.ReportDomainBlock(a, b))` 等价于"断言第三参为 null"，真实调用传 30 会假红 → 三处补 `It.IsAny<double?>()`
    - 计数: 单测 667 → 687（+20：RetryAfterHeaderTests 14 条 / 管理器 4 条 / 引擎 2 条，另同步 3 条既有断言）
+
+57. **线程池边界与判据（配置即上限 / 按每 worker 积压扩容 / 在途未清不缩容）**
+   - 缺陷一（上限不是配置）: `maxWorkerCount` 写死 `Environment.ProcessorCount * 4` 且 readonly，`maxConcurrentTasks` 只喂给初始 spawn → 配 2 也能涨到 4/8/16；README 与 `BasicConfig` 注释写的却是"最大并发任务数"
+   - 缺陷二（扩容判据踩不到）: 条件是 `queueLength > queueThresholdHigh(默认 50) && backlogPerWorker >= 4`，而队列被 worker 实时消费 —— 60 页配 2 个 worker 在第一个 5 秒采样点就掉到 50 以下；缩到 1 之后的 12 条晚到种子（队列 11~12）永远够不着
+   - 缺陷三（缩容不看在途 + 阈值塌陷）: 缩容只看 `queueLength < 10`，队列空但在途 2 个也砍线程；`AdaptiveThresholdManager` 历史全 0 时 `maxChange=(int)(0*0.3)=0` 把高阈值压成 0、低阈值仍为 5 → "低阈值 > 高阈值"
+   - 修法: 新增 `CrawlerCore\Services\WorkerPoolTuner.cs`（`Decide` / `TryComputeThresholds`）+ `WorkerPoolDecision`（GrowBy/ShrinkBy/NextLowQueueStreak/Reason），引擎只执行决策
+   - 上限: `StartAsync` 里 `maxWorkerCount = Math.Max(minWorkerCount, workerCount)`，自适应只在 `[1, 配置值]` 内伸缩，启动打日志"工作线程池上限：N"
+   - 扩容: 主判据 `backlogPerWorker >= MinBacklogPerWorker(4)`，绝对阈值改为 `||` 补充；单周期最多 +4，且不超过剩余空间
+   - 缩容: 加 `inFlight == 0`（auto-stop 早就是这么判的，缩容这处漏了）；保留连续 2 次偏低的滞回；单周期最多 −2
+   - 阈值: `TryComputeThresholds` 把 `minWorkers*2` 下限放到收敛之后，`low > high` 时压回高阈值；样本不足 10 返回 false 不改动
+   - `inFlight` 只读一次: 缩容与 auto-stop 共用同一个 `Volatile.Read(ref inFlightRequests)`，避免两处错位
+   - 实测 A（12 页晚到种子，假站每页 1.2s，`maxConcurrentTasks=2`、域名并发 2，先跑 3 页快站页等 13s 让池子缩到 1）:
+     修前: 只有 `Decreased worker count to 1 due to low queue length (0)`，此后无扩容；假站最大并发 1；12 页 17.16s
+     修后: 同一次缩容（日志带 `0 queued, 0 in flight`）后 `Increased worker count to 2 due to backlog (11 queued, 1 in flight): 积压 11 条 / 1 个 worker（每个 11 条）`；假站最大并发 2；12 页 10.52s
+   - 实测 B（60 页慢站每页 1.2s，`maxConcurrentTasks=2`，appsettings `perDomainMaxConcurrency=8`）:
+     修前: `Increased worker count to 4 due to high queue length (52)` + Worker 3/4 started；假站最大并发 4；60 页 34.78s
+     修后: 只打上限日志、无扩容；假站最大并发 2；60 页 39.35s（慢 13%，配 2 就真跑 2 的代价）
+   - 旁证: 同一份修前代码、60 页、每页 300ms、域名并发仍是模板默认 2 → 32.54s 跑完且一条扩容日志都没有（队列在首个采样点前已被消费到 50 以下）
+   - 边界: 扩容粒度仍是 5 秒采样（12 页只有一次扩容机会）；库调用方 `StartAsync()` 默认 5 时不再涨到机器上限（配置即上限）；顺带发现 **未修**：`control/start` 请求体里的 `perDomainMaxConcurrency` 不生效，门控读 `appsettings.json`；"在途为 0"靠单测钉住（那一拍在 E2E 里太短）
+   - 计数: 单测 687 → 703（+16：`WorkerPoolTunerTests` 11 条 Decide + 5 条 TryComputeThresholds）
