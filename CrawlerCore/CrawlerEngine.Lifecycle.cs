@@ -137,6 +137,39 @@ public partial class CrawlerEngine
             }
         }
 
+        // enableJavascript / javascriptWaitForSelectors / javascriptTimeoutSeconds 三个字段
+        // 以前只存在于请求体和审计表的 Ignored 里：改请求体不生效，真正决定渲染的是 DI 那份 HeadlessOptions。
+        // enableJavascript 可空：没写就沿用当前策略，别把运维配好的兜底渲染悄悄关掉
+        if (this.downloader is IHeadlessRenderSink headlessSink)
+        {
+            var selectors = config.JavascriptWaitForSelectors ?? [];
+            var jsSeconds = config.JavascriptTimeoutSeconds;
+            headlessSink.ApplyHeadlessOptions(new RunHeadlessOptions(
+                config.EnableJavascript,
+                selectors,
+                jsSeconds));
+
+            if (config.EnableJavascript == false)
+            {
+                this.logger.LogInformation("本轮 JS 渲染：关闭（请求体 enableJavascript=false，壳页按 shell-only 记账，不起浏览器）");
+            }
+            else if (config.EnableJavascript == true)
+            {
+                this.logger.LogInformation(
+                    "本轮 JS 渲染：允许（导航上限 {Seconds}s，等待 {Count} 个选择器）",
+                    jsSeconds > 0 ? jsSeconds : 30,
+                    selectors.Length);
+            }
+            else if (selectors.Length > 0 || jsSeconds > 0)
+            {
+                // 没表态但给了子字段：子字段照样生效，只有"要不要渲染"沿用
+                this.logger.LogInformation(
+                    "本轮 JS 渲染：沿用（选择器 {Count} 个，导航上限 {Seconds}s 来自请求体）",
+                    selectors.Length,
+                    jsSeconds);
+            }
+        }
+
         // 使用配置中的并发任务数，或默认值
         int workerCount = config.MaxConcurrentTasks > 0 ? config.MaxConcurrentTasks : 5;
         await this.StartAsync(workerCount, jobId);

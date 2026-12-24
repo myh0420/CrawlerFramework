@@ -61,9 +61,17 @@ public class AdvancedCrawlConfiguration : CrawlConfiguration
     public int PerDomainMaxConcurrency { get; set; }
 
     /// <summary>
-    /// 是否启用JavaScript渲染
+    /// Gets or sets a value indicating whether 是否允许浏览器兜底渲染.
     /// </summary>
-    public bool EnableJavascript { get; set; } = false;
+    /// <remarks>
+    /// <para>可空：<c>null</c>（默认）= 请求体没表态，沿用当前（appsettings 配的策略）；
+    /// <c>false</c> = 本轮明确禁止渲染，判定为壳页的页面按 shell-only 记账、不再起浏览器；
+    /// <c>true</c> = 允许渲染。</para>
+    /// <para>改成可空是因为旧的 <c>bool</c> 默认 <c>false</c> 一旦接线就等于"默认关掉兜底"：
+    /// 请求体不写这个字段的调用方会突然失去 SPA 渲染能力，而且日志里看不出是默认值干的。
+    /// 与 <c>proxySettings.enabled</c> 同一个理由 —— 默认值不能替用户做降低能力的决定。</para>
+    /// </remarks>
+    public bool? EnableJavascript { get; set; }
     /// <summary>
     /// JavaScript等待选择器数组
     /// </summary>

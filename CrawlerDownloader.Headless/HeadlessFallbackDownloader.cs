@@ -17,7 +17,7 @@ namespace CrawlerFramework.CrawlerDownloader.Headless;
 /// <para>之所以用装饰器而不是纯插件：引擎的插件链优先于默认下载器，若直接把浏览器下载器注册为插件，会变成"浏览器优先"，
 /// 与本意相反。把它注册为容器中的 IDownloader 即可得到 HTTP 优先的顺序。</para>
 /// </remarks>
-public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink
+public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IHeadlessRenderSink
 {
     /// <summary>
     /// 主下载器（直连）。
@@ -28,6 +28,16 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IReque
     /// 兜底下载器（浏览器渲染）。
     /// </summary>
     private readonly IDownloader fallback;
+
+    /// <summary>
+    /// 本轮是否允许渲染；null 表示请求体没表态。
+    /// </summary>
+    private bool? javascriptEnabled;
+
+    /// <summary>
+    /// 本轮渲染墙钟上限（秒）；小于等于 0 表示用配置值。
+    /// </summary>
+    private int javascriptTimeoutSeconds;
 
     /// <summary>
     /// 日志记录器。
@@ -142,6 +152,40 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IReque
         }
 
         return applied;
+    }
+
+    /// <summary>
+    /// 应用本轮渲染设置.
+    /// </summary>
+    /// <param name="options">本轮设置.</param>
+    /// <remarks>
+    /// 这一层只做两件事：记住"是否允许渲染"（决定要不要起浏览器），把选择器与上限继续转给
+    /// 真正渲染的下载器。判断是否渲染放在 <see cref="DownloadAsync"/> 里，
+    /// 因为只有拿到直连结果之后才知道这一页是不是壳。
+    /// </remarks>
+    public void ApplyHeadlessOptions(RunHeadlessOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        this.javascriptEnabled = options.Enabled;
+        this.javascriptTimeoutSeconds = options.TimeoutSeconds;
+
+        if (options.Enabled == false)
+        {
+            this.logger.LogWarning(
+                "本轮关闭 JS 渲染（enableJavascript=false）：判定为壳页的页面不再启动浏览器，按 shell-only 记账");
+        }
+        else if (options.Enabled == true)
+        {
+            this.logger.LogInformation("本轮允许 JS 渲染（enableJavascript=true）");
+        }
+
+        // 上限从这一层就能收紧：外壳的 deadline 与浏览器内部的导航超时是两道闸，
+        // 只改内层的话，请求体给 2 秒仍会等满外层 45 秒
+        if (this.fallback is IHeadlessRenderSink fallbackSink)
+        {
+            fallbackSink.ApplyHeadlessOptions(options);
+        }
     }
 
     /// <summary>
@@ -278,6 +322,24 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IReque
             HeadlessRenderPolicy.VisibleTextLength(httpResult?.Content),
             request.Url);
 
+        // 请求体明确关掉渲染：这一页确实需要 JS，但这一轮不允许起浏览器。
+        // 不能静静地返回直连结果 —— 那会让 SPA 站点以"0 失败"掩盖一堆空内容（ContentQuality=ShellOnly 才是实话）
+        if (this.javascriptEnabled == false)
+        {
+            if (httpResult != null)
+            {
+                this.MarkShellOnly(httpResult, request.Url, "JS rendering disabled by request (enableJavascript=false)");
+            }
+
+            return httpResult ?? new DownloadResult
+            {
+                Url = request.Url,
+                IsSuccess = false,
+                ErrorType = "HeadlessDisabled",
+                ErrorMessage = "JS rendering disabled by request and primary returned no result",
+            };
+        }
+
         // 浏览器通路被隔离时跳过调用，直接落到下面"兜底失败"的处理：坏掉的浏览器
         // 不该让每一页都白等一个超时，但内容仍要按"判定需要渲染却没渲染出来"记账
         DownloadResult? rendered = null;
@@ -378,6 +440,14 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IReque
     private async Task<DownloadResult?> RenderWithDeadlineAsync(CrawlRequest request)
     {
         var timeout = this.FallbackTimeout > TimeSpan.Zero ? this.FallbackTimeout : this.fallback.Timeout;
+        if (this.javascriptTimeoutSeconds > 0)
+        {
+            // 请求体给了更紧的上限就照办：外壳这道闸比浏览器内部那道更外圈，
+            // 不在这里收口的话，2 秒的预算仍会被外层 45 秒放大
+            var requested = TimeSpan.FromSeconds(this.javascriptTimeoutSeconds);
+            timeout = timeout > TimeSpan.Zero && timeout < requested ? timeout : requested;
+        }
+
         if (timeout <= TimeSpan.Zero)
         {
             timeout = TimeSpan.FromSeconds(45);

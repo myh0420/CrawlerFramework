@@ -47,6 +47,9 @@ namespace CrawlerFramework.CrawlerEntity.Models
             nameof(Configuration.CrawlConfiguration.SeedUrls),
             nameof(Configuration.CrawlConfiguration.FollowRedirects),
             nameof(Configuration.AdvancedCrawlConfiguration.ProxySettings),
+            nameof(Configuration.AdvancedCrawlConfiguration.EnableJavascript),
+            nameof(Configuration.AdvancedCrawlConfiguration.JavascriptWaitForSelectors),
+            nameof(Configuration.AdvancedCrawlConfiguration.JavascriptTimeoutSeconds),
         ];
 
         /// <summary>
@@ -63,9 +66,6 @@ namespace CrawlerFramework.CrawlerEntity.Models
             nameof(Configuration.AdvancedCrawlConfiguration.RetryPolicy),
             nameof(Configuration.AdvancedCrawlConfiguration.CacheSettings),
             nameof(Configuration.AdvancedCrawlConfiguration.MonitoringSettings),
-            nameof(Configuration.AdvancedCrawlConfiguration.EnableJavascript),
-            nameof(Configuration.AdvancedCrawlConfiguration.JavascriptWaitForSelectors),
-            nameof(Configuration.AdvancedCrawlConfiguration.JavascriptTimeoutSeconds),
             nameof(Configuration.AdvancedCrawlConfiguration.IncludeRawData),
             nameof(Configuration.AdvancedCrawlConfiguration.EnableAntiBotDetection),
         ];

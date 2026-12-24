@@ -15,12 +15,22 @@ namespace CrawlerFramework.CrawlerDownloader.Headless;
 /// <para>作为下载器插件使用：优先级低于 AdvancedDownloader，只有在直连抓取拿不到有效内容时才会被调用。</para>
 /// <para>浏览器实例全局复用，每次请求只新建 Context/Page，避免反复启动浏览器带来的秒级开销。</para>
 /// </remarks>
-public class HeadlessDownloader : IDownloader, IPlugin
+public class HeadlessDownloader : IDownloader, IPlugin, IHeadlessRenderSink
 {
     /// <summary>
     /// 日志记录器。
     /// </summary>
     private readonly ILogger<HeadlessDownloader> logger;
+
+    /// <summary>
+    /// 本轮需要在页面上等到的选择器；空表示只等网络静默。
+    /// </summary>
+    private IReadOnlyList<string> runtimeWaitSelectors = [];
+
+    /// <summary>
+    /// 本轮导航上限（秒）；小于等于 0 表示用 <see cref="HeadlessOptions.NavigationTimeout"/>。
+    /// </summary>
+    private int runtimeTimeoutSeconds;
 
     /// <summary>
     /// 配置。
@@ -171,6 +181,40 @@ public class HeadlessDownloader : IDownloader, IPlugin
         }
     }
 
+    /// <summary>
+    /// 应用本轮渲染设置.
+    /// </summary>
+    /// <param name="options">本轮设置.</param>
+    /// <remarks>
+    /// 这里只记"怎么等"（选择器、导航上限）。"要不要渲染"由外壳
+    /// <c>HeadlessFallbackDownloader</c> 决定 —— 它拿到直连结果才知道这一页是不是壳，
+    /// 在这层判断会变成"先起浏览器再看要不要用"。
+    /// </remarks>
+    public void ApplyHeadlessOptions(RunHeadlessOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        this.runtimeWaitSelectors = options.WaitForSelectors ?? [];
+        this.runtimeTimeoutSeconds = options.TimeoutSeconds;
+
+        if (this.runtimeWaitSelectors.Count > 0)
+        {
+            this.logger.LogInformation(
+                "本轮渲染：导航上限 {Seconds}s，等待 {Count} 个选择器（{Selectors}）",
+                this.EffectiveNavigationTimeout.TotalSeconds,
+                this.runtimeWaitSelectors.Count,
+                string.Join(", ", this.runtimeWaitSelectors));
+        }
+    }
+
+    /// <summary>
+    /// Gets 本次导航实际使用的上限.
+    /// </summary>
+    private TimeSpan EffectiveNavigationTimeout =>
+        this.runtimeTimeoutSeconds > 0
+            ? TimeSpan.FromSeconds(this.runtimeTimeoutSeconds)
+            : this.options.NavigationTimeout;
+
     /// <inheritdoc/>
     public async Task<DownloadResult> DownloadAsync(CrawlRequest request)
     {
@@ -216,7 +260,7 @@ public class HeadlessDownloader : IDownloader, IPlugin
             }
 
             var page = await context.NewPageAsync();
-            page.SetDefaultTimeout((float)this.options.NavigationTimeout.TotalMilliseconds);
+            page.SetDefaultTimeout((float)this.EffectiveNavigationTimeout.TotalMilliseconds);
 
             // 渲染前挂监听：SPA 的正文常来自接口 JSON，DOM 里反而拿不到
             ApiResponseCollector? apiCollector = null;
@@ -248,8 +292,30 @@ public class HeadlessDownloader : IDownloader, IPlugin
             var response = await page.GotoAsync(request.Url, new PageGotoOptions
             {
                 WaitUntil = WaitUntilState.DOMContentLoaded,
-                Timeout = (float)this.options.NavigationTimeout.TotalMilliseconds,
+                Timeout = (float)this.EffectiveNavigationTimeout.TotalMilliseconds,
             });
+
+            // 请求体点名要等的选择器：SPA 把正文挂在某个节点上时，只等 NetworkIdle
+            // 可能在接口回来之前就取 DOM（拿到空列表）。等不到不失败——超时记 debug 继续取当前 DOM，
+            // 因为"缺一个选择器"不等于"整页没抓到"，真正的好坏由可见文字量判断
+            foreach (var selector in this.runtimeWaitSelectors)
+            {
+                if (string.IsNullOrWhiteSpace(selector))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    await page.WaitForSelectorAsync(
+                        selector,
+                        new PageWaitForSelectorOptions { Timeout = (float)this.EffectiveNavigationTimeout.TotalMilliseconds });
+                }
+                catch (PlaywrightException ex)
+                {
+                    this.logger.LogDebug(ex, "等待选择器超时，继续取当前 DOM: {Selector} @ {Url}", selector, request.Url);
+                }
+            }
 
             // 等待异步渲染完成；长轮询页面不会进入 idle，超时后继续取当前 DOM
             try

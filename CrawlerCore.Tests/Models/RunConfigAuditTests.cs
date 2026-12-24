@@ -78,6 +78,10 @@ public class RunConfigAuditTests
     [InlineData(nameof(CrawlConfiguration.TimeoutSeconds))]
     [InlineData(nameof(CrawlConfiguration.SeedUrls))]
     [InlineData(nameof(CrawlConfiguration.FollowRedirects))]
+    [InlineData(nameof(AdvancedCrawlConfiguration.ProxySettings))]
+    [InlineData(nameof(AdvancedCrawlConfiguration.EnableJavascript))]
+    [InlineData(nameof(AdvancedCrawlConfiguration.JavascriptWaitForSelectors))]
+    [InlineData(nameof(AdvancedCrawlConfiguration.JavascriptTimeoutSeconds))]
     public void NewlyWiredFieldsAreMarkedApplied(string propertyName)
     {
         Assert.Contains(propertyName, RunConfigAudit.Applied);
@@ -90,7 +94,6 @@ public class RunConfigAuditTests
     [Theory]
     [InlineData(nameof(CrawlConfiguration.StorageType))]
     [InlineData(nameof(AdvancedCrawlConfiguration.IncludeRawData))]
-    [InlineData(nameof(AdvancedCrawlConfiguration.EnableJavascript))]
     public void KnownIgnoredFieldsStayIgnored(string propertyName)
     {
         Assert.Contains(propertyName, RunConfigAudit.Ignored);
