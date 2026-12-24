@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 725 个测试
+    ├── CrawlerCore.Tests                     # 732 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -874,3 +874,14 @@ CrawlerMonitor
    - 顺带发现（**未修**）: 域名原子门控 `IAtomicDomainGate.TryReserveSlot` 的冷却间隔取自 DI 时读到的 `Basic:RequestDelay`，请求体的 `requestDelay` 到不了那里 → 第一次跑（appsettings 500ms、body 0）时每页间隔稳定 500ms、峰值并发恒 1，"并发上限 6"根本没机会被用到，限速先把并发锁死了
    - 边界: 只接线 3 个（余 15 个仍只认 appsettings，`timeoutSeconds`/`followRedirects`/`seedUrls` 性价比最高）；`0=沿用` 仍是 int 而非可空，UI 回填当前值再提交会覆盖 appsettings；`maxPages` 不清退已接受 URL、重试不计入；重置白名单不清退已入队 URL；`configAudit` 是静态清单，不代表"你填的值一定改变了本轮行为"
    - 计数: 单测 703 → 725（+22：`RunConfigAuditTests` 反射遍历请求体全部属性必须归档 / `RunScopeConfigTests` 页数·白名单·并发转发与钳位 / `CrawlerEngineRunScopeTests` `StartAsync(config)` 三限制真转发、未填白名单下发空数组）
+59. **`requestDelay` 接到域名门控（以前只在站点声明 Crawl-delay 时才被读到 / 只收紧不放松）**
+   - 缺陷: `config.RequestDelay` 全仓库只有一个消费者 `ApplyRobotsCrawlDelay`，而它第一行 `if (siteDelay <= TimeSpan.Zero) return;` —— 站点 robots.txt 不写 `Crawl-delay`（绝大多数站点）时请求体写 100ms 还是 800ms 行为一样，都是背靠背地打；门控真正读的是 DI 时从 `Basic:RequestDelay` 灌进去的副本
+   - 实测缺陷: body `requestDelay=800ms` + appsettings `requestDelay=0` → 6 页 0.183s 打完、页间均值 0.037s、峰值并发 2
+   - 修法: `IDomainDelayManager.SetDefaultRequestDelay(TimeSpan)` 返回实际生效值；`SimpleDomainDelayManager` 三个语义 —— 只收紧不放松（`clamped <= current` 直接沿用现值）、`0` 视为"没填"而不是"关闭限速"（TimeSpan.Zero 是 DTO 默认值，分不清没填/关闭）、钳位复用 `ClampDelay` [100ms, 10s]
+   - 热改: 默认间隔从 `TimeSpan defaultDelay` 改成 `long defaultDelayTicks` + `Volatile` 读写，并删掉 `rateLimitDisabled` 标志（`0 == 关闭`，不再两个字段描述同一件事）
+   - 日志: `IScheduler.SetDefaultRequestDelay` → `PriorityScheduler` 三种原文「本轮请求间隔按 {值} 生效（来自请求体 requestDelay）」/「…请求体要 X，不高于现值 Y——运行期只收紧不放松」/「本轮请求间隔：不限速」
+   - 实测修后（同 body 800ms、appsettings 0）: 6 页跨度 4.263s、页间均值 0.853s（min 0.618 / max 0.99）、峰值并发 1
+   - 实测只收紧对照（appsettings 2s、body 800ms）: 跨度 9.989s、均值 1.998s，日志按 2s 执行
+   - 抖动来源: 门控被挡下后按 `DomainGateRequeueMilliseconds`(200ms) 重排队 → 间隔是"不早于"语义，不是精确节拍（不改成精确等待是因为会让 worker 占着线程睡）
+   - 边界: 想临时跑快只能改 appsettings 或减并发，不能靠 body 调小；`Crawl-delay` 的取大与计时口径不变；请求体仍有 14 个字段只认 appsettings（下一批：`timeoutSeconds` / `followRedirects` / `seedUrls`）
+   - 计数: 单测 725 → 732（+7：门控真被拖慢 / 只收紧 2 组 / 钳位 3 组 / 调度器转发 / 引擎下发断言）

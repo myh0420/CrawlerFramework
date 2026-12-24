@@ -1600,6 +1600,40 @@ URL 过滤规则已按本轮配置重置：白名单 1 个域名，黑名单 0 �
 > **另一个顺带发现（本轮未修）**：域名原子门控的冷却间隔取自 DI 时读到的 `Basic:RequestDelay`，**请求体里的 `requestDelay` 到不了那里**——它只在站点 robots.txt 声明了 `Crawl-delay` 且 `respectCrawlDelay=true` 时参与"取大"。所以第一次跑 E2E 时出现了"配置写并发 6、行为上永远串行 500ms/页"的现象：限速先把并发上限锁死了。`configAudit.note` 里已写明这是条件生效。
 
 
+
+### 7.17 `requestDelay` 现在真的限速：以前只在站点声明 `Crawl-delay` 时才生效
+
+`requestDelay` 在请求体里一直是个"看起来配了"的字段：它唯一的消费者是 robots 的 `Crawl-delay` 处理，而那段代码第一行就是"站点没声明就直接返回"。所以**站点 robots.txt 里没有 `Crawl-delay` 时，请求体写 100ms 还是 800ms，行为完全一样**——背靠背地打同一个站。域名门控真正读的间隔来自 `appsettings.json` 的 `Basic:requestDelay`，请求体到不了那里。
+
+现在请求体的 `requestDelay` 会下发到域名门控的默认最小间隔上：
+
+| | 以前 | 现在 |
+| --- | --- | --- |
+| 站点声明了 `Crawl-delay` | 与配置值取大（原本就对） | 不变：取大 |
+| 站点**没**声明 `Crawl-delay` | **完全没限速** | 按请求体的 `requestDelay` 限速（每域名） |
+| 运行期把间隔调小 | — | **忽略**：只收紧不放松 |
+| `requestDelay: 0` | — | 视为"没填"，沿用现值；真正关限速要改 `appsettings.json` |
+
+"只收紧不放松"是有意的：限速是安全方向的约束，运行期随手放宽（尤其放到 0）是这类系统最典型的事故路径。想放宽请改 `appsettings.json`——那是有留痕的动作。
+
+**实测**（假站 6 页、服务端 0ms、`robots.txt` 故意不写 `Crawl-delay`、body 恒为 `requestDelay=800ms`）
+
+| 二进制 | `appsettings` 的 `requestDelay` | 6 页首末跨度 | 页间间隔均值 | 峰值并发 |
+| --- | --- | --- | --- | --- |
+| 修前 | 0 | 0.183 s | **0.037 s** | 2 |
+| 修后 | 0 | 4.263 s | **0.853 s** | 1 |
+| 修后（只收紧对照） | 2 s | 9.989 s | **1.998 s** | 1 |
+
+修后日志：
+
+```
+本轮请求间隔按 00:00:00.8000000 生效（来自请求体 requestDelay）
+本轮请求间隔按 00:00:02 生效：请求体要 00:00:00.8000000，不高于现值 00:00:02——运行期只收紧不放松
+```
+
+> **边界**：① 均值 853ms 比 800ms 高约 50ms，原因是门控被挡下后按 200ms 粒度重排队（`DomainGateRequeueMilliseconds`），间隔本身带 ±0.2s 抖动，`min 0.618 / max 0.99` 就是它；② 想临时跑快只能改 `appsettings.json` 或减并发，不能用 body 把 `requestDelay` 写小；③ 站点声明 `Crawl-delay` 时的"取大"逻辑与计时口径不变；④ 请求体里仍有 14 个字段只认 `appsettings.json`，其中 `timeoutSeconds` / `followRedirects` / `seedUrls` 最值得下一步接线。
+
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
