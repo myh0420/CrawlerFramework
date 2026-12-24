@@ -73,7 +73,9 @@ namespace CrawlerFramework.CrawlerEntity.Models
         /// <summary>
         /// 给响应和日志用的一句话说明.
         /// </summary>
-        public const string Note = "ignored 里的字段只从 appsettings.json 读取，改请求体不生效";
+        public const string Note =
+            "ignored 里的字段只从 appsettings.json 读取，改请求体不生效；" +
+            "applied 里的 RequestDelay 是条件生效：只有站点 robots.txt 声明了 Crawl-delay 且 RespectCrawlDelay=true 时，才参与和站点值取大，不会单独把域名间隔设成它";
 
         /// <summary>
         /// 判断某个字段名是否被这两张表覆盖（大小写不敏感）.
