@@ -111,9 +111,17 @@ public partial class CrawlerEngine
                 await this.SaveInitialCrawlStateAsync();
 
                 // 启动工作线程
+                // 上限就是这次要求的并发数：自适应只能在 [1, workerCount] 之间伸缩。
+                // 不这么绑的话，"配置 2 个并发"在队列堆积时会被扩到 CPU×4，
+                // 而线程池缩到 1 之后又没有任何机制长回来。
+                int effectiveWorkerCount = Math.Max(this.minWorkerCount, workerCount);
+                this.maxWorkerCount = effectiveWorkerCount;
                 this.cancellationTokenSource = new CancellationTokenSource();
-                Volatile.Write(ref this.targetWorkerCount, workerCount);
-                for (int i = 0; i < workerCount; i++)
+                Volatile.Write(ref this.targetWorkerCount, effectiveWorkerCount);
+                this.logger.LogInformation(
+                    "工作线程池上限：{Max}（本次要求的并发数；自适应扩容不会越过该值）",
+                    effectiveWorkerCount);
+                for (int i = 0; i < effectiveWorkerCount; i++)
                 {
                     this.workerTasks.Add(this.WorkerLoopAsync(Interlocked.Increment(ref this.nextWorkerId), this.cancellationTokenSource.Token));
                 }

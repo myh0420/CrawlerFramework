@@ -55,11 +55,6 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
     private const int MaxHistoryPoints = 50;
 
     /// <summary>
-    /// 自适应阈值调整的灵敏度因子（0.1-1.0）.
-    /// </summary>
-    private const double AdaptationSensitivity = 0.3;
-
-    /// <summary>
     /// 单次运行内的内容去重登记表（指纹或"站点+指纹" → 首个 URL）.
     /// </summary>
     private readonly ContentDuplicateTracker duplicateTracker = new();
@@ -140,7 +135,13 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
     /// <summary>
     /// 最大工作线程数，用于限制工作线程的最大数量.
     /// </summary>
-    private readonly int maxWorkerCount = Environment.ProcessorCount * 4;
+    /// <remarks>
+    /// 启动时按调用方要求的并发数赋值，之后自适应扩容不会越过它。
+    /// 早先这里写的是 <c>Environment.ProcessorCount * 4</c>，于是
+    /// <c>maxConcurrentTasks</c> 只是"初始线程数"：队列一堆积，并发就被顶到机器上限，
+    /// 配置项名不副实（实测配 2 时线程数涨到 6 以上）。
+    /// </remarks>
+    private int maxWorkerCount = Environment.ProcessorCount * 4;
 
     /// <summary>
     /// 线程调整间隔，用于定时检查和调整工作线程数量.

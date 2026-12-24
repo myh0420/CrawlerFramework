@@ -13,6 +13,7 @@ using CrawlerCore.Metrics;
 using CrawlerCore.Plugins;
 using CrawlerCore.Retry;
 using CrawlerCore.Robots;
+using CrawlerCore.Services;
 using CrawlerFramework.CrawlerEntity.Configuration;
 using CrawlerFramework.CrawlerEntity.Enums;
 using CrawlerFramework.CrawlerEntity.Events;
@@ -1182,43 +1183,44 @@ public partial class CrawlerEngine
                 // 调用自适应阈值管理器，根据历史数据动态调整队列阈值
                 this.AdaptiveThresholdManager();
 
-                // 动态调整线程数
-                // 扩容要满足两个条件：队列确实堆积，且“每个线程名下的积压”足够多。
-                // 只按队列长度扩容时，300 条同域名 URL 会把线程数一路顶到上限，
-                // 多出来的线程在域名冷却期只能空转，CPU 白烧。
-                int backlogPerWorker = currentWorkerCount > 0 ? queueLength / currentWorkerCount : queueLength;
+                // 在途请求数要提前读：缩容判据和自动停止都要用同一个值，
+                // 两处各读一次可能出现"缩容时还有 1 个在途、自动停止时已经是 0"的错位
+                int inFlight = Volatile.Read(ref this.inFlightRequests);
 
-                if (queueLength > this.queueThresholdHigh && currentWorkerCount < this.maxWorkerCount && backlogPerWorker >= 4)
+                // 伸缩判据本身是纯函数（<see cref="WorkerPoolTuner.Decide"/>），这里只负责执行：
+                // 扩容看"每线程积压"而不是队列绝对长度，缩容要求"在途清零"——
+                // 两条都是实测撞出来的边界，注释见 WorkerPoolTuner。
+                var decision = WorkerPoolTuner.Decide(
+                    queueLength,
+                    currentWorkerCount,
+                    this.minWorkerCount,
+                    this.maxWorkerCount,
+                    this.queueThresholdHigh,
+                    this.queueThresholdLow,
+                    inFlight,
+                    this.lowQueueStreak);
+
+                this.lowQueueStreak = decision.NextLowQueueStreak;
+
+                if (decision.GrowBy > 0)
                 {
-                    // 队列堆积，每次最多加 4 个，避免一次性拉起几十个线程
-                    int newWorkersToAdd = Math.Min(
-                        Math.Min(4, this.maxWorkerCount - currentWorkerCount),
-                        Math.Max(1, queueLength / 20));
-                    this.AddWorkerThreads(newWorkersToAdd);
-                    this.lowQueueStreak = 0;
+                    this.AddWorkerThreads(decision.GrowBy);
                     this.logger.LogInformation(
-                        "Increased worker count to {NewCount} due to high queue length ({QueueLength})",
-                        currentWorkerCount + newWorkersToAdd,
-                        queueLength);
+                        "Increased worker count to {NewCount} due to backlog ({QueueLength} queued, {InFlight} in flight): {Reason}",
+                        currentWorkerCount + decision.GrowBy,
+                        queueLength,
+                        inFlight,
+                        decision.Reason);
                 }
-                else if (queueLength < this.queueThresholdLow && currentWorkerCount > this.minWorkerCount)
+                else if (decision.ShrinkBy > 0)
                 {
-                    // 缩容加滞回：连续两个采样周期都偏低才动手，避免队列短暂见底就砍线程、下一轮再加回来
-                    this.lowQueueStreak++;
-                    if (this.lowQueueStreak >= 2)
-                    {
-                        int workersToRemove = Math.Min(2, currentWorkerCount - this.minWorkerCount);
-                        this.RemoveWorkerThreads(workersToRemove);
-                        this.lowQueueStreak = 0;
-                        this.logger.LogInformation(
-                            "Decreased worker count to {NewCount} due to low queue length ({QueueLength})",
-                            currentWorkerCount - workersToRemove,
-                            queueLength);
-                    }
-                }
-                else
-                {
-                    this.lowQueueStreak = 0;
+                    this.RemoveWorkerThreads(decision.ShrinkBy);
+                    this.logger.LogInformation(
+                        "Decreased worker count to {NewCount} due to low queue length ({QueueLength} queued, {InFlight} in flight): {Reason}",
+                        currentWorkerCount - decision.ShrinkBy,
+                        queueLength,
+                        inFlight,
+                        decision.Reason);
                 }
 
                 // 自动停止逻辑
@@ -1227,7 +1229,6 @@ public partial class CrawlerEngine
                     // "队列空"要连同"在途页面"一起看：最后一个页面往往已经在下载/渲染，
                     // 队列这时必然为空，单看队列会把 autoStopTimeout 一到就停机、
                     // 把还在渲染的整页连同 headless 兜底一起取消（实测 example.com 就这样被截成壳页）。
-                    int inFlight = Volatile.Read(ref this.inFlightRequests);
                     if (queueLength == 0 && inFlight == 0)
                     {
                         // 任务队列为空，记录起始时间

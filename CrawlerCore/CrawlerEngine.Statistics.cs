@@ -13,6 +13,7 @@ using CrawlerCore.Metrics;
 using CrawlerCore.Plugins;
 using CrawlerCore.Retry;
 using CrawlerCore.Robots;
+using CrawlerCore.Services;
 using CrawlerFramework.CrawlerEntity.Configuration;
 using CrawlerFramework.CrawlerEntity.Enums;
 using CrawlerFramework.CrawlerEntity.Events;
@@ -39,30 +40,18 @@ public partial class CrawlerEngine
     /// </remarks>
     private void AdaptiveThresholdManager()
     {
-        if (this.queueLengthHistory.Count < 10) // 需要足够的历史数据
-            return;
-
-        var history = this.queueLengthHistory.ToArray();
-        int currentAvg = (int)history.Average();
-        int currentMax = history.Max();
-        int currentMin = history.Min();
-
-        // 计算标准差，衡量队列长度的波动
-        double variance = history.Select(x => Math.Pow(x - currentAvg, 2)).Average();
-        double stdDev = Math.Sqrt(variance);
-
-        // 根据历史数据动态调整阈值
-        this.queueThresholdHigh = (int)Math.Max(this.minWorkerCount * 2, currentAvg + (stdDev * 1.5));
-        this.queueThresholdLow = (int)Math.Max(5, currentAvg - (stdDev * 0.5));
-
-        // 确保阈值在合理范围内
-        this.queueThresholdHigh = Math.Min(this.queueThresholdHigh, this.maxWorkerCount * 10);
-        this.queueThresholdLow = Math.Max(this.queueThresholdLow, 1);
-
-        // 限制阈值变化幅度，避免频繁大幅波动
-        int maxChange = (int)(currentAvg * AdaptationSensitivity);
-        this.queueThresholdHigh = Math.Min(this.queueThresholdHigh, currentAvg + maxChange);
-        this.queueThresholdLow = Math.Max(this.queueThresholdLow, currentAvg - maxChange);
+        // 阈值本身的计算（含"下限必须放在收敛之后"这个坑）在 WorkerPoolTuner 里，
+        // 这里只做状态回写，方便单测直接打历史序列。
+        if (WorkerPoolTuner.TryComputeThresholds(
+            this.queueLengthHistory,
+            this.minWorkerCount,
+            this.maxWorkerCount,
+            out int high,
+            out int low))
+        {
+            this.queueThresholdHigh = high;
+            this.queueThresholdLow = low;
+        }
     }
 
     /// <summary>
