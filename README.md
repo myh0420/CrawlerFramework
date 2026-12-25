@@ -2680,6 +2680,108 @@ A 对 C、B 对 D，两个方向都成立：决定性因素是**按站点那条�
 
 **未做**：历史提交里那两处账户名仍在，清掉需重写历史 + 强推，会改变 231 个提交的哈希。泄漏内容是账户名而非凭据，风险中低，交给单独决策。
 
+### 7.48 四个后台任务改配置 30 秒内重新排程；blobs 目录只告警不迁移
+
+7.46 只修了代理巡检。这一节把同一修法铺到全部四个后台任务，并纠正上批的一条错建议。
+
+**热生效覆盖范围**：
+
+| 任务 | 监视的值 | 配置位置 |
+| --- | --- | --- |
+| API 索引保留 | `Enabled` / `IntervalHours` | `crawlerConfig:ApiIndex` 的保留策略段 |
+| 历史 RawData 清理 | `Enabled` / `IntervalHours` | `crawlerConfig` 的清理段 |
+| blob GC | `Enabled` / `IntervalHours` | 同上 |
+| 代理供应商刷新 | `supplierUrl` 非空且 `supplierRefreshMinutes > 0` | `crawlerConfig:Proxy` |
+
+四个服务都改为按 30 秒切片等待，`ReadSchedule()` 每片重读一次自己的值，任一变化立即结束等待、按新周期重新排程。日志形如：
+
+```
+内容块回收排程已变更（enabled True→True，间隔 24→2 小时），不等满旧周期，立即重新排程
+```
+
+**一条建议被推翻**：上一批说「把 blobs 目录的分居检测周期化」。实际上 `ContentBlobStore` 的根目录在启动时构造后不可变，运行期改 `blobDirectory` 既不改写入位置也不改 GC 扫描范围 —— 周期化复检只会每次得出同一个结论。改成运行期漂移告警（6 小时节流）：
+
+```
+运行期改动的 blobs 目录不会生效：配置现在是 <新目录>，进程仍在用启动时解析出的 <旧目录>…
+```
+
+**边界**：只有 blob GC 做了真机热生效验证，另三个是同构接线；只改 `blobDirectory` 不改间隔时，告警要等下一个轮次边界；目录变更一律需要重启才生效。
+
+### 7.49 Windows 安装包：装在哪、怎么改端口、怎么卸
+
+**产物**：`CrawlerFramework-<版本>-win-x64.exe`（自包含单文件，目标机**不需要预装 .NET**）+ `SHA256SUMS.txt`，发布在 GitHub Releases。
+
+**安装位置**：`%LOCALAPPDATA%\Programs\CrawlerFramework`，**用户级安装、不需要管理员权限**。这不是省事，是必要：默认数据目录是程序目录下的相对 `crawler_data`，装进 `Program Files` 后普通用户没有写权限，第一次抓取就会失败。
+
+**装完直接可用**：启动后监听 `http://127.0.0.1:5180`（只有本机可访问）。生产配置（端口 + 文件日志）随包安装，不需要手工建。
+
+**改端口**：编辑安装目录下的 `appsettings.Production.json`：
+
+```json
+{
+  "Kestrel": { "Endpoints": { "Http": { "Url": "http://127.0.0.1:5180" } } }
+}
+```
+
+**开鉴权**：同一文件里配置 `crawlerConfig:Monitor` 段的 token（见 9.2）。不加鉴权时该端口只对本机开放。
+
+**渲染功能需要浏览器**：安装包只带 Playwright 的 node driver、不带 Chromium（否则包体积翻三倍）。要开无头渲染，在安装目录执行：
+
+```
+.\.playwright\node\win32_x64\node.exe .\.playwright\package\cli.js install chromium
+```
+
+**卸载**：设置 → 应用 → CrawlerFramework，或安装目录的 `unins000.exe`。卸载时会单独询问**是否删除抓取数据**，默认「否」——抓来的数据不会被默默清掉，也不会被默默留下。
+
+**未签名**：首次运行 SmartScreen 会提示「未知发布者」。`安装前必读.txt` 里写了处理办法，以及用 `Get-FileHash` 核对 `SHA256SUMS.txt` 的命令。
+
+**已知限制**：安装界面是英文（官方中文语言包在所有镜像上都取不到）；升级覆盖安装与 `AppId` 变更的关系写在 `deploy/installer/crawlerframework.iss` 注释里，改 `AppId` 会让旧的卸载项残留。
+
+### 7.50 提交前扫本机标识
+
+仓库是公开的，所以「文档里贴实测证据」需要一条机检兜底。`Tools/scan-local-identifiers.ps1` 只扫 `git ls-files` 已跟踪的文本文件，命中就以退出码 1 结束；它已在 `.github/workflows/dotnet.yml` 里成为 Build 之前的固定一步。
+
+本地提交前跑（带上账户名，多一条字面量规则）：
+
+```powershell
+pwsh -File Tools/scan-local-identifiers.ps1 -UserNames $env:USERNAME
+```
+
+只跑 CI 那套通用规则：
+
+```powershell
+pwsh -File Tools/scan-local-identifiers.ps1
+```
+
+7 条规则：`win-user-path`（`C:\Users\<非占位>`）、`posix-home`（`/home/<非占位>`，大小写敏感以免误伤 `/Home/ErrorStats` 这类路由）、`secret-assign`（键名像凭据且右值是被引号包住的字面量）、`api-key-literal`（`sk-` + 20 位）、`bearer-literal`、`mongodb-cred`、`private-key`。
+
+**误报怎么办**：写进 `Tools/local-identifier-allowlist.txt`，一行一条 `<路径 glob>|<规则名或 *>|<说明>`，例如：
+
+```
+CrawlerMonitor/wwwroot/lib/**|secret-assign|bootstrap 里的数据属性常量（vendored，非凭据）
+```
+
+**别把它当成万能**：它只覆盖「已跟踪的文本文件」+「7 类形状」。二进制、未跟踪文件、以及「路径正确但信息敏感」这类判断都在它能力之外。它的定位是兜底，不是审计。
+
+### 7.51 发布前冒烟：装 → 启 → 健康检查 → 卸
+
+`Tools/smoke-test-installer.ps1` 把「安装包能不能用」变成一次可执行的检查，而不是发布清单上的一句「请手动装一下」。
+
+```powershell
+# 完整链路：静默安装到临时目录 → 启动 → 等 /health 200 → 停 → 静默卸载 → 断言主程序消失
+pwsh -File Tools/smoke-test-installer.ps1 -InstallerPath .\deploy\installer\output\CrawlerFramework-1.0.0-win-x64.exe
+
+# 只验启动这一段（本机没有 Inno、或不想下整包时用）
+pwsh -File Tools/smoke-test-installer.ps1 -AppDir .\deploy\installer\publish
+
+# 跑完保留安装，供人工看
+pwsh -File Tools/smoke-test-installer.ps1 -InstallerPath <setup.exe> -KeepInstalled
+```
+
+它会顺带断言**安装目录里没有 `crawler_data`** —— 有就说明打包把开发机的抓取数据带进去了。端口被占用时直接以退出码 2 失败，不会把别人的进程当成本次成果。
+
+`release.yml` 在生成校验和之后、上传与发布之前跑这一步：**冒烟不通过就不发布**。
+
 
 ## 8. Web监控界面
 

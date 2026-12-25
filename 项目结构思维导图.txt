@@ -212,8 +212,8 @@
     │   ├── Parser/                           # 接口挂接 / 正文抽取
     │   ├── Services/                         # 限额、退避、延迟
     │   └── Storage/                          # 文件 / SQLite / MySQL / Mongo / 索引 / 清理
-    ├── Tools
-    ├── .github/workflows
+    ├── Tools                                  # 提交前标识扫描 / 安装包冒烟测试
+    ├── .github/workflows                      # dotnet.yml（含标识扫描步）/ release.yml（tag 触发，装包+冒烟+发布）
     ├── crawler_data                          # 运行期数据（内容、索引、状态回填）
     └── CrawlerFramework.sln                  # 注意：不含测试项目
 ```
@@ -1232,4 +1232,43 @@ CrawlerMonitor
    - 非泄漏（保留）: `C:\Users\<用户名>` 出现在脱敏正则注释里属正当；测试里的路径字面量是「要脱敏的输入样本」；`sk-` 命中全在 bootstrap CSS 的 `mask-image`；`mongodb://` 全为无密码 localhost
    - `.gitignore` 补强: `appsettings.local.json` / `appsettings.*.local.json` / `*.local.json` / `.env` / `.env.*` / `*.db`(+shm/wal) / `*.sqlite` / `*.sqlite3` / `crawler.db` / `logs/` / `*.log` / `TestResults/` / `data/`；用 `git ls-files -ci --exclude-standard` 确认不误伤任何已跟踪文件（输出为空）
    - 未做: 历史提交里那两处账户名仍在，清除需重写历史 + 强推、会改变 231 个提交的哈希；判断依据是「泄漏内容是账户名而非凭据、仓库已公开可能已被抓取、重写代价高于残余风险」，交给人单独决定，不擅自 force push
-   - 后续约束: 公开仓库里实测证据采用「保留结构、抹掉标识」写法（`icacls /deny <当前用户>:…` 证明力等价）；建议进 CI 做提交前本机标识扫描，目前尚未实现
+   - 后续约束: 公开仓库里实测证据采用「保留结构、抹掉标识」写法（`icacls /deny <当前用户>:…` 证明力等价）；建议进 CI 做提交前本机标识扫描 —— 已落地，见功能点 90
+- 功能点 90: 配置热生效推广到四个后台任务 + 提交前扫本机标识
+   - 覆盖: `ApiIndexRetentionHostedService` / `RawDataCleanupHostedService` / `BlobGcHostedService` 监视 `(Enabled, IntervalHours)`，`ProxySupplierHostedService` 监视 `(Enabled, supplierRefreshMinutes)`；判定与 `ProxyPoolRefresher.Enabled` 逐字对齐，避免"等待认为该跑、刷新器认为不该跑"
+   - 切片: 每个类各持 `ConfigWatchSlice = 30s`，不共用公共常量；等待段改 `ConfigWatchDelay.WaitAsync`，取消返回 false 时维护任务 `return`、代理刷新 `break`
+   - BlobGc 附带修: `nextRunAt` 与等待时长原来各算一遍 `Math.Max(1, IntervalHours)`，配置在两次计算之间被改就是两个数，统一成同一个 `interval`
+   - 一条建议被推翻: "分居检测周期化"被否 —— `ContentBlobStore` 启动后根目录不可变，运行期改 `blobDirectory` 既不改写入也不改扫描范围，周期复检恒得同一结论 = 装饰。改为 `WarnIfBlobDirectoryChangedAtRuntime()`：每轮比对"配置期望目录 vs 进程在用目录"，6 小时节流（`BlobDirectoryDriftWarnInterval`），常量 `StorageSectionPath = "crawlerConfig:Storage"`
+   - 告警文案: `运行期改动的 blobs 目录不会生效：配置现在是 <新目录>，进程仍在用启动时解析出的 <旧目录>…`
+   - 扫描脚本: `Tools/scan-local-identifiers.ps1` + `Tools/local-identifier-allowlist.txt`，`dotnet.yml` 在 Restore 与 Build 之间插入 `shell: pwsh` 一步，命中退出码 1
+   - 三条设计取舍: 只扫 `git ls-files` 已跟踪文件（临时产物不该影响判定，经常误报的检查等于没有检查）；`secret-assign` 要求右值被引号包住（`Password = password` 是代码不是凭据）；允许清单 `<glob>|<规则名或 *>|<说明>` 说明栏必填
+   - 规则调试: `posix-home` 初版被 `/Home/ErrorStats` 路由命中 → 加 `(?-i)`；`secret-assign` 排除 `<…>`/`%…%`/`***`/`your`/`example`/`ci_only`；剩 4 处全在 bootstrap vendored 的数据属性常量（形如 `.data-api`）→ 进允许清单
+   - 实测（BlobGc，FileSystem + dryRun，独立端口）: 首轮进 24h 等待后同时改 `intervalHours` 24→2 与 `blobDirectory`，42 秒内出现"排程已变更…立即重新排程"与"运行期改动的 blobs 目录不会生效…"；重启后 blobs 目录已是新值、间隔已是 2h → "重启才生效"成立
+   - 边界: 只有 BlobGc 做过真机热生效验证，另三个是同构接线；只改目录不改间隔时告警要等下一个轮次边界；扫描只覆盖文本扩展名 + `.dockerignore` 等少数无扩展名文件，二进制与未跟踪文件不扫；账户名规则要求 ≥3 字符
+   - 计数: 1032 保持不变（本批次无 C# 改动）
+- 功能点 91: Windows 安装包与 GitHub Release
+   - 先验证可打包: `dotnet publish -c Release -r win-x64 --self-contained -p:PublishSingleFile -p:PublishReadyToRun`，210 秒 0 错误；`CrawlerMonitor.exe` 单文件 185.03 MB，全目录 294.4 MB / 566 文件（`.playwright` 87.2 MB 仅 node driver 不含浏览器、`wwwroot` 12.9 MB、根目录 25 文件 194.2 MB）
+   - 撞出的问题: publish 目录混进 `crawler_data`（6 个文件，来自更早 E2E 落在 `bin\Debug` 的数据）—— 这不只是体积，是把开发机的抓取数据分发出去
+   - 决策一（用户级安装）: `PrivilegesRequired=lowest` + `DefaultDirName={localappdata}\Programs\{#MyAppName}` —— 默认数据目录是程序目录下的相对 `crawler_data`，装 `Program Files` 后普通用户无写权限、首次抓取必失败；代价是装不了"所有用户"，收益是不需要 UAC
+   - 决策二（生产配置不进 publish）: `deploy/installer/appsettings.Production.json` 由 iss 单独装到目标目录（Kestrel 固定 `http://127.0.0.1:5180` + 开文件日志）；打进 publish 会连带影响 Docker 部署，`Program.cs` 里 `UseUrls` 会覆盖 `ASPNETCORE_URLS` 破坏既有脚本用法
+   - 决策三（`ArchitecturesAllowed=x64`）: `x64compatible` 是 Inno 6.3+ 才有，runner 上是 6.2，写了直接编译失败
+   - 走 Actions 而非本地: 本机无 gh CLI、无 Inno Setup（两个候选路径都不存在）、无 WiX、无 7z、`dotnet tool list --global` 为空；windows-latest 自带 Inno 与 gh，`GITHUB_TOKEN` 由平台注入，本机不存任何发布凭据
+   - 流程: `on: push: tags: v*` / `workflow_dispatch`，`permissions: contents: write`（只申请这一项）→ checkout → setup-dotnet 9.0.x → Resolve version → publish（删 crawler_data 与 *.pdb）→ ISCC `/DMyAppVersion=` → SHA256SUMS.txt → 冒烟 → upload-artifact → `gh release create`（已存在则 `--clobber`）
+   - 产物（匿名 API 实测）: tag `v1.0.0` published，`CrawlerFramework-1.0.0-win-x64.exe` 85.02 MB + `SHA256SUMS.txt`；294 MB 目录压到 85 MB
+   - 未验证: 干净机器上的真实安装/卸载（GitHub 资产下载约 30 KB/s，85 MB 需约 45 分钟）；中文说明文件是 UTF-8 带 BOM、未在英文系统验证显示；界面是英文（官方 `ChineseSimplified.isl` 在发行版不存在，raw.githubusercontent SSL 不通 / jsDelivr 不通 / gh-proxy 404 / ghproxy 超时 / gitmirror DNS 失败，全失败后删掉 `[Languages]` 段）；未签名，SmartScreen 提示未知发布者；升级覆盖安装未实测
+   - 边界: 改 `AppId` 会让旧卸载项残留（已写进 iss 注释）；卸载默认保留 `crawler_data`（`MB_DEFBUTTON2`）；`[UninstallDelete]` 只删 logs
+- 功能点 92: 提交前扫描在 CI 上的两层缺陷（崩溃 + 静默漏扫）
+   - 现象: `610d1f4` 与 `6a271c6` 两次 `.NET` CI 都失败，失败步骤固定为 `Scan for local identifiers`，Build/Test 被 skip；`/actions/jobs/{id}/logs` 匿名 403，只能拿到 step 级结论
+   - 根因一（崩溃）: Linux 上 `Join-Path '.' '.dockerignore'` → `./.dockerignore`，`Test-Path -LiteralPath` 为 True 但 `Get-Item -LiteralPath` 抛 `Could not find item`；`$ErrorActionPreference='Stop'` 下终止、退出码 1；同时 `[System.IO.Path]::GetExtension('.dockerignore')` 在 Unix 返回整个名字（Windows 返回空串）
+   - 根因二（静默漏扫，更危险）: `git ls-files` 默认 `core.quotePath=true` 把非 ASCII 路径转义成八进制并加引号，Linux 上 4 个中文名文件（`使用说明.txt` / `安装前必读.txt` / `安全增强总结.md` / `项目结构思维导图.txt`）因此被判不存在而静默跳过 —— 崩溃是红的，漏扫是绿的
+   - 修法四层: `$Root` 先规范成绝对路径（`Resolve-Path -LiteralPath` 的 `.ProviderPath`）；存在性与大小判断全换 `Directory.Exists` / `File.Exists` / `FileInfo::new(...).Length`；`git -c core.quotePath=false ls-files`；跳过允许清单自身（它逐字写着 Windows 用户目录与凭据赋值的样例文本，不跳永远红）
+   - 实测: 修复前 Linux 上 `Get-Item` 报错退出码 1；修复后 426 文件 0 命中退出码 0；Windows 本机形态（8 条规则）与 CI 形态（7 条规则）均 426 文件 0 命中；中文名 4 文件确认进入待扫列表；推 `3e4a462` 后 `.NET` CI 转 success
+   - 反向验证: 临时 `git add` 一行 `C:\Users\<名>\AppData` 与一行 `password = "..."`，脚本报 2 处命中、退出码 1，随后 `git rm --cached` 清掉
+   - 教训: 安全检查的输出必须包含"扫了多少"，且该数字应与 `git ls-files` 计数对得上；只输出"通过"的扫描不可审计。现有脚本已打印文件数/规则数/命中数，但**未做与 `git ls-files` 计数的断言**（已知未修缺口）
+- 功能点 93: 安装包冒烟测试作为发布闸门
+   - 动机: ISCC 编译通过只证明"语法对、文件都在"，"装完能不能跑"编译期一律不报（目录换位置、生产配置没被读到、监听地址被覆盖）
+   - 脚本: `Tools/smoke-test-installer.ps1` 两种模式 —— `-InstallerPath`（静默安装 → 启 → 轮询 `/health` 200 → 停 → 静默卸载 → 断言主程序消失）与 `-AppDir`（跳过安装/卸载，只验启动段）
+   - 两条必须写对的细节: 端口被占直接以退出码 2 失败（不去猜是谁的进程）；不能靠 `-Wait` 等卸载完成（Inno 卸载器把自己复制到临时目录再执行、原进程立刻返回），改为轮询等主程序文件消失（上限 90 秒）
+   - 数据泄漏断言: 安装目录里出现 `crawler_data` 即失败 —— 那是把开发机抓取数据打包分发，属数据泄漏而非体积问题
+   - 发布闸门: `release.yml` 把它放在 Checksums 之后、upload-artifact 与 `gh release` 之前，冒烟失败就不上传、不发布
+   - 实测: `-AppDir` 模式（publish 产物 + `deploy/installer` 的生产配置）3 秒 `/health` 200、`storageState=Ready`、退出码 0
+   - 未验证: Inno 的安装与卸载两段要真机跑（本机无 Inno Setup、下载带宽约 30 KB/s），这两段在下次 tag 时于 runner 首次执行；升级覆盖安装、卸载后数据是否保留、干净虚拟机上的安装均未验证
