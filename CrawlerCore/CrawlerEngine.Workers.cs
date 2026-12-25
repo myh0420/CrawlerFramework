@@ -312,21 +312,34 @@ public partial class CrawlerEngine
             }
 
             // 解析阶段
-            var parseResult = await this.ParseContentAsync(downloadResult, request);
-            if (parseResult == null)
+            var parseOutcome = await this.ParseContentAsync(downloadResult, request);
+            if (parseOutcome.Result == null)
             {
-                this.logger.LogWarning("Failed to parse {Url}", request.Url);
+                this.logger.LogWarning("Failed to parse {Url}: {Reason}", request.Url, parseOutcome.Reason);
                 this.metrics?.RecordUrlFailed(request.Url);
-                var parseRequeued = await this.scheduler.FailAsync(request, "parse returned no result");
 
-                // 解析失败同样不落库：终局之后要让面板看得见，否则"解析 N 条失败"只活在这行日志里
-                if (!parseRequeued)
+                // 重投与否只由调度器这一处决定。解析异常自己 AddUrlAsync 再投一遍的做法已删：
+                // 那条路与这里叠加，同一条 URL 会被排两遍（与第 70 项下载异常同一个病）。
+                var parseRequeued = await this.scheduler.FailAsync(
+                    request,
+                    parseOutcome.Reason,
+                    parseOutcome.Retryable);
+
+                // 解析失败同样不落库：终局之后要让面板看得见，否则"解析 N 条失败"只活在这行日志里。
+                // 重投中的另记一栏，否则它既不成功也不失败，页面上是个悬空条目。
+                if (parseRequeued)
                 {
-                    this.failureLedger?.Record(request.Url, 0, "Parse", "parse returned no result");
+                    this.failureLedger?.RecordDeferred(request.Url, 0, "Parse", parseOutcome.Reason);
+                }
+                else
+                {
+                    this.failureLedger?.Record(request.Url, 0, "Parse", parseOutcome.Reason);
                 }
 
                 return;
             }
+
+            var parseResult = parseOutcome.Result;
 
             // 内容去重：在解析之后、存储之前做。放在这里是因为它要的是"这一页的内容指纹"，
 // 而指纹只有下载完成后才存在；放在存储里做则要为每个后端各写一遍哈希查询。
@@ -814,7 +827,7 @@ public partial class CrawlerEngine
     /// <remarks>
     /// 解析下载的内容，提取出有用的信息。.
     /// </remarks>
-    private async Task<ParseResult?> ParseContentAsync(DownloadResult downloadResult, CrawlRequest request)
+    private async Task<ParseOutcome> ParseContentAsync(DownloadResult downloadResult, CrawlRequest request)
     {
         var stopwatch = Stopwatch.StartNew();
         try
@@ -893,7 +906,7 @@ public partial class CrawlerEngine
                 }
             }
 
-            return parseResult;
+            return parseResult == null ? ParseOutcome.NoResult : ParseOutcome.Success(parseResult);
         }
         catch (Exception ex)
         {
@@ -928,24 +941,59 @@ public partial class CrawlerEngine
                 this.metrics?.RecordError(domain, ex.GetType().Name);
                 this.metrics?.RecordParseDuration(domain, stopwatch.Elapsed.TotalMilliseconds, "error");
 
-                // 解析错误重试逻辑
-                if (!string.IsNullOrEmpty(domain) && this.retryStrategy != null && await this.retryStrategy.ShouldRetryAsync(domain, ex, request.RetryCount))
+                // 错误处理服务可能已经给出兜底结果（例如把错误页当正文解析），那就照旧算成功
+                if (parseResult != null)
                 {
-                    request.RetryCount++;
-                    await this.scheduler.AddUrlAsync(request);
-                    this.logger.LogInformation("Retrying parsing {Url} ({RetryCount})", request.Url, request.RetryCount);
+                    return ParseOutcome.Success(parseResult);
+                }
 
-                    // 记录重试尝试
+                // 自适应重试策略仍然参与判断，但只提供"可不可以重投"这一个答案，
+                // 真正放回队列的权力留给 ProcessRequestAsync 里的 scheduler.FailAsync。
+                // 原来这里自己 RetryCount++ + AddUrlAsync，与 FailAsync 叠加会把同一 URL 排两遍。
+                var retryable = this.retryStrategy == null
+                    || await this.retryStrategy.ShouldRetryAsync(domain, ex, request.RetryCount);
+
+                if (retryable)
+                {
+                    // 记录重试尝试（真正的重投由调度器执行）
                     this.metrics?.RecordRetryAttempt(domain, ex.GetType().Name);
                 }
+
+                return new ParseOutcome(null, retryable, $"parse exception: {ex.GetType().Name}");
             }
             catch (Exception metricsEx)
             {
                 this.logger.LogError(metricsEx, "Failed to record parse error metrics for {Url}", request.Url);
             }
 
-            return parseResult;
+            return new ParseOutcome(null, true, $"parse exception: {ex.GetType().Name}");
         }
+    }
+
+    /// <summary>
+    /// 一次解析尝试的结果：成功结果 + 「失败时该不该重投」的判断 + 失败原因.
+    /// </summary>
+    /// <remarks>
+    /// 重投决策必须和失败现场一起带出去：解析异常发生在 <see cref="ParseContentAsync"/> 里，
+    /// 而放回队列的动作在 <see cref="ProcessRequestAsync"/> 里。原来两处各投一次，
+    /// 同一条 URL 会被排两遍；把判断随结果一起返回，就只剩调度器那一个决策点。
+    /// </remarks>
+    /// <param name="Result">解析结果，失败时为 null.</param>
+    /// <param name="Retryable">失败时是否允许重投（仅 <c>Result == null</c> 时有意义）.</param>
+    /// <param name="Reason">失败原因，进日志与失败账本.</param>
+    private readonly record struct ParseOutcome(ParseResult? Result, bool Retryable, string Reason)
+    {
+        /// <summary>
+        /// 解析成功.
+        /// </summary>
+        /// <param name="result">解析结果.</param>
+        /// <returns>成功结果.</returns>
+        public static ParseOutcome Success(ParseResult result) => new(result, false, string.Empty);
+
+        /// <summary>
+        /// 解析器返回空结果（没抛异常，但没给出内容）.
+        /// </summary>
+        public static ParseOutcome NoResult => new(null, true, "parse returned no result");
     }
 
     /// <summary>
