@@ -120,6 +120,11 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     /// <summary>
+    /// 构造期建目录失败时留下的异常；非 null 表示目录还没建好，等 <see cref="InitializeAsync"/> 再报.
+    /// </summary>
+    private Exception? directoryError;
+
+    /// <summary>
     /// Initializes a new instance of the <see cref="FileSystemStorage"/> class.
     /// 初始化文件系统存储提供程序.
     /// </summary>
@@ -139,7 +144,22 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
             NullValueHandling = NullValueHandling.Ignore,
         };
 
-        this.EnsureDirectories();
+        // 建目录失败不能在这里抛：「这个组件解析不出来」会被 DI 直接抛到宿主，
+        // 进程当场退出，面板连 503 都拿不到 —— 而"存储不可用但服务还能答 503 + Retry-After"
+        // 正是 <c>StorageReadinessGate</c> 的 Failed 档存在的意义。改到 InitializeAsync 里抛，
+        // 由 StorageStartupState 接住并标成 Failed。
+        try
+        {
+            this.EnsureDirectories();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            this.directoryError = ex;
+            this.logger.LogError(
+                ex,
+                "文件存储目录当前不可用（{BaseDirectory}），延迟到 InitializeAsync 再报错：构造期抛异常会让宿主直接退出，面板拿不到 503",
+                this.baseDirectory);
+        }
     }
 
     /// <summary>
@@ -1138,6 +1158,16 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
     /// <returns>任务.</returns>
     public Task InitializeAsync()
     {
+        // 构造期没建成目录的话，这里再建一次；仍然失败就把异常抛出去，
+        // 由 StorageStartupState 记成 Failed 态 —— 那之后所有读端点按「终态 + Retry-After 60」应答，
+        // 而不是让面板连到一个已经退出的进程上。
+        if (this.directoryError is not null)
+        {
+            this.EnsureDirectories();
+            this.directoryError = null;
+            this.logger.LogInformation("文件存储目录已恢复可用：{BaseDirectory}", this.baseDirectory);
+        }
+
         // 上次进程被杀时可能留下写完但还没改名的临时文件：开机扫一次，正式文件不受影响
         var stale = this.CleanupStaleTempFiles();
         if (stale > 0)

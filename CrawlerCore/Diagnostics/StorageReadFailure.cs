@@ -22,8 +22,12 @@ public static class StorageReadFailure
     /// <remarks>
     /// 确定性故障（权限/路径/容量）不写 <c>Retry-After</c>：承诺"5 秒后再来"而实际永远好不了，
     /// 就是把面板按在地上反复重试。
+    /// <para>
+    /// 数值定义在第 86 项建的 <see cref="StorageRetryAfter"/> 里，与"初始化中"共用同一档 ——
+    /// 对调用方这两件事一样：过一会儿再来。
+    /// </para>
     /// </remarks>
-    public const int RetryAfterSeconds = 5;
+    public const int RetryAfterSeconds = StorageRetryAfter.ReadTransientSeconds;
 
     /// <summary>给调用方看的固定说明（不含路径、不含后端名）.</summary>
     public const string Note = "存储读取失败（磁盘/权限/后端超时）：历史数据暂时不可用，稍后重试";

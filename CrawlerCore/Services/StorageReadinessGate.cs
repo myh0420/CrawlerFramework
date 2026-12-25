@@ -78,13 +78,17 @@ public static class StorageReadinessGate
     /// <summary>
     /// 初始化尚未完成时的建议重试间隔（秒）.
     /// </summary>
-    public const int StartingRetryAfterSeconds = 5;
+    /// <remarks>
+    /// 数值定义在第 86 项建的 <c>StorageRetryAfter</c> 里，这里只做转发 —— 三个档位原先各写一处，
+    /// 改一个忘一个的代价是同一件事在不同端点给出不同数字。
+    /// </remarks>
+    public const int StartingRetryAfterSeconds = Diagnostics.StorageRetryAfter.InitializingSeconds;
 
     /// <summary>
     /// 初始化已失败（终态）时的建议重试间隔（秒）：秒级重试没有意义，给一个足够长的值，
     /// 让调用方停下来看日志，而不是朝一个永远不会就绪的端点连刷.
     /// </summary>
-    public const int UnhealthyRetryAfterSeconds = 60;
+    public const int UnhealthyRetryAfterSeconds = Diagnostics.StorageRetryAfter.InitializationFailedSeconds;
 
     /// <summary>
     /// 判断读请求能否立刻答.
