@@ -7,6 +7,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers;
 using System.Diagnostics;
 using CrawlerFramework.CrawlerCore;
 using CrawlerFramework.CrawlerCore.Configuration;
+using CrawlerFramework.CrawlerCore.Diagnostics;
 using CrawlerFramework.CrawlerCore.Exceptions;
 using CrawlerFramework.CrawlerCore.Maintenance;
 using CrawlerFramework.CrawlerCore.Services;
@@ -194,13 +195,43 @@ public class MonitorController : ControllerBase
             var startup = this.storageStartup?.Snapshot();
             var storageReady = startup?.Ready ?? true;
 
+            // 存储"启动时建目录成功"不等于"运行时可读"：目录被改权限、磁盘被摘、
+            // 句柄耗尽都会让 COUNT 抛。原来这一抛就整个 /status 500，body 还是
+            // {"error":"Access to the path 'D:\\...' is denied."} —— 首页轮询入口既拿不到数字、
+            // 又把本机绝对路径回给了调用方。现在分成两件事：历史计数读不出来就标 storageAvailable=false，
+            // 内存口径（运行状态/去重/维护任务/代理池）照常返回。
+            long? totalProcessed = null;
+            var storageAvailable = false;
+            string? storageNote = null;
+
+            if (storageReady)
+            {
+                try
+                {
+                    totalProcessed = await this.storageProvider.GetTotalCountAsync();
+                    storageAvailable = true;
+                }
+                catch (Exception countEx) when (countEx is not OperationCanceledException)
+                {
+                    // 完整异常进日志（含路径，本地排障需要），响应里只给固定说明
+                    this.logger.LogError(countEx, "Failed to read stored url count for status endpoint");
+                    storageNote = "存储读取失败：历史计数不可用，内存口径（运行状态/去重/维护/代理）仍然有效；详情见服务端日志";
+                }
+            }
+            else
+            {
+                storageNote = "存储仍在初始化：历史计数暂不可用，内存口径仍然有效";
+            }
+
             var status = new
             {
                 this.crawlerEngine.IsRunning,
-                TotalProcessed = storageReady
-                    ? await this.storageProvider.GetTotalCountAsync()
-                    : (long?)null,
+                TotalProcessed = totalProcessed,
                 StorageReady = storageReady,
+
+                // 与 StorageReady 分开：Ready 说的是"初始化完了"，Available 说的是"现在读得动"
+                StorageAvailable = storageAvailable,
+                StorageNote = storageNote,
                 StorageState = startup?.Phase.ToString(),
                 StorageInitSeconds = startup?.ElapsedSeconds,
                 MemoryUsage = GC.GetTotalMemory(false) / 1024 / 1024,
@@ -230,7 +261,7 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to get crawler status");
-            return this.StatusCode(500, new { error = ex.Message });
+            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
         }
     }
 
@@ -273,7 +304,7 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to get statistics");
-            return this.StatusCode(500, new { error = ex.Message });
+            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
         }
     }
 
@@ -321,7 +352,7 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to get URLs");
-            return this.StatusCode(500, new { error = ex.Message });
+            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
         }
     }
 
@@ -352,7 +383,7 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to get URL details for {Url}", url);
-            return this.StatusCode(500, new { error = ex.Message });
+            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
         }
     }
 
@@ -381,7 +412,7 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to probe capabilities");
-            return this.StatusCode(500, new { error = ex.Message });
+            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
         }
     }
 
@@ -428,7 +459,7 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to search captured API responses");
-            return this.StatusCode(500, new { error = ex.Message });
+            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
         }
     }
 
@@ -489,7 +520,7 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to rebuild API response index");
-            return this.StatusCode(500, new { error = ex.Message });
+            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
         }
     }
 
@@ -576,7 +607,7 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to prune API response index");
-            return this.StatusCode(500, new { error = ex.Message });
+            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
         }
     }
 
@@ -667,7 +698,7 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to clean up historical raw data");
-            return this.StatusCode(500, new { error = ex.Message });
+            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
         }
     }
 
@@ -785,7 +816,7 @@ public class MonitorController : ControllerBase
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     this.logger.LogError(ex, "Failed to clean up historical raw data in maintenance endpoint");
-                    rawDataSection = new { supported = true, error = ex.Message };
+                    rawDataSection = new { supported = true, error = SafeErrorText.Sanitize(ex.Message) };
                 }
             }
         }
@@ -845,7 +876,7 @@ public class MonitorController : ControllerBase
                     blobsSection = new
                     {
                         supported = true,
-                        error = ex.Message,
+                        error = SafeErrorText.Sanitize(ex.Message),
                         reason = ex.Reason.ToString(),
                         recordsScanned = ex.RecordsScanned,
                         recordsScannedReported = ReferenceScanReporting.IsReported(ex.RecordsScanned),
@@ -860,7 +891,7 @@ public class MonitorController : ControllerBase
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     this.logger.LogError(ex, "Failed to collect orphan blobs in maintenance endpoint");
-                    blobsSection = new { supported = true, error = ex.Message };
+                    blobsSection = new { supported = true, error = SafeErrorText.Sanitize(ex.Message) };
                 }
             }
         }
@@ -969,7 +1000,7 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to start crawler");
-            return this.StatusCode(500, new { error = ex.Message });
+            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
         }
     }
 
@@ -989,7 +1020,7 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to stop crawler");
-            return this.StatusCode(500, new { error = ex.Message });
+            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
         }
     }
 
@@ -1010,7 +1041,7 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to add seed URLs");
-            return this.StatusCode(500, new { error = ex.Message });
+            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
         }
     }
 
@@ -1036,7 +1067,7 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to delete URL {Url}", url);
-            return this.StatusCode(500, new { error = ex.Message });
+            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
         }
     }
 
@@ -1132,7 +1163,7 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to get error statistics");
-            return this.StatusCode(500, new { error = ex.Message });
+            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
         }
     }
 
@@ -1677,7 +1708,7 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to get error distribution");
-            return this.StatusCode(500, new { error = ex.Message });
+            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
         }
     }
 
@@ -1727,7 +1758,7 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Failed to get recent errors");
-            return this.StatusCode(500, new { error = ex.Message });
+            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
         }
     }
 

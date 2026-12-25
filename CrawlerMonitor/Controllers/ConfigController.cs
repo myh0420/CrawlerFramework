@@ -6,6 +6,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
 {
     using System.Diagnostics;
     using CrawlerFramework.CrawlerCore.Configuration;
+    using CrawlerFramework.CrawlerCore.Diagnostics;
     using CrawlerFramework.CrawlerEntity.Configuration;
     using CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration;
     using CrawlerFramework.CrawlerMonitor.Filters;
@@ -142,7 +143,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             }
             catch (Exception ex)
             {
-                return this.StatusCode(500, new { success = false, error = ex.Message });
+                return this.StatusCode(500, new { success = false, error = SafeErrorText.Sanitize(ex.Message) });
             }
         }
 
@@ -163,7 +164,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             }
             catch (Exception ex)
             {
-                return this.StatusCode(500, new { success = false, error = ex.Message });
+                return this.StatusCode(500, new { success = false, error = SafeErrorText.Sanitize(ex.Message) });
             }
         }
 
@@ -216,7 +217,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             }
             catch (Exception ex)
             {
-                return this.StatusCode(500, new { success = false, error = ex.Message });
+                return this.StatusCode(500, new { success = false, error = SafeErrorText.Sanitize(ex.Message) });
             }
         }
     }
