@@ -5,8 +5,10 @@
 namespace CrawlerFramework.CrawlerMonitor.Hubs
 {
     using CrawlerFramework.CrawlerCore;
+    using CrawlerFramework.CrawlerCore.Configuration;
     using CrawlerFramework.CrawlerEntity.Configuration;
     using CrawlerFramework.CrawlerEntity.Enums;
+    using CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration;
     using Microsoft.AspNetCore.SignalR;
     using Microsoft.Extensions.Logging;
 
@@ -28,15 +30,22 @@ namespace CrawlerFramework.CrawlerMonitor.Hubs
         private readonly ILogger<CrawlerHub> logger;
 
         /// <summary>
+        /// 配置服务：Start 按钮要抓的种子网址来自这里，而不是代码里写死的一个示例域名.
+        /// </summary>
+        private readonly IConfigService configService;
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="CrawlerHub"/> class.
         /// Hub 是“每个连接一个实例”，所以这里绝对不能订阅引擎事件，
         /// 否则每连一次就多一份订阅：通知重复、连接结束后实例还被事件根持有.
         /// </summary>
         /// <param name="crawlerEngine">爬虫引擎.</param>
+        /// <param name="configService">配置服务.</param>
         /// <param name="logger">日志记录器.</param>
-        public CrawlerHub(CrawlerEngine crawlerEngine, ILogger<CrawlerHub> logger)
+        public CrawlerHub(CrawlerEngine crawlerEngine, IConfigService configService, ILogger<CrawlerHub> logger)
         {
             this.crawlerEngine = crawlerEngine;
+            this.configService = configService;
             this.logger = logger;
         }
 
@@ -104,17 +113,30 @@ namespace CrawlerFramework.CrawlerMonitor.Hubs
                 switch ((action ?? string.Empty).ToLowerInvariant())
                 {
                     case "start":
-                        var crawlConfig = new AdvancedCrawlConfiguration
+                        // 以前这里 new 了一份硬编码配置（SeedUrls = ["https://example.com"]、深度 2、并发 5）：
+                        // 配置页里填的种子、深度、并发对 Start 按钮一律无效，而且抓的是 IANA 保留域名，
+                        // 页面上只看到"跑完了、列表是空的"，没有任何错误提示。
+                        // 现在按 appsettings 的 crawlerConfig 段生成，配合 crawlerMonitor 的 Config 页才有意义。
+                        var section = this.configService.GetCurrentConfig().CrawlerConfig;
+                        var crawlConfig = CrawlRunConfigurationFactory.FromAppConfig(section);
+
+                        if (crawlConfig.SeedUrls.Count == 0)
                         {
-                            MaxConcurrentTasks = 5,
-                            MaxDepth = 2,
-                            SeedUrls = ["https://example.com"],
-                            RetryPolicy = new RetryPolicy { MaxRetries = 3, InitialDelay = TimeSpan.FromMilliseconds(1000) },
-                        };
+                            // 空种子不能报成功：第一次装完点启动的人，最该看到的正是"去哪填网址"
+                            await this.Clients.Caller.SendAsync(
+                                "ControlResult",
+                                new
+                                {
+                                    Success = false,
+                                    Message = "还没有起始网址：打开顶部 Config → Seeds 标签，填至少一个网址并点 Save Configuration，再回来点 Start Crawler。",
+                                });
+                            return;
+                        }
+
                         await this.crawlerEngine.StartAsync(crawlConfig);
                         await this.Clients.Caller.SendAsync(
                             "ControlResult",
-                            new { Success = true, Message = "Crawler started with default configuration" });
+                            new { Success = true, Message = $"已按配置启动，种子 {crawlConfig.SeedUrls.Count} 条" });
                         break;
 
                     case "stop":

@@ -129,6 +129,11 @@ public class MonitorController : ControllerBase
     private readonly CrawlerFramework.CrawlerDownloader.Services.ProxyHealthMonitor? proxyHealthMonitor;
 
     /// <summary>
+    /// 配置服务：<c>control/start</c> 请求体不带种子时，从这里补上配置页里填的起始网址.
+    /// </summary>
+    private readonly CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration.IConfigService? configService;
+
+    /// <summary>
     /// 初始化 <see cref="MonitorController"/> 类的新实例.
     /// </summary>
     /// <param name="crawlerEngine">爬虫引擎.</param>
@@ -150,6 +155,7 @@ public class MonitorController : ControllerBase
     /// <param name="thinContentDiagnostics">薄正文按域名诊断.</param>
     /// <param name="failureLedger">运行期失败账本（未注册时为 null，此时 /errors/statistics 不带 runtime 段）.</param>
     /// <param name="rateLimitWaitRegistry">限速冷却登记（未注册时为 null，此时 runtime 段不带 rateLimitedWaiting）.</param>
+    /// <param name="configService">配置服务：<c>control/start</c> 不带种子时从这里补齐（未注册时为 null）.</param>
     public MonitorController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider,
         IMetadataStore metadataStore, CapabilityProbe capabilityProbe, ILogger<MonitorController> logger,
         IConfiguration? configuration = null, BlobGarbageCollector? blobGarbageCollector = null,
@@ -164,7 +170,8 @@ public class MonitorController : ControllerBase
         CrawlerFramework.CrawlerDownloader.Services.ProxyPoolRefresher? proxyPoolRefresher = null,
         ThinContentDiagnostics? thinContentDiagnostics = null,
         CrawlerFramework.CrawlerCore.Metrics.RunFailureLedger? failureLedger = null,
-        CrawlerFramework.CrawlerCore.Metrics.RateLimitWaitRegistry? rateLimitWaitRegistry = null)
+        CrawlerFramework.CrawlerCore.Metrics.RateLimitWaitRegistry? rateLimitWaitRegistry = null,
+        CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration.IConfigService? configService = null)
     {
         this.crawlerEngine = crawlerEngine ?? throw new ArgumentNullException(nameof(crawlerEngine), "爬虫引擎参数不能为空");
         this.storageProvider = storageProvider ?? throw new ArgumentNullException(nameof(storageProvider), "存储提供程序参数不能为空");
@@ -185,6 +192,7 @@ public class MonitorController : ControllerBase
         this.thinContentDiagnostics = thinContentDiagnostics;
         this.failureLedger = failureLedger;
         this.rateLimitWaitRegistry = rateLimitWaitRegistry;
+        this.configService = configService;
         this.minContentLength = ReadMinContentLength(configuration);
     }
 
@@ -1025,6 +1033,28 @@ public class MonitorController : ControllerBase
     {
         try
         {
+            // 请求体没带种子时回落到配置文件里的 Seeds：以前这里照 body 原样启动，
+            // body 里没有 seedUrls 就等于起了一个零种子的空任务，接口仍回 "started successfully"，
+            // 调用方从返回值和列表里都看不出"这一轮什么都不会抓"。
+            if (config.SeedUrls.Count == 0 && this.configService is not null)
+            {
+                var section = this.configService.GetCurrentConfig().CrawlerConfig;
+                config.SeedUrls = CrawlRunConfigurationFactory.FromAppConfig(section).SeedUrls;
+
+                // 只补种子，其余字段仍按请求体：调用方显式写的深度/并发不该被配置文件盖掉
+            }
+
+            if (config.SeedUrls.Count == 0)
+            {
+                return this.StatusCode(
+                    StatusCodes.Status400BadRequest,
+                    new
+                    {
+                        error = "还没有起始网址：先打开 Config → Seeds 填写至少一个网址并保存，或在本请求体里带 seedUrls。",
+                        level = "user",
+                    });
+            }
+
             await this.crawlerEngine.StartAsync(config);
 
             // 能力缺失不拦启动，但每次启动都把“缺什么、怎么装”带回去

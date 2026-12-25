@@ -1,32 +1,96 @@
-﻿CrawlerFramework —— 使用说明
-================================
+﻿CrawlerFramework 使用说明
+================================================================
 
-一、两种启动方式
-本版本提供桌面窗口与浏览器两种用法，共用同一套本地服务（127.0.0.1:5180）。
-
-1) 桌面窗口（推荐，开始菜单里的「CrawlerFramework」）
-   双击后出现一个窗口，监控页直接嵌在窗口里，不用开浏览器。
-   这个窗口会自己拉起本地服务（一个不可见的 CrawlerMonitor.exe 子进程）。
-   窗口底部状态栏显示「本地服务已就绪」就可以用了；工具条上还有
-   「刷新 / 在浏览器打开 / 数据目录 / 日志目录」四个按钮。
-
-   关窗口时默认停止本地服务；弹窗里也可以选「否」最小化到托盘，
-   服务继续跑（托盘双击图标可还原窗口）。再次双击快捷方式不会开出第二个窗口，
-   只会把已经打开的那个拉到前面。
-
-2) 浏览器模式（开始菜单里的「CrawlerFramework（浏览器模式）」）
-   会出现一个控制台窗口，并打印监听地址；看到
-
-       Now listening on: http://127.0.0.1:5180
-
-   之后用浏览器打开 http://127.0.0.1:5180 。
-   控制台窗口需要一直开着：关掉窗口就是停止服务。
-
-   桌面窗口打不开（比如缺 WebView2 运行时）时用这个，功能完全一样。
+第一次装完，先看第 0 节。后面按需要查。
 
 
-二、数据放在哪
-默认在同目录下的 crawler_data 里：
+0. 第一次使用：五步（照着做就行）
+----------------------------------------------------------------
+
+第 1 步  打开程序
+    开始菜单 →「CrawlerFramework」。
+    出来一个窗口，底部状态栏变成「本地服务已就绪」就可以用了。
+
+第 2 步  告诉它要抓哪些网站
+    窗口顶部导航点「Config」→ 上面的「Seeds」标签页 →
+    在「Seed URLs」文本框里一行填一个网址，例如：
+
+        https://example.com
+        https://example.com/news
+
+    然后点最下面的「Save Configuration」。
+
+    注意：装好的程序里一个网址都没有，这是故意的。
+    没填网址就去点开始，它会直接在页面上回一行红字：
+    「还没有起始网址：打开顶部 Config → Seeds 标签，填至少一个网址并点 Save Configuration…」
+
+第 3 步  开始抓
+    回到「Home」页，点「Start Crawler」。
+    页面上会记一行「已按配置启动，种子 N 条」。N 就是第 2 步填的网址条数。
+
+第 4 步  看结果
+    同一页往下滚，「Crawled URLs」列表里就是已抓到的页面。
+    想直接看文件：工具栏「数据目录」按钮（桌面窗口），或打开
+    %LOCALAPPDATA%\Programs\CrawlerFramework\crawler_data\content。
+
+第 5 步  停下来
+    点「Stop Crawler」。想临时停一下用「Pause」，再点「Resume」继续。
+
+    按钮都是英文，对照：
+        Start Crawler  开始
+        Pause          暂停
+        Resume         继续
+        Stop Crawler   停止
+        Save Configuration  保存配置（Config 页底部）
+
+
+1. 两种启动方式（同一套服务，127.0.0.1:5180）
+----------------------------------------------------------------
+
+1) 桌面窗口（推荐，开始菜单「CrawlerFramework」）
+   监控页直接嵌在窗口里，不用开浏览器。
+   窗口会自己拉起本地服务（一个看不见的 CrawlerMonitor.exe 子进程）。
+   工具条上有四个按钮：刷新 / 在浏览器打开 / 数据目录 / 日志目录。
+
+   关窗口时默认停止本地服务；弹窗里选「否」是最小化到托盘、服务继续跑，
+   托盘双击图标可还原窗口；选「取消」则什么都不做。
+   再次双击快捷方式不会开出第二个窗口，只会把已打开的那个拉到前面。
+
+2) 浏览器模式（开始菜单「CrawlerFramework（浏览器模式）」）
+   出现一个控制台窗口，打印
+
+        Now listening on: http://127.0.0.1:5180
+
+   之后用浏览器打开 http://127.0.0.1:5180 。控制台窗口要一直开着，关掉就是停止服务。
+   桌面窗口打不开（例如系统缺 WebView2 运行时）时用这个，功能完全一样。
+
+
+2. 抓取范围怎么控制
+----------------------------------------------------------------
+
+都在这几个地方，改完点「Save Configuration」：
+
+    Config → Basic
+        Max Concurrent Tasks   同时抓几个页面
+        Max Depth              从起始网址往下跟几层链接
+        Max Pages              这一轮最多抓多少页
+        Request Delay (ms)     每两次请求之间至少隔多久（对同一站点）
+        Respect Robots.txt     是否遵守站点的 robots.txt（默认遵守）
+
+    Config → Domains
+        Allowed Domains        只允许这些站点进队列，一行一个；留空表示不限制
+        Blocked Patterns       含这些路径的网址不进队列，例如 /admin /login
+
+    Config → Seeds
+        Seed URLs              起始网址，第 0 节第 2 步填的就是这里
+
+这些值会真的生效：开始抓取时按当前配置执行，页面上是「按配置启动，种子 N 条」。
+
+
+3. 数据放在哪
+----------------------------------------------------------------
+
+默认在程序目录下的 crawler_data：
 
     crawler_data\content\      抓取结果（每页一个 JSON）
     crawler_data\blobs\        超过 1MB 的原始页面字节（按内容哈希分目录）
@@ -35,22 +99,26 @@
 备份就是整个 crawler_data 目录。注意 blobs 与 content 要一起备份：
 记录里只存相对路径，单独还原 content 会得到一堆指不到文件的引用。
 
-换存储位置：编辑 appsettings.json 的 crawlerConfig:Storage:fileSystemPath。
-一旦显式配了这个路径，blobs 会自动跟随到同一目录下（不会再跑到 C 盘的用户目录里）。
+换存储位置：Config → Storage 的 File System Path，或直接编辑
+appsettings.json 的 crawlerConfig:Storage:fileSystemPath。
 
 
-三、改端口 / 开鉴权
+4. 改端口 / 让局域网访问
+----------------------------------------------------------------
+
 端口写在 appsettings.Production.json 的 Kestrel:Endpoints:Http:Url，改完重启程序。
 默认监听 127.0.0.1 —— 只有本机能访问。
 
 要让同一网段的机器访问：
 1. 把 127.0.0.1 改成 0.0.0.0
-2. 在 appsettings.json 里把 Monitor:ApiToken 填上一个足够长的随机串
+2. 在 appsettings.json 的 Monitor:ApiToken 填一个足够长的随机串
    （留空等于鉴权关闭，此时任何能连上端口的人都能操作抓取）
 
 
-四、关于"未知发布者"提示
-这个安装包没有代码签名证书。Windows SmartScreen 会提示
+5. 关于「未知发布者」提示
+----------------------------------------------------------------
+
+这个安装包没有代码签名证书，Windows SmartScreen 会提示
 「Windows 已保护你的电脑」。处理办法：点「更多信息」→「仍要运行」。
 
 安装包来源只有一处：https://github.com/myh0420/CrawlerFramework/releases
@@ -61,7 +129,9 @@
 哈希对不上就别装。
 
 
-五、卸载
+6. 卸载
+----------------------------------------------------------------
+
 设置 → 应用 → CrawlerFramework → 卸载。
 卸载过程中会问一次「是否同时删除抓取数据」：
 - 选「是」：连 crawler_data 一起删，不可恢复
@@ -69,33 +139,49 @@
 
 默认按钮是「否」—— 数据比程序难重建。
 
+静默卸载不弹框，默认保留数据；要连数据一起删就加 /DELETEAPPDATA：
 
-六、常见问题
-0) 桌面窗口打不开 / 一片空白
+    & "$env:LOCALAPPDATA\Programs\CrawlerFramework\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DELETEAPPDATA
+
+
+7. 常见问题
+----------------------------------------------------------------
+
+1) 桌面窗口打不开 / 一片空白
    桌面窗口靠 Microsoft Edge WebView2 运行时显示页面。Win10 和 Win11 通常自带，
-   但也有系统把它精简掉的情况。判断方法：窗口里如果一直是「正在准备…」或直接报错，
-   看 logs\desktop-crash.log；也可以先装运行时：
+   也有系统把它精简掉的情况。窗口里一直「正在准备…」或直接报错时看
+   logs\desktop-crash.log；也可以先装运行时：
 
        https://go.microsoft.com/fwlink/p/?LinkId=2124703
 
-   急着用就直接切浏览器模式：开始菜单里的「CrawlerFramework（浏览器模式）」，
-   功能完全一样。
+   急着用就直接切浏览器模式，功能完全一样。
 
-1) 端口被占用
-   启动后控制台报 "address already in use"。改 appsettings.Production.json 里的端口。
-   桌面窗口遇到这种情况会在窗口里说明「后台没起来」并给出日志路径。
+2) 点 Start Crawler 只有一行红字「还没有起始网址」
+   说明 Seeds 里没填网址。按第 0 节第 2 步填好并保存，再回来点开始。
+   这条提示是刻意做成红色的：以前这种情况会「启动成功但什么都不抓」，很难发现。
 
-2) 页面能打开但列表是空的
-   看控制台日志与 logs 目录。存储初始化失败时 /api/Monitor/statistics 会返回 503 并说明原因。
+3) 列表是空的，但确实点了开始
+   先看日志目录（工具条「日志目录」）里的 desktop-backend.log。
+   常见原因：Allowed Domains 里填了别的域名，把目标挡在外面；
+   Max Depth 是 0；站点返回 403/503 被反爬拦住。
 
-3) 需要浏览器渲染（JS 页面）
-   安装包里带的是 Playwright 的驱动（.playwright 目录），不含浏览器本身 —— Chromium 有几百 MB，
-   捆进安装包会让每个只用静态页的人也付这份体积。
-   缺浏览器时启动自检会直接说出来（日志里是「未找到 Playwright Chromium」）。
+4) 端口被占用
+   启动后报 "address already in use"。可能是另一个 CrawlerMonitor.exe 还在跑，
+   或上一个版本的进程没退干净。打开任务管理器结束它，或改 appsettings.Production.json 里的端口。
+
+5) 需要浏览器渲染（JS 页面）
+   安装包里带的是 Playwright 的驱动（.playwright 目录），不含浏览器本身 ——
+   Chromium 有几百 MB，捆进安装包会让每个只用静态页的人也付这份体积。
+   缺浏览器时启动自检会直接说出来（/health 里「动态渲染」显示 Unavailable）。
    要装的话，在程序目录（开始菜单 → 右键 CrawlerFramework → 打开文件所在位置）执行：
 
        .\.playwright\node\win32_x64\node.exe .\.playwright\package\cli.js install chromium
 
    装完重启程序。浏览器默认落在 %LOCALAPPDATA%\ms-playwright。
-   只用静态页的话不必装：请求体里把 enableJavascript 显式写成 false，
-   壳页会被按 shell-only 记账，不会去启动浏览器。
+   只用静态页就不必装：请求里把 enableJavascript 写成 false，
+   会被按 shell-only 记账，不会去启动浏览器。
+
+6) 数据会不会被抓到一半就丢
+   每页抓完就落盘（content 下即时可见），进程中途退出不会丢已完成的页。
+   写文件走「临时文件 + 原子改名」，不会留下半份 JSON；超过 1MB 的原始字节
+   另外走在 blobs 里，下载中断会留 .part 分片供下次续传，不会当成完整块。

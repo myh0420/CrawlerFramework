@@ -74,7 +74,8 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyShellDir}\{#MyShellExeN
 
 [Run]
 Filename: "{app}\{#MyShellDir}\{#MyShellExeName}"; WorkingDir: "{app}"; Description: "启动 {#MyAppName} 桌面窗口"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\使用说明.txt"; Description: "查看使用说明"; Flags: shellexec postinstall skipifsilent unchecked
+; 使用说明默认勾选：装完第一次打开的人最需要的是「先填网址再点启动」，而不是自己去找这个 txt
+Filename: "{app}\使用说明.txt"; Description: "查看使用说明（第一次使用建议看一眼）"; Flags: shellexec postinstall skipifsilent
 
 [UninstallDelete]
 ; 只删日志：抓取数据在卸载时单独询问，误删一次等于把用户的抓取结果清零
