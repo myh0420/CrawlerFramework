@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 951 个测试
+    ├── CrawlerCore.Tests                     # 967 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -1136,3 +1136,23 @@ CrawlerMonitor
    - 实测返工记录: 该场景前两次用 0.7s 响应只量到 1→2，排除 robots 后仍是 2；定位到 `SetDefaultRequestDelay` 对 `TimeSpan.Zero` **直接返回当前值**（只收紧不放宽），所以请求体传 `requestDelay="00:00:00"` 关不掉限速，实际每域名最小间隔仍是 appsettings 的 500ms，0.7s 响应被间隔稀释、稳态重叠本来就只有 2 —— 一直在量"节奏"没量到"上限"，把响应拉到 3s 才量准
    - 边界: SQLite/MySQL 未加 `FinalUrl` 列（读回为空，退化为修前行为）；解析层未改用 `FinalUrl` 作基准（会改变抓取链接集合，单独一批验收）；`Exact` 分支仍不校验地址（点名即授权的刻意语义）；三条 E2E 全部本地假站，未对真实公网站点验证；`requestDelay` 传 0 关不掉限速属既有设计，本批不动
    - 计数: 单测 947 → 951（+2 净增，另改写 2 个被推翻的旧断言：旧用例断言"空白名单不查地址、127.0.0.1 放行"；新增 CrawlerEngineRunScopeTests 门控不下发 `Times.Never`、AdvancedDownloaderRedirectTests 无重定向 `FinalUrl` 等于请求地址、FileSystemStorageTests 写读往返保留 `FinalUrl` 与旧数据缺键读回空串）
+
+- 功能点 81: 解析基准切到最终落地地址 —— `DownloadResult.EffectiveUrl`
+   - 问题（第 80 项留的第二步）: `FinalUrl` 存下来了但解析层仍拿原始请求地址当基准，请求 `/a` 被 302 到 `/b/` 后页面里的 `detail.html` 被补成 `/detail.html` 而非 `/b/detail.html`，链接集合从根上就错
+   - 改动1: `DownloadResult` 加计算属性 `EffectiveUrl`（`string.IsNullOrEmpty(FinalUrl) ? Url : FinalUrl`）+ `[JsonIgnore]`，保 `/statistics` 的 `downloadResult` 键序不变
+   - 改动2: 全仓基准使用点 4 处统一改走它 —— `BaseExtractors` 的 href / img src 补全、`SelectorExtractor` 的指纹 host 与 `LastUrl`、`AIAssistedExtractor` 的页面上下文标识（2 处）
+   - 语义变更（唯一一处）: 指纹归属改按最终地址的主机 —— 跨主机 302 后页面属于目标主机，记在原始主机下会让自愈规则学到别人的结构
+   - 实测（本地假站 `/a` → 302 `/b/`，`/b/` 正文含 `detail.html` 与 `img/pic.png`）: 修前 `links` = `http://127.0.0.1:8721/detail.html`（基准落在根，`/b/` 丢了）→ 修后 `http://127.0.0.1:8721/b/detail.html`；`effectiveUrl` 未出现在 JSON（`effectiveUrlInJson=False`，形状未变）
+   - 边界: 未改去重键与队列 URL 规范化（按原始地址记是刻意的，同一逻辑页不该因跳转链不同被当两条）；未处理 http→https 协议变化；E2E 只核了 `links`
+   - 计数: 单测 951 → 959（EffectiveUrlTests +8：基准取值 3 / 链接与图片按最终地址补全 3 / JSON 形状 1 / 指纹归属 1）
+
+- 功能点 82: `FinalUrl` 落进 SQLite / MySQL / MongoDB + 两个挡住验收的既有缺陷
+   - SQLite: 建表 DDL 加 `FinalUrl TEXT`；`EnsureCrawlResultColumnsAsync` 的 `additions` 加 `ALTER TABLE`（`PRAGMA table_info` 判存在，幂等补列，老库自动升级）；`INSERT OR REPLACE` 列与值、参数绑定、赋值、读回全补；补列前历史行该列为 NULL，读回按空串、消费方走 `EffectiveUrl` 退回 `Url`
+   - MySQL: DDL 加 `FinalUrl VARCHAR(2048) NULL`，`ON DUPLICATE KEY UPDATE` 三处（列/值/UPDATE 子句）补齐，写入按 2048 截断（超长落 NULL 而不是抛）；同时修掉读侧**原本漏填的 `DownloadResult.Url`** —— 它恒为空串，而它正是 `EffectiveUrl` 的兜底来源（既有缺陷，只在 MySQL 上）
+   - MongoDB: 整对象存储会把只读计算属性也映射进文档；在 `RegisterClassMaps` 里为 `DownloadResult` 注册 class map 并 `UnmapMember(d => d.EffectiveUrl)`，避免让实体项目依赖 `MongoDB.Bson`
+   - 缺陷1（E2E 撞出，根因修复）: headless 兜底丢最终地址 —— 页面被判"需要 JS 渲染"时结果来自浏览器那份，`FinalUrl` 没人填，凡走兜底的页该字段恒空；修法抽 `HeadlessRenderPolicy.ResolveFinalUrl(httpFinalUrl, requestUrl)`，渲染成功时继承直连那轮的落地地址，主下载无结果则退回请求地址
+   - 缺陷2（E2E 撞出，根因修复）: `SQLiteStorage.ShutdownAsync` 会 `Dispose` 连接，而引擎每停一轮爬取都调它、监控端从根容器解析同一实例 → `/statistics` 报 `Cannot access a disposed object. Object name: 'SQLiteConnection'`、`/status` 长期 `storageState:"Unreadable"`，只能重启进程；先试"删掉引擎那行调用"导致 3 个既有单测变红（它们在保护 StopAsync 关闭存储的契约），最终改 `ShutdownAsync` 语义：不释放连接，连接随实例走、由容器在进程退出时 Dispose
+   - 实测（SQLite，本地假站 `/a` → 302 `/b/`，`maxDepth=0`）: 表结构 18 列无 `FinalUrl` → 19 列含该列且值 `http://127.0.0.1:8721/b/`；`/statistics` `400` disposed → `200` `totalUrls=1` `finalUrl` 正确；`/status` `Unreadable` → `Ready`、`totalProcessed:1`；连读两次都 `200`
+   - 定位过程: 修前"API 读不到、python 直读却有 1 行"一度指向"没落库"，打一行临时 `DIAG finalurl` 才看清引擎手里 `final=[]`、`effective` 退回 `/a`，再顺日志找到 `Content looks JS-rendered ... falling back to headless`
+   - 边界: **MySQL / MongoDB 只做代码改动 + 编译通过，未做真库验证**（本机无实例）；`FinalUrl` 超 2048 字节截断路径未造样本；headless 回填只覆盖"渲染成功"分支；`ShutdownAsync` 不释放连接后 SQLite 文件句柄持有到进程退出；`GetByUrlAsync` 仍无 `dbLock`
+   - 计数: 单测 959 → 967（SQLiteFinalUrlTests +4：新库往返 / 无重定向空串 / 旧库补列后历史行读空 / 补列后新行仍保留；HeadlessRenderPolicyTests +3：继承直连落地地址 / 无跳转不变 / 主下载无结果退回请求地址）

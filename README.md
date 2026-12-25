@@ -2430,6 +2430,57 @@ Retry-After: 5
 
 **边界**：**SQLite / MySQL 未加 `FinalUrl` 列**（列级映射要改表结构 + DDL 迁移 + 真库验证，本批不碰 schema），读回为空、消费方走 `?? Url` 兜底退化为修前；**解析层未改用 `FinalUrl` 作基准**（会改变抓取链接集合，单独一批验收）；`Exact` 分支仍不校验地址（点名即授权的刻意语义）；三条 E2E 全部是本地假站，未对真实公网站点验证。
 
+### 7.39 解析基准切到最终落地地址：`EffectiveUrl`
+
+**问题**：7.38 把 `FinalUrl` 存下来了，但解析层仍拿原始请求地址当基准。请求 `/a` 被 302 到 `/b/`，页面里的 `detail.html` 还是拼成 `/detail.html` —— 字段有了、能力没用上，链接集合从根上就错。
+
+**改动**：
+
+1. `DownloadResult.cs`：新增计算属性 `EffectiveUrl`（`string.IsNullOrEmpty(FinalUrl) ? Url : FinalUrl`），加 `[JsonIgnore]` 保 `/statistics` 的 `downloadResult` 键序不变。
+2. 全仓基准使用点共 4 处，统一改走它：
+   - `BaseExtractors.cs` 的 href 补全与 img src 补全；
+   - `SelectorExtractor.cs` 的指纹 host 归属与 `LastUrl`；
+   - `AIAssistedExtractor.cs` 的页面上下文标识（2 处）。
+3. 指纹归属改按**最终**地址的主机：跨主机 302 之后页面属于目标主机，记在原始主机下会让自愈规则学到别人的结构。
+
+**实测**（本地假站 `/a` → 302 → `/b/`，`/b/` 正文含 `detail.html` 与 `img/pic.png`）：
+
+| 指标 | 修前 | 修后 |
+| --- | --- | --- |
+| `links[0]` | `http://127.0.0.1:8721/detail.html`（`/b/` 丢了） | `http://127.0.0.1:8721/b/detail.html` |
+| `downloadResult` 里的 `effectiveUrl` 键 | 不存在 | 不存在（`[JsonIgnore]`，形状未变） |
+
+**单测**：951 → **959**（`EffectiveUrlTests` +8：基准取值 3、链接与图片按最终地址拼 3、序列化形状 1、指纹归属 1）。
+
+### 7.40 FinalUrl 落进 SQLite / MySQL，并修掉两个挡住了验收的既有缺陷
+
+**改动**：
+
+1. **SQLite**：建表 DDL 末尾加 `FinalUrl TEXT`；`EnsureCrawlResultColumnsAsync` 的 `additions` 加一条 `ALTER TABLE`（靠 `PRAGMA table_info` 判存在，幂等，老库自动补列）；`INSERT OR REPLACE` 的列与值、参数绑定、赋值、读回全部补上。补列前写入的历史行该列为 NULL，读回按空串处理，消费方走 `EffectiveUrl` 退回 `Url`。
+2. **MySQL**：DDL 加 `FinalUrl VARCHAR(2048) NULL`，`ON DUPLICATE KEY UPDATE` 三处（列/值/UPDATE 子句）补齐，写入按 2048 截断（超长落 NULL 而不是抛），读回补上 `FinalUrl`；同时修掉读侧**原本漏填的 `DownloadResult.Url`** —— 它恒为空串，而它正是 `EffectiveUrl` 的兜底来源。
+3. **MongoDB**：整对象存储会把只读计算属性也映射进文档。在 `RegisterClassMaps` 里为 `DownloadResult` 注册 class map 并 `UnmapMember(d => d.EffectiveUrl)`，避免让实体项目反过来依赖 `MongoDB.Bson`。
+
+**两个既有缺陷（E2E 过程中撞出来，都是本批修）**：
+
+- **headless 兜底丢最终地址**。页面被判「需要 JS 渲染」时改走浏览器，返回的是浏览器那份结果，`FinalUrl` 没人填 → 凡走兜底的页该字段恒空，解析层退回原始地址。修法：渲染成功时继承直连那一轮解析出的落地地址（`HeadlessRenderPolicy.ResolveFinalUrl`，直连无结果则退回请求地址）。
+- **SQLite 停一轮就再也读不到历史**。`SQLiteStorage.ShutdownAsync` 会 `Dispose` 连接，而引擎每停一轮爬取都调它；监控端 `/health`、`/status`、历史查询、后台维护任务用的是同一个实例 —— 于是 `/statistics` 报 `Cannot access a disposed object. Object name: 'SQLiteConnection'`，`/status` 长期停在 `storageState:"Unreadable"`，只能重启进程。修法：`ShutdownAsync` 不再释放连接（保留给在跑着的读方），连接随实例走、由容器在进程退出时 `Dispose`。
+
+**实测**（本地假站 `/a` → 302 → `/b/`，SQLite 后端，单条种子 `maxDepth=0`）：
+
+| 指标 | 修前 | 修后 |
+| --- | --- | --- |
+| 库里 `FinalUrl` 列 | 表结构 18 列，**无该列** | 有该列，值 `http://127.0.0.1:8721/b/` |
+| 库里该行内容 | `status=200`、158 字节（内容确实来自 `/b/`） | 同 |
+| `/statistics` | 修前实例 `400` + `Cannot access a disposed object` | `200`、`totalUrls=1`、`recentUrls[0].downloadResult.finalUrl` = `http://127.0.0.1:8721/b/` |
+| `/status` | `storageAvailable:false`、`storageState:"Unreadable"` | `storageAvailable:true`、`storageState:"Ready"`、`totalProcessed:1` |
+| 连读两次 | 第二次必失败 | 两次都 `200` |
+
+定位过程值得记一笔：修前实例「API 读不到、python 直读却有 1 行」，方向一度指向「写入没落库」。打一行临时日志才看清是**引擎手里 `FinalUrl` 就是空**（`final=[]`、`effective` 退回 `/a`），再顺着日志找到 `Content looks JS-rendered ... falling back to headless` —— 是兜底路径把地址丢了，跟存储无关。
+
+**单测**：959 → **967**（`SQLiteFinalUrlTests` +4：新库往返保留、无重定向空串、旧库补列后历史行读空、补列后新行仍保留；`HeadlessRenderPolicyTests` +3：继承直连落地地址、无跳转不变、主下载无结果退回请求地址）。全量 `已通过! - 失败: 0`，构建 0 错误。
+
+**边界**：**MySQL 与 MongoDB 只做了代码改动 + 编译通过，没有真库验证**（本机无 MySQL/Mongo 实例），两条路径的读写行为未经实测；SQLite 的 E2E 全部是本地假站 + `127.0.0.1`，未对真实公网站点验证；`headless` 回填只在「渲染成功」分支生效，「渲染失败但保留直连结果」分支照旧不回填（失败态没有最终页面，空值语义正确）；`ShutdownAsync` 不再释放连接后，SQLite 文件句柄持有到进程退出（单例连接的常规做法，未做「无引用自动关」）。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
