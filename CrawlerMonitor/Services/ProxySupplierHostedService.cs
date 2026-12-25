@@ -4,6 +4,7 @@
 
 namespace CrawlerFramework.CrawlerMonitor.Services;
 
+using CrawlerFramework.CrawlerCore.Services;
 using CrawlerFramework.CrawlerDownloader.Services;
 using Microsoft.Extensions.Configuration;
 using System.Linq;
@@ -32,6 +33,15 @@ public sealed class ProxySupplierHostedService : BackgroundService
     /// 未启用时的兜底等待：不忙等，也不让循环退出（配置可能在运行期被改开）.
     /// </summary>
     private static readonly TimeSpan DisabledPollInterval = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// 等待下一轮期间重读续期计划的粒度.
+    /// </summary>
+    /// <remarks>
+    /// 改 <c>supplierRefreshMinutes</c> / <c>supplierUrl</c> 后原来要等满旧周期才生效。
+    /// 按 30 秒切片重读，最坏延迟 30 秒，代价是一次内存里的配置读。
+    /// </remarks>
+    private static readonly TimeSpan ConfigWatchSlice = TimeSpan.FromSeconds(30);
 
     private readonly ProxyPoolRefresher refresher;
 
@@ -95,11 +105,20 @@ public sealed class ProxySupplierHostedService : BackgroundService
                 delay = DisabledPollInterval;
             }
 
-            try
-            {
-                await Task.Delay(delay, stoppingToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
+            // 等下一轮，期间盯着续期计划有没有被改：改了就提前结束等待，回循环顶部用新配置重跑，
+            // 而不是继续睡满旧周期（这正是"改了 supplierRefreshMinutes 却没反应"的来源）
+            if (!await ConfigWatchDelay.WaitAsync(
+                delay,
+                this.ReadSchedule(),
+                this.ReadSchedule,
+                ConfigWatchSlice,
+                stoppingToken,
+                (old, current) => this.logger.LogInformation(
+                    "代理供应商续期计划已变更（enabled {OldEnabled}→{NewEnabled}，间隔 {OldMinutes}→{NewMinutes} 分钟），不等满旧周期，立即重新排程",
+                    old.Enabled,
+                    current.Enabled,
+                    old.Minutes,
+                    current.Minutes)).ConfigureAwait(false))
             {
                 break;
             }
@@ -109,5 +128,17 @@ public sealed class ProxySupplierHostedService : BackgroundService
     private static int ReadInt(string? raw, int fallback)
     {
         return int.TryParse(raw, out var value) ? value : fallback;
+    }
+
+    /// <summary>
+    /// 读当前续期计划（只看"是否启用"与间隔分钟数，与 <c>ProxyPoolRefresher.Enabled</c> 的判定一致）.
+    /// </summary>
+    /// <returns>是否启用与间隔分钟数.</returns>
+    private (bool Enabled, int Minutes) ReadSchedule()
+    {
+        var section = this.configuration.GetSection(ConfigSectionPath);
+        var minutes = ReadInt(section["supplierRefreshMinutes"], 0);
+        var hasUrl = !string.IsNullOrWhiteSpace(section["supplierUrl"]);
+        return (hasUrl && minutes > 0, minutes);
     }
 }

@@ -7,6 +7,7 @@ namespace CrawlerFramework.CrawlerMonitor.Services;
 using CrawlerFramework.CrawlerCore;
 using CrawlerFramework.CrawlerCore.Configuration;
 using CrawlerFramework.CrawlerCore.Maintenance;
+using CrawlerFramework.CrawlerCore.Services;
 using CrawlerFramework.CrawlerEntity.Configuration;
 using CrawlerFramework.CrawlerEntity.Enums;
 using CrawlerFramework.CrawlerEntity.Models;
@@ -31,6 +32,15 @@ public sealed class RawDataCleanupHostedService : BackgroundService
     /// 配置节路径.
     /// </summary>
     public const string ConfigSectionPath = "crawlerConfig:Storage:RawDataCleanup";
+
+    /// <summary>
+    /// 等待下一轮期间重读排程的粒度.
+    /// </summary>
+    /// <remarks>
+    /// 改 <c>Enabled</c> / <c>IntervalHours</c> 后原来要等满旧周期才生效，观察到的是"改了没用"。
+    /// 按 30 秒切片重读，最坏延迟 30 秒，代价是一次内存里的配置读。
+    /// </remarks>
+    private static readonly TimeSpan ConfigWatchSlice = TimeSpan.FromSeconds(30);
 
     private readonly IConfiguration configuration;
     private readonly IStorageProvider storageProvider;
@@ -141,11 +151,20 @@ public sealed class RawDataCleanupHostedService : BackgroundService
                 : TimeSpan.FromHours(Math.Max(1, options.IntervalHours));
             this.RecordRun(run, DateTimeOffset.UtcNow.Add(delay));
 
-            try
-            {
-                await Task.Delay(delay, stoppingToken);
-            }
-            catch (OperationCanceledException)
+            // 等下一轮，期间盯着排程有没有被改：改了就提前结束等待，回循环顶部重读并立即跑一轮，
+            // 而不是继续睡满旧周期（用户改配置的意图就是"让新周期从现在起生效"）
+            if (!await ConfigWatchDelay.WaitAsync(
+                delay,
+                this.ReadSchedule(),
+                this.ReadSchedule,
+                ConfigWatchSlice,
+                stoppingToken,
+                (old, current) => this.logger.LogInformation(
+                    "历史 RawData 清理排程已变更（enabled {OldEnabled}→{NewEnabled}，间隔 {OldHours}→{NewHours} 小时），不等满旧周期，立即重新排程",
+                    old.Enabled,
+                    current.Enabled,
+                    old.Hours,
+                    current.Hours)).ConfigureAwait(false))
             {
                 return;
             }
@@ -343,5 +362,15 @@ public sealed class RawDataCleanupHostedService : BackgroundService
     {
         return this.configuration.GetTolerant<RawDataCleanupConfig>(ConfigSectionPath, this.logger)
             ?? new RawDataCleanupConfig();
+    }
+
+    /// <summary>
+    /// 读当前排程（只看开关与间隔；保留天数 / 单轮上限在下一轮执行时自然生效，不必打断等待）.
+    /// </summary>
+    /// <returns>开关与间隔小时数.</returns>
+    private (bool Enabled, int Hours) ReadSchedule()
+    {
+        var options = this.ReadOptions();
+        return (options.Enabled, options.IntervalHours);
     }
 }

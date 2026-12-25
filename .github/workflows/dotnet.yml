@@ -53,6 +53,12 @@ jobs:
         dotnet-version: 9.0.x
     - name: Restore dependencies
       run: dotnet restore
+    - name: Scan for local identifiers
+      # 仓库是公开的：文档里的实测证据（命令 + 路径 + 账户名）最容易把本机信息带进仓库，
+      # 而这类泄漏既不会让编译失败也不会让测试变红。这里只跑不依赖具体用户名的通用规则；
+      # 本机可以用 -UserNames $env:USERNAME 把当前账户名当字面量再搜一遍。
+      shell: pwsh
+      run: ./Tools/scan-local-identifiers.ps1 -Root .
     - name: Build
       run: dotnet build --no-restore
     - name: Test

@@ -1,0 +1,13 @@
+# 本机标识扫描的允许清单
+#
+# 格式：<路径 glob>|<规则名或 *>|<说明>
+# 只写"确属正当用途"的条目，说明必须讲清为什么它可以留着 —— 否则下次没人敢删，也没人敢加。
+
+# bootstrap 5 的 vendored 分发文件里有 `API_KEY = '.data-api'` 这类内部常量名。
+# 它是第三方库的 Data API 属性名，不是凭据，也不该为了过扫描去改 vendored 代码。
+CrawlerMonitor/wwwroot/lib/**|secret-assign|bootstrap vendored 代码里的 .data-api 常量名
+
+# 脱敏模块自己的注释与测试样本：这里出现 "C:\Users\..." 正是为了演示"要抹掉什么"。
+CrawlerCore/Diagnostics/**|win-user-path|脱敏规则的注释与样本
+CrawlerCore.Tests/**|win-user-path|脱敏用例的输入样本
+CrawlerCore.Tests/**|posix-home|脱敏用例的输入样本

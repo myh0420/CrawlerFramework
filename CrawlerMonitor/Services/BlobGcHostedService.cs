@@ -32,12 +32,40 @@ public sealed class BlobGcHostedService : BackgroundService
     /// </summary>
     public const string ConfigSectionPath = "crawlerConfig:Storage:BlobGc";
 
+    /// <summary>
+    /// 存储配置节路径：blobs 目录由它决定（显式 blobDirectory 或跟随 fileSystemPath）.
+    /// </summary>
+    public const string StorageSectionPath = "crawlerConfig:Storage";
+
+    /// <summary>
+    /// 等待下一轮期间重读排程的粒度.
+    /// </summary>
+    /// <remarks>
+    /// 改 <c>Enabled</c> / <c>IntervalHours</c> 后原来要等满旧周期才生效，观察到的是"改了没用"。
+    /// 按 30 秒切片重读，最坏延迟 30 秒，代价是一次内存里的配置读。
+    /// </remarks>
+    private static readonly TimeSpan ConfigWatchSlice = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// 运行期改 blobs 目录这条提示的重发间隔.
+    /// </summary>
+    /// <remarks>
+    /// 目录在启动时就定下了，运行期改配置不会改变写入位置 —— 这条提示每轮都发会被埋掉，
+    /// 只发一次又容易被滚动日志冲走，按 6 小时重发。
+    /// </remarks>
+    private static readonly TimeSpan BlobDirectoryDriftWarnInterval = TimeSpan.FromHours(6);
+
     private readonly IConfiguration configuration;
     private readonly BlobGarbageCollector collector;
     private readonly IServiceProvider serviceProvider;
     private readonly MaintenanceStatusRegistry statusRegistry;
     private readonly ILogger<BlobGcHostedService> logger;
     private readonly ContentBlobStore blobStore;
+
+    /// <summary>
+    /// 上次就"运行期改了 blobs 目录"发出提示的时间；用于节流，不参与任何目录决策.
+    /// </summary>
+    private DateTimeOffset? blobDirectoryDriftWarnedAt;
 
     /// <summary>
     /// 放行窗口闸：同一进程内同一个 allowUntil 只用一次.
@@ -132,6 +160,7 @@ public sealed class BlobGcHostedService : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         this.WarnIfSplitFromDefaultRoot();
+        this.WarnIfBlobDirectoryChangedAtRuntime();
 
         var options = this.ReadOptions();
         if (!options.Enabled)
@@ -173,6 +202,8 @@ public sealed class BlobGcHostedService : BackgroundService
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            this.WarnIfBlobDirectoryChangedAtRuntime();
+
             options = this.ReadOptions();
             if (!options.Enabled)
             {
@@ -189,14 +220,24 @@ public sealed class BlobGcHostedService : BackgroundService
 
             // 回收没有"失败后 10 分钟重试"的分支：所有异常都在 RunOnceAsync 里落到结果码上，
             // 下一轮统一按配置间隔，所以 nextRunAt 只有一个算式
-            var nextRunAt = DateTimeOffset.UtcNow.AddHours(Math.Max(1, options.IntervalHours));
+            var interval = TimeSpan.FromHours(Math.Max(1, options.IntervalHours));
+            var nextRunAt = DateTimeOffset.UtcNow.Add(interval);
             this.RecordRun(run, nextRunAt);
 
-            try
-            {
-                await Task.Delay(TimeSpan.FromHours(Math.Max(1, options.IntervalHours)), stoppingToken);
-            }
-            catch (OperationCanceledException)
+            // 等下一轮，期间盯着排程有没有被改：改了就提前结束等待，回循环顶部重读并立即跑一轮，
+            // 而不是继续睡满旧周期（用户改配置的意图就是"让新周期从现在起生效"）
+            if (!await ConfigWatchDelay.WaitAsync(
+                interval,
+                this.ReadSchedule(),
+                this.ReadSchedule,
+                ConfigWatchSlice,
+                stoppingToken,
+                (old, current) => this.logger.LogInformation(
+                    "内容块回收排程已变更（enabled {OldEnabled}→{NewEnabled}，间隔 {OldHours}→{NewHours} 小时），不等满旧周期，立即重新排程",
+                    old.Enabled,
+                    current.Enabled,
+                    old.Hours,
+                    current.Hours)).ConfigureAwait(false))
             {
                 return;
             }
@@ -425,5 +466,66 @@ public sealed class BlobGcHostedService : BackgroundService
     private BlobGcConfig ReadOptions()
     {
         return this.configuration.GetTolerant<BlobGcConfig>(ConfigSectionPath, this.logger) ?? new BlobGcConfig();
+    }
+
+    /// <summary>
+    /// 读当前排程（只看开关与间隔；dryRun / 空引用集等参数在下一轮执行时自然生效，不必打断等待）.
+    /// </summary>
+    /// <returns>开关与间隔小时数.</returns>
+    private (bool Enabled, int Hours) ReadSchedule()
+    {
+        var options = this.ReadOptions();
+        return (options.Enabled, options.IntervalHours);
+    }
+
+    /// <summary>
+    /// 配置里的 blobs 目录与进程实际在用的目录不一致时提示：目录在启动时解析一次，改动要重启才生效.
+    /// </summary>
+    /// <remarks>
+    /// 只说事实，不改行为：重启前写入仍在旧目录，回收也只扫旧目录。
+    /// 这比"周期性复检分居"更有用 —— 分居的两端在进程生命周期内都不会变，复检永远得出同一个结论。
+    /// </remarks>
+    private void WarnIfBlobDirectoryChangedAtRuntime()
+    {
+        var storage = this.configuration.GetSection(StorageSectionPath);
+        var expected = BlobDirectoryResolver.Resolve(
+            storage["blobDirectory"],
+            storage["fileSystemPath"],
+            storage["type"]);
+        if (expected is null)
+        {
+            return;
+        }
+
+        string configuredPath;
+        string actualPath;
+        try
+        {
+            configuredPath = Path.GetFullPath(expected);
+            actualPath = Path.GetFullPath(this.blobStore.RootDirectory);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return;
+        }
+
+        if (string.Equals(configuredPath, actualPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        if (this.blobDirectoryDriftWarnedAt is { } last
+            && DateTimeOffset.UtcNow - last < BlobDirectoryDriftWarnInterval)
+        {
+            return;
+        }
+
+        this.blobDirectoryDriftWarnedAt = DateTimeOffset.UtcNow;
+        this.logger.LogWarning(
+            "运行期改动的 blobs 目录不会生效：配置现在是 {Configured}，进程仍在用启动时解析出的 {Actual}。"
+            + "写入与回收都跟着 {Actual} 走，要切到新目录请重启进程（历史块不会自动搬过去）",
+            configuredPath,
+            actualPath,
+            actualPath);
     }
 }
