@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
+using System.Net.Http;
 using CrawlerFramework.CrawlerCore;
 using CrawlerFramework.CrawlerCore.Metrics;
+using CrawlerFramework.CrawlerCore.Retry;
 using CrawlerFramework.CrawlerEntity.Configuration;
 using CrawlerFramework.CrawlerEntity.Models;
 using CrawlerFramework.CrawlerInterFaces.Interfaces;
@@ -110,6 +112,35 @@ public sealed class RunFailureLedgerTests
     }
 
     [Fact]
+    public void RecordDeferred_CountsSeparatelyFromTerminalFailures()
+    {
+        var ledger = new RunFailureLedger();
+
+        ledger.Record("http://a.test/dead", 403, "AntiBot", null);
+        ledger.RecordDeferred("http://a.test/wait", 429, "AntiBot", "still retrying");
+
+        // 两栏不能互相污染：终局 1 条，重投中 1 次
+        Assert.Equal(1, ledger.Total);
+        Assert.Equal(1, ledger.DeferredTotal);
+        Assert.Equal(1, ledger.GetCounts()["AntiBot"]);
+        Assert.Equal(1, ledger.GetDeferredCounts()["AntiBot"]);
+        Assert.Equal("http://a.test/wait", ledger.GetDeferredRecent(1)[0].Url);
+    }
+
+    [Fact]
+    public void Reset_ClearsDeferredToo()
+    {
+        var ledger = new RunFailureLedger();
+        ledger.RecordDeferred("http://a.test/wait", 429, "AntiBot", null);
+
+        ledger.Reset();
+
+        Assert.Equal(0, ledger.DeferredTotal);
+        Assert.Empty(ledger.GetDeferredCounts());
+        Assert.Empty(ledger.GetDeferredRecent());
+    }
+
+    [Fact]
     public async Task Engine_RecordsTerminalDownloadFailure()
     {
         var (engine, ledger, url) = BuildEngine(failAsyncReturns: false, errorType: "AntiBot", statusCode: 403);
@@ -135,16 +166,79 @@ public sealed class RunFailureLedgerTests
     [Fact]
     public async Task Engine_DoesNotRecordWhenSchedulerRequeuesForRetry()
     {
-        // 重投中的失败不算终局：记了的话一条 URL 会被记成三条，"反爬 N 条"就变成"重试了 N 次"
+        // 重投中的失败不进"死信"一栏（记了的话一条 URL 会被记成三条，"反爬 N 条"就变成"重试了 N 次"），
+        // 但必须进"重投中"那一栏：否则这条 URL 既不成功也不失败，页面上是个悬空条目
         var (engine, ledger, _) = BuildEngine(failAsyncReturns: true, errorType: "AntiBot", statusCode: 403);
         await using (engine)
         {
             await engine.StartAsync(new AdvancedCrawlConfiguration { MaxConcurrentTasks = 1 });
-            await Task.Delay(600);
+
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (ledger.DeferredTotal == 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(50);
+            }
+
             await engine.StopAsync(false);
         }
 
         Assert.Equal(0, ledger.Total);
+        Assert.Equal(1, ledger.DeferredTotal);
+        Assert.Equal(1, ledger.GetDeferredCounts()["AntiBot"]);
+    }
+
+    [Fact]
+    public async Task Engine_DownloadException_IsRequeuedBySchedulerOnlyOnce()
+    {
+        // 异常这条链路原来会自己 AddUrlAsync + RetryCount++ 重投一次，而 ProcessRequestAsync 的
+        // FailAsync 又会重投一次 → 同一 URL 排两遍。用一个真的会抛的下载器把这条链路打出来。
+        var queue = new ConcurrentQueue<CrawlRequest>();
+        queue.Enqueue(new CrawlRequest { Url = "http://ledger.test/boom", Depth = 0, Priority = 10 });
+
+        var scheduler = new Mock<IScheduler>();
+        scheduler.Setup(s => s.GetNextAsync())
+            .ReturnsAsync(() => queue.TryDequeue(out var next) ? next : null!);
+        scheduler.Setup(s => s.FailAsync(It.IsAny<CrawlRequest>(), It.IsAny<string>(), It.IsAny<bool>()))
+            .ReturnsAsync(true);
+
+        var downloader = new Mock<IDownloader>();
+        downloader.Setup(d => d.DownloadAsync(It.IsAny<CrawlRequest>()))
+            .ThrowsAsync(new HttpRequestException("connection reset"));
+
+        // 必须带上重试策略：修前的手动重投是 Ui 在 `retryStrategy != null && ShouldRetryAsync(...)` 里，
+        // 不传就复现不出来（DI 装配里是注册了 AdaptiveRetryStrategy 单例的）
+        var engine = new CrawlerEngine(
+            scheduler.Object,
+            downloader.Object,
+            new Mock<IParser>().Object,
+            new Mock<IStorageProvider>().Object,
+            NullLogger<CrawlerEngine>.Instance,
+            enableAutoStop: false,
+            retryStrategy: new AdaptiveRetryStrategy(null, 3));
+        await using (engine)
+        {
+            await engine.StartAsync(new AdvancedCrawlConfiguration { MaxConcurrentTasks = 1 });
+
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(50);
+                if (scheduler.Invocations.Any(i => i.Method.Name == nameof(IScheduler.FailAsync)))
+                {
+                    break;
+                }
+            }
+
+            await Task.Delay(300);
+            await engine.StopAsync(false);
+        }
+
+        scheduler.Verify(
+            s => s.AddUrlAsync(It.IsAny<CrawlRequest>()),
+            Times.Never);
+        scheduler.Verify(
+            s => s.FailAsync(It.IsAny<CrawlRequest>(), It.IsAny<string>(), It.IsAny<bool>()),
+            Times.Once);
     }
 
     private static (CrawlerEngine Engine, RunFailureLedger Ledger, string Url) BuildEngine(

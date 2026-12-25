@@ -77,6 +77,9 @@ public static class ErrorClassifier
     /// <remarks>
     /// ContentInsufficient 不是 HTTP 失败，而是“HTTP 成功但只拿到 JS 空壳页”；
     /// 放在这里是为了让它出现在分布图里，而不是被算成成功内容。
+    /// RateLimited 是下载器对 429 给出的明确类型（AdvancedDownloader 里写死），
+    /// 不放进来就会被归成 Unknown —— 429 在统计里显示“未知”等于没做可见化。
     /// </remarks>
-    public static readonly string[] AllTypes = ["Network", "AntiBot", "Timeout", "Http", "Parse", "Unknown", "ContentInsufficient"];
+    public static readonly string[] AllTypes =
+        ["Network", "AntiBot", "Timeout", "Http", "Parse", "Unknown", "ContentInsufficient", "RateLimited"];
 }

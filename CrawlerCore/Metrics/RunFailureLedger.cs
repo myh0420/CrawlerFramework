@@ -45,18 +45,59 @@ public sealed class RunFailureLedger
     /// <summary>最近失败样本的保留条数.</summary>
     public const int MaxRecentSamples = 50;
 
+    /// <summary>最近"重投中"样本的保留条数.</summary>
+    public const int MaxDeferredSamples = 20;
+
     private static readonly string[] KnownTypes = ErrorClassifier.AllTypes;
 
     private readonly ConcurrentDictionary<string, int> counts = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentQueue<RunFailureSample> recent = new();
+    private readonly ConcurrentDictionary<string, int> deferredCounts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentQueue<RunFailureSample> deferredRecent = new();
     private long total;
+    private long deferredTotal;
     private DateTimeOffset sinceUtc = DateTimeOffset.UtcNow;
 
     /// <summary>Gets 本进程（本轮）累计的终局失败总数.</summary>
     public long Total => Interlocked.Read(ref this.total);
 
+    /// <summary>Gets 本进程（本轮）累计的"已重投、尚未终局"次数.</summary>
+    /// <remarks>
+    /// 这一栏存在的意义：一条 URL 重投后既不在成功里、也不在失败里，页面上就成了
+    /// "处理数不动、失败数不动"的悬空条目。重投中的失败单独列出来，悬空就有了名字。
+    /// </remarks>
+    public long DeferredTotal => Interlocked.Read(ref this.deferredTotal);
+
     /// <summary>Gets 计数起点（最近一次 <see cref="Reset"/> 的时间）.</summary>
     public DateTimeOffset SinceUtc => this.sinceUtc;
+
+    /// <summary>
+    /// 记一条"已重投、尚未终局"的失败.
+    /// </summary>
+    /// <param name="url">URL.</param>
+    /// <param name="statusCode">HTTP 状态码（0 表示没拿到响应）.</param>
+    /// <param name="errorType">下载器/解析器给的错误类型（可空）.</param>
+    /// <param name="errorMessage">错误信息（可空）.</param>
+    public void RecordDeferred(string url, int statusCode, string? errorType, string? errorMessage)
+    {
+        var normalized = NormalizeType(statusCode, errorType, errorMessage);
+
+        this.deferredCounts.AddOrUpdate(normalized, 1, static (_, existing) => existing + 1);
+        Interlocked.Increment(ref this.deferredTotal);
+
+        this.deferredRecent.Enqueue(new RunFailureSample
+        {
+            AtUtc = DateTimeOffset.UtcNow,
+            Url = url,
+            StatusCode = statusCode,
+            ErrorType = normalized,
+            Message = errorMessage,
+        });
+        while (this.deferredRecent.Count > MaxDeferredSamples && this.deferredRecent.TryDequeue(out _))
+        {
+            // 队列超上限：丢最旧的一条
+        }
+    }
 
     /// <summary>
     /// 记一条终局失败.
@@ -101,12 +142,30 @@ public sealed class RunFailureLedger
     public IReadOnlyList<RunFailureSample> GetRecent(int take = 10)
         => this.recent.Reverse().Take(Math.Max(0, take)).ToList();
 
+    /// <summary>
+    /// 取"重投中"按类型的计数快照（不含零项）.
+    /// </summary>
+    /// <returns>类型 → 次数.</returns>
+    public IReadOnlyDictionary<string, int> GetDeferredCounts()
+        => new Dictionary<string, int>(this.deferredCounts, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 取最近"重投中"样本（新的在后）.
+    /// </summary>
+    /// <param name="take">最多取多少条.</param>
+    /// <returns>样本列表.</returns>
+    public IReadOnlyList<RunFailureSample> GetDeferredRecent(int take = 10)
+        => this.deferredRecent.Reverse().Take(Math.Max(0, take)).ToList();
+
     /// <summary>清空计数（新的抓取轮次开始时调用）.</summary>
     public void Reset()
     {
         this.counts.Clear();
         Interlocked.Exchange(ref this.total, 0);
         this.recent.Clear();
+        this.deferredCounts.Clear();
+        Interlocked.Exchange(ref this.deferredTotal, 0);
+        this.deferredRecent.Clear();
         this.sinceUtc = DateTimeOffset.UtcNow;
     }
 

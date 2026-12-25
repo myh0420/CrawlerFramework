@@ -1064,6 +1064,7 @@ public class MonitorController : ControllerBase
             // 这里把运行期死信账本单独一段列出来，不和历史计数相加：
             // 两者口径不同（已落库记录 vs 本进程死信），混成一个数等于新的假数据。
             var runtimeCounts = this.failureLedger?.GetCounts();
+            var deferredCounts = this.failureLedger?.GetDeferredCounts();
             var runtime = runtimeCounts == null
                 ? null
                 : new
@@ -1074,12 +1075,17 @@ public class MonitorController : ControllerBase
                     ShellOnly = GetCount(runtimeCounts, "ContentInsufficient"),
                     Network = GetCount(runtimeCounts, "Network"),
                     AntiBot = GetCount(runtimeCounts, "AntiBot"),
+                    RateLimited = GetCount(runtimeCounts, "RateLimited"),
                     Timeout = GetCount(runtimeCounts, "Timeout"),
                     Http = GetCount(runtimeCounts, "Http"),
                     Parse = GetCount(runtimeCounts, "Parse"),
                     Unknown = GetCount(runtimeCounts, "Unknown"),
                     Recent = this.failureLedger.GetRecent(10),
-                    Note = "本进程本轮进了死信的终局失败（不落库，故不在上面的历史计数里）",
+                    DeferredTotal = this.failureLedger.DeferredTotal,
+                    DeferredByType = deferredCounts,
+                    DeferredRecent = this.failureLedger.GetDeferredRecent(10),
+                    Note = "本进程本轮进了死信的终局失败（不落库，故不在上面的历史计数里）；"
+                        + "deferred 是已重投、尚未终局的那部分，它们既不算成功也不算失败",
                 };
 
             var errorStats = new

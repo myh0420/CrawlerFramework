@@ -264,9 +264,19 @@ public partial class CrawlerEngine
                     retryable);
 
                 // FailAsync 返回 false = 这条 URL 进了死信（不可重试，或重试次数已用尽）。
-                // 只有这种终局失败才记账：重试中途也记的话，一条 URL 会被记成三条，
-                // 面板上的"反爬 N 条"就变成了"重试了 N 次"。
-                if (!requeued)
+                // 只有这种终局失败才记进"死信"一栏；重投中的另记一栏（deferred），
+                // 否则一条 URL 会被记成三条、而"反爬 N 条"变成"重试了 N 次"。
+                // 重投中一定要留个名字：它既不在成功里、也不在失败里，
+                // 页面上就成了"处理数不动、失败数不动"的悬空条目。
+                if (requeued)
+                {
+                    this.failureLedger?.RecordDeferred(
+                        request.Url,
+                        downloadResult.StatusCode,
+                        downloadResult.ErrorType,
+                        downloadResult.ErrorMessage);
+                }
+                else
                 {
                     this.failureLedger?.Record(
                         request.Url,
@@ -778,16 +788,14 @@ public partial class CrawlerEngine
                 this.metrics?.RecordUrlFailed(host, "download_exception");
                 this.metrics?.RecordError(host, ex.GetType().Name);
 
-                // 重试逻辑
-                if (!string.IsNullOrEmpty(host) && this.retryStrategy != null && await this.retryStrategy.ShouldRetryAsync(host, ex, request.RetryCount))
-                {
-                    request.RetryCount++;
-                    await this.scheduler.AddUrlAsync(request);
-                    this.logger.LogInformation("Retrying {Url} ({RetryCount})", request.Url, request.RetryCount);
-
-                    // 记录重试尝试
-                    this.metrics?.RecordRetryAttempt(host, ex.GetType().Name);
-                }
+                // 重试决策只由调用方（ProcessRequestAsync 里的 scheduler.FailAsync）负责。
+                // 这里原来还会自己 AddUrlAsync + RetryCount++ 重投一次，结果是同一个 URL 被排两遍：
+                // 手动重投一份、FailAsync 重投一份，实测站点在一个窗口里收到 2 次同样的请求，
+                // 而账本/dashboards 只看得见其中一条。异常这条链路现在与普通下载失败同一条路。
+                this.logger.LogDebug(
+                    "Download exception left to scheduler retry policy: {Url} ({Error})",
+                    request.Url,
+                    ex.GetType().Name);
             }
             catch (UriFormatException)
             { /* URL格式错误，不重试 */
