@@ -125,8 +125,17 @@ jobs:
         run: |
           $setup = Get-ChildItem deploy/installer/output -Filter *.exe | Select-Object -First 1
           if (-not $setup) { throw 'output 里没有安装包' }
-          & ./Tools/smoke-test-installer.ps1 -InstallerPath $setup.FullName
-          if ($LASTEXITCODE -ne 0) { throw "冒烟测试退出码 $LASTEXITCODE" }
+
+          # 输出同时落盘：失败时把它塞进 ::error:: 注解，公开仓库上不用登录也能读到原因
+          & ./Tools/smoke-test-installer.ps1 -InstallerPath $setup.FullName -StartupTimeoutSeconds 240 *>&1 |
+            Tee-Object -FilePath smoke.log
+          $code = $LASTEXITCODE
+
+          if ($code -ne 0) {
+            $tail = (Get-Content smoke.log -Tail 40) -join '%0A'
+            Write-Host "::error::冒烟测试失败（退出码 $code）%0A$tail"
+            throw "冒烟测试退出码 $code"
+          }
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
