@@ -268,7 +268,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to get crawler status");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to get crawler status");
         }
     }
 
@@ -311,11 +311,11 @@ public class MonitorController : ControllerBase
         catch (Exception ex) when (StorageReadFailure.IsReadFailure(ex))
         {
             // 读不动不是"服务端有 bug"：503 + Retry-After，面板据此提示而不是报故障（500 会让首页停在上一次的数字）
-            return ErrorResponses.StorageUnavailable(this, this.logger, ex, "Failed to get statistics");
+            return StorageGateResponse.FromReadFailure(this, this.logger, ex, "Failed to get statistics");
         }
         catch (Exception ex)
         {
-            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to get statistics");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to get statistics");
         }
     }
 
@@ -362,11 +362,11 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex) when (StorageReadFailure.IsReadFailure(ex))
         {
-            return ErrorResponses.StorageUnavailable(this, this.logger, ex, "Failed to get URLs");
+            return StorageGateResponse.FromReadFailure(this, this.logger, ex, "Failed to get URLs");
         }
         catch (Exception ex)
         {
-            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to get URLs");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to get URLs");
         }
     }
 
@@ -396,11 +396,11 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex) when (StorageReadFailure.IsReadFailure(ex))
         {
-            return ErrorResponses.StorageUnavailable(this, this.logger, ex, "Failed to get URL details");
+            return StorageGateResponse.FromReadFailure(this, this.logger, ex, "Failed to get URL details");
         }
         catch (Exception ex)
         {
-            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to get URL details");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to get URL details");
         }
     }
 
@@ -428,7 +428,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to probe capabilities");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to probe capabilities");
         }
     }
 
@@ -474,7 +474,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to search captured API responses");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to search captured API responses");
         }
     }
 
@@ -534,7 +534,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to rebuild API response index");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to rebuild API response index");
         }
     }
 
@@ -620,7 +620,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to prune API response index");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to prune API response index");
         }
     }
 
@@ -710,7 +710,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to clean up historical raw data");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to clean up historical raw data");
         }
     }
 
@@ -1012,11 +1012,11 @@ public class MonitorController : ControllerBase
         catch (ArgumentException ex)
         {
             // 种子 URL 不合法：请求本身有错，400 + level:"user"（以前会 200 "started successfully" 再在队列里烂掉）
-            return ErrorResponses.BadRequest(this, this.logger, ex, "Failed to start crawler");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to start crawler");
         }
         catch (Exception ex)
         {
-            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to start crawler");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to start crawler");
         }
     }
 
@@ -1035,7 +1035,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to stop crawler");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to stop crawler");
         }
     }
 
@@ -1055,11 +1055,11 @@ public class MonitorController : ControllerBase
         }
         catch (ArgumentException ex)
         {
-            return ErrorResponses.BadRequest(this, this.logger, ex, "Failed to add seed URLs");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to add seed URLs");
         }
         catch (Exception ex)
         {
-            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to add seed URLs");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to add seed URLs");
         }
     }
 
@@ -1084,7 +1084,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to delete URL");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to delete URL");
         }
     }
 
@@ -1198,7 +1198,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to get error statistics");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to get error statistics");
         }
     }
 
@@ -1740,9 +1740,14 @@ public class MonitorController : ControllerBase
                 Timestamp = DateTime.UtcNow,
             });
         }
+        catch (Exception ex) when (StorageReadFailure.IsReadFailure(ex))
+        {
+            // 这两个端点确实读存储（GetErrorSummaryAsync / GetRecentAsync），第 76 项漏纳管，本项补齐
+            return StorageGateResponse.FromReadFailure(this, this.logger, ex, "Failed to get error distribution");
+        }
         catch (Exception ex)
         {
-            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to get error distribution");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to get error distribution");
         }
     }
 
@@ -1789,9 +1794,13 @@ public class MonitorController : ControllerBase
                 Timestamp = DateTime.UtcNow,
             });
         }
+        catch (Exception ex) when (StorageReadFailure.IsReadFailure(ex))
+        {
+            return StorageGateResponse.FromReadFailure(this, this.logger, ex, "Failed to get recent errors");
+        }
         catch (Exception ex)
         {
-            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to get recent errors");
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to get recent errors");
         }
     }
 

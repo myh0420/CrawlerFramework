@@ -113,9 +113,18 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
                 limit = Math.Clamp(limit, 1, 100000);
 
                 // domain 为空就一直导出最近记录；以前这里是 500
-                var urls = string.IsNullOrWhiteSpace(domain)
-                    ? (await this.storageProvider.GetRecentAsync(0, limit)).ToList()
-                    : (await this.storageProvider.GetByDomainAsync(domain, limit)).ToList();
+                List<CrawlResult> urls;
+                try
+                {
+                    urls = string.IsNullOrWhiteSpace(domain)
+                        ? (await this.storageProvider.GetRecentAsync(0, limit)).ToList()
+                        : (await this.storageProvider.GetByDomainAsync(domain, limit)).ToList();
+                }
+                catch (Exception ex) when (StorageReadFailure.IsReadFailure(ex))
+                {
+                    // 只降级"读存储"这一步：后面写临时文件、序列化失败属于另一类问题，重试不会变好，仍走 500
+                    return StorageGateResponse.FromReadFailure(this, null, ex, "Failed to export URLs");
+                }
 
                 var safeDomain = string.IsNullOrWhiteSpace(domain) ? "all" : SanitizeFileName(domain);
                 var fileName = $"crawled_urls_{safeDomain}_{DateTime.UtcNow:yyyyMMddHHmmss}{extension}";
@@ -130,7 +139,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             }
             catch (Exception ex)
             {
-                return ErrorResponses.ServerError(this, ex, includeSuccess: true);
+                return ErrorResponses.Fail(this, ex, includeSuccess: true);
             }
             finally
             {
@@ -170,7 +179,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             }
             catch (Exception ex)
             {
-                return ErrorResponses.ServerError(this, ex);
+                return ErrorResponses.Fail(this, ex);
             }
         }
     }

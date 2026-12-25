@@ -144,7 +144,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             }
             catch (Exception ex)
             {
-                return ErrorResponses.ServerError(this, ex, includeSuccess: true);
+                return ErrorResponses.Fail(this, ex, includeSuccess: true);
             }
         }
 
@@ -165,7 +165,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             }
             catch (Exception ex)
             {
-                return ErrorResponses.ServerError(this, ex, includeSuccess: true);
+                return ErrorResponses.Fail(this, ex, includeSuccess: true);
             }
         }
 
@@ -218,7 +218,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             }
             catch (Exception ex)
             {
-                return ErrorResponses.ServerError(this, ex, includeSuccess: true);
+                return ErrorResponses.Fail(this, ex, includeSuccess: true);
             }
         }
     }
