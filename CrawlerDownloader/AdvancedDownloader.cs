@@ -1828,6 +1828,7 @@ namespace CrawlerFramework.CrawlerDownloader
                     return new DownloadResult
                     {
                         Url = request.Url,
+                        FinalUrl = finalUrl,
                         StatusCode = (int)response.StatusCode,
                         IsSuccess = false,
                         ErrorType = "Redirect",
@@ -1858,6 +1859,7 @@ namespace CrawlerFramework.CrawlerDownloader
                     return new DownloadResult
                     {
                         Url = request.Url,
+                        FinalUrl = finalUrl,
                         StatusCode = (int)HttpStatusCode.NotModified,
                         IsSuccess = true,
                         NotModified = true,
@@ -1902,7 +1904,7 @@ namespace CrawlerFramework.CrawlerDownloader
                     span.SetAttribute("response.content_length", response.Content.Headers.ContentLength.Value);
                 }
 
-                var result = await this.BuildDownloadResultAsync(request, response, stopwatch, cancellationToken);
+                var result = await this.BuildDownloadResultAsync(request, response, stopwatch, cancellationToken, finalUrl);
 
                 // 记录代理成功（带耗时，ByLatency 策略靠它排序）
                 if (currentProxy != null)
@@ -2137,12 +2139,14 @@ namespace CrawlerFramework.CrawlerDownloader
         /// <param name="response">HTTP 响应。</param>
         /// <param name="stopwatch">计时器。</param>
         /// <param name="cancellationToken">取消令牌。</param>
+        /// <param name="finalUrl">跟随重定向后实际落地的地址（无重定向时等于 request.Url）。</param>
         /// <returns>下载结果。</returns>
         private async Task<DownloadResult> BuildDownloadResultAsync(
             CrawlRequest request,
             HttpResponseMessage response,
             System.Diagnostics.Stopwatch stopwatch,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            string finalUrl)
         {
             var mediaType = response.Content.Headers.ContentType?.MediaType ?? string.Empty;
             var isTextual = ContentBlobStore.IsTextual(mediaType);
@@ -2178,6 +2182,7 @@ namespace CrawlerFramework.CrawlerDownloader
                 result = new DownloadResult
                 {
                     Url = request.Url,
+                    FinalUrl = finalUrl,
                     Content = string.Empty,
                     RawData = [],
                     ContentFile = blob.RelativePath,
@@ -2214,6 +2219,7 @@ namespace CrawlerFramework.CrawlerDownloader
                 result = new DownloadResult
                 {
                     Url = request.Url,
+                    FinalUrl = finalUrl,
                     Content = content,
                     RawData = rawData,
                     ContentFile = contentFile,

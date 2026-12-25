@@ -459,6 +459,16 @@ internal sealed class MiniHttpServer : IAsyncDisposable
     /// </summary>
     public bool NotModified { get; set; }
 
+    /// <summary>
+    /// Gets or sets 非空时对所有请求答 302，Location 用这个值.
+    /// </summary>
+    /// <remarks>
+    /// 用两个服务器拼一条重定向链：A 只答 302 指向 B，B 答 200。
+    /// 这样 <see cref="CrawlRequest"/> 的原始地址与真实落地地址必然不同，
+    /// 才能验证 <c>DownloadResult.FinalUrl</c> 拿到的是后者。
+    /// </remarks>
+    public string? RedirectLocation { get; set; }
+
     public IReadOnlyList<string> Requests
     {
         get
@@ -526,6 +536,19 @@ internal sealed class MiniHttpServer : IAsyncDisposable
                 lock (this.requestLock)
                 {
                     this.requests.Add(header);
+                }
+
+                if (this.RedirectLocation is { Length: > 0 } redirectTarget)
+                {
+                    // 只答 302：链的第二跳由另一个服务器（或同一个）提供 200
+                    var redirectHeader = new StringBuilder();
+                    redirectHeader.Append("HTTP/1.1 302 Found\r\n");
+                    redirectHeader.Append($"Location: {redirectTarget}\r\n");
+                    redirectHeader.Append("Content-Length: 0\r\n");
+                    redirectHeader.Append("Connection: close\r\n\r\n");
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(redirectHeader.ToString()));
+                    await stream.FlushAsync();
+                    return;
                 }
 
                 if (this.NotModified)

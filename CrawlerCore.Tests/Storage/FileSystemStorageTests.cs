@@ -464,6 +464,45 @@ public sealed class FileSystemStorageTests : IAsyncLifetime
         Assert.Single(recent);
     }
 
+    [Fact]
+    public async Task SaveThenRead_PreservesFinalUrl()
+    {
+        // 第 80 项：FinalUrl 只在下载当次的内存结果里有值是不够的 ——
+        // 存储用的是精简 DTO（ContentFile/ContentMetadata），不显式映射就会在落盘时丢掉，
+        // 面板、导出、回溯解析全都看不到真实落地地址。
+        var result = BuildResult("https://example.com/a");
+        result.DownloadResult.FinalUrl = "https://example.com/b/";
+
+        await this.storage.SaveAsync(result);
+
+        var recent = await this.storage.GetRecentAsync(0, 10);
+
+        var single = Assert.Single(recent);
+        Assert.Equal("https://example.com/a", single.DownloadResult.Url);
+        Assert.Equal("https://example.com/b/", single.DownloadResult.FinalUrl);
+    }
+
+    [Fact]
+    public async Task Read_LegacyContentWithoutFinalUrl_YieldsEmptyString()
+    {
+        // 旧数据没有 FinalUrl 键：反序列化得到 null，读侧要按空串处理，
+        // 不能抛也不能把 null 传给消费方
+        await this.storage.SaveAsync(BuildResult("https://example.com/legacy"));
+
+        var contentFile = GetSingleContentFile();
+        var json = File.ReadAllText(contentFile);
+        var withoutFinalUrl = System.Text.RegularExpressions.Regex.Replace(
+            json,
+            "\"FinalUrl\"\\s*:\\s*(\"[^\"]*\"|null)\\s*,?",
+            string.Empty);
+        File.WriteAllText(contentFile, withoutFinalUrl);
+
+        var recent = await this.storage.GetRecentAsync(0, 10);
+
+        var single = Assert.Single(recent);
+        Assert.Equal(string.Empty, single.DownloadResult.FinalUrl);
+    }
+
     private string GetSingleContentFile()
     {
         var files = Directory.GetFiles(Path.Combine(this.root, "content"), "*.json", SearchOption.AllDirectories);

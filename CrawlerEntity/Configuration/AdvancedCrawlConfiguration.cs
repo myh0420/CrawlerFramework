@@ -67,7 +67,8 @@ public class AdvancedCrawlConfiguration : CrawlConfiguration
     /// 这个字段以前**只存在于 appsettings 的 <c>Basic</c> 段**，请求体里写它会被
     /// System.Text.Json 直接丢掉（反序列化忽略未知成员），于是"在请求里把并发压到 1"
     /// 完全不生效、也没有任何提示。现在补进请求体，并由 <c>StartAsync</c> 下发到门控。
-    /// 小于等于 0 表示沿用 appsettings 的现值。
+    /// 小于等于 0 表示沿用 appsettings 的现值（引擎侧只在 &gt;0 时才下发给门控 ——
+    /// 门控把小于等于 0 当 1 处理，若把 0 也下发，就等于把 appsettings 配的值压成 1）。
     /// </remarks>
     public int PerDomainMaxConcurrency { get; set; }
 

@@ -68,6 +68,34 @@ public class CrawlerEngineRunScopeTests
     }
 
     /// <summary>
+    /// 请求体不写每域名并发（int 默认 0）时**不下发**，门控保持 appsettings 的现值.
+    /// </summary>
+    /// <remarks>
+    /// 第 80 项：以前这里无条件下发，而门控把小于等于 0 当成 1
+    /// （<c>SimpleDomainDelayManager.SetDefaultMaxConcurrency</c>），于是"请求里不提并发"
+    /// 等于"把 appsettings 配的值压成 1"，而 <c>AdvancedCrawlConfiguration</c> 的注释写的是
+    /// "小于等于 0 表示沿用 appsettings 的现值" —— 注释与行为相反，且没有任何日志。
+    /// </remarks>
+    [Fact]
+    public async Task StartAsync_ZeroPerDomainConcurrency_DoesNotOverrideDelayManager()
+    {
+        this.scheduler.Setup(s => s.GetNextAsync()).ReturnsAsync((CrawlRequest?)null);
+        var engine = new CrawlerEngine(
+            this.scheduler.Object,
+            this.downloader.Object,
+            this.parser.Object,
+            this.storage.Object,
+            this.logger.Object);
+
+        await engine.StartAsync(new AdvancedCrawlConfiguration { MaxConcurrentTasks = 1 });
+
+        this.scheduler.Verify(s => s.SetPerDomainConcurrency(It.IsAny<int>()), Times.Never);
+
+        await engine.StopAsync(false);
+        await engine.DisposeAsync();
+    }
+
+    /// <summary>
     /// 请求体里没填白名单时，下发的必须是空数组（由调度器解释成"沿用现有规则"），
     /// 而不是把配置里的白名单清掉.
     /// </summary>

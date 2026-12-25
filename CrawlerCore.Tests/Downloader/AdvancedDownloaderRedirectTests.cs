@@ -60,6 +60,34 @@ public sealed class AdvancedDownloaderRedirectTests : IDisposable
 
         // 落库的 URL 仍是请求时的地址：整条链共用一条记录，否则去重和断点续传都会错位
         Assert.Equal(server.Url("/a"), result.Url);
+
+        // 第 80 项：落地地址单独给一份。解析层拿它当基准拼相对链接 ——
+        // 以前这个值是算出来就丢，只进 trace，于是 /a 302 到 /b 之后的
+        // href="detail.html" 仍按 /a 拼，指向不存在的地址且无任何日志
+        Assert.Equal(server.Url("/b"), result.FinalUrl);
+    }
+
+    /// <summary>
+    /// 没有重定向时 <see cref="DownloadResult.FinalUrl"/> 等于请求地址.
+    /// </summary>
+    /// <remarks>
+    /// 消费方按 <c>string.IsNullOrEmpty(FinalUrl) ? Url : FinalUrl</c> 取基准，
+    /// 无重定向的正常页也必须有值，否则会退化成"每条都要判空"。
+    /// </remarks>
+    [Fact]
+    public async Task NoRedirect_FinalUrlEqualsRequestUrl()
+    {
+        await using var server = new RedirectServer(new Dictionary<string, RedirectStep>
+        {
+            ["/plain"] = RedirectStep.Ok("plain-body"),
+        });
+        var downloader = this.CreateDownloader();
+
+        var result = await downloader.DownloadAsync(new CrawlRequest { Url = server.Url("/plain") });
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal(server.Url("/plain"), result.Url);
+        Assert.Equal(server.Url("/plain"), result.FinalUrl);
     }
 
     [Fact]

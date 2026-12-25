@@ -76,7 +76,17 @@ public partial class CrawlerEngine
         // 这三个字段原来都是死配置 —— 每域名并发在 appsettings 里另有真身，
         // 页数上限引擎侧根本没有判据，域名白名单只在 DI 启动时载入过一次。
         this.scheduler.ApplyUrlFilter(config.AllowedDomains ?? [], config.BlockedPatterns ?? []);
-        this.scheduler.SetPerDomainConcurrency(config.PerDomainMaxConcurrency);
+
+        // 请求体不带这个字段就是 int 的默认 0。以前无条件下发，而门控把 <=0 当 1 处理
+        // （SimpleDomainDelayManager.SetDefaultMaxConcurrency），于是"请求里不写并发"
+        // 等于"把 appsettings 配的值压成 1"——AdvancedCrawlConfiguration 的注释写着
+        // "小于等于 0 表示沿用 appsettings 的现值"，行为恰好相反，而且没有任何日志。
+        // 只有 >0 才下发，0 才真的等于"没表态、沿用"。
+        if (config.PerDomainMaxConcurrency > 0)
+        {
+            this.scheduler.SetPerDomainConcurrency(config.PerDomainMaxConcurrency);
+        }
+
         this.scheduler.SetMaxPages(config.MaxPages);
 
         // requestDelay 以前只在站点 robots.txt 声明了 Crawl-delay 时才参与"取大"（见 ApplyRobotsCrawlDelay），

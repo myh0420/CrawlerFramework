@@ -18,6 +18,18 @@ public class DownloadResult
     /// </summary>
     public string Url { get; set; } = string.Empty;
     /// <summary>
+    /// 跟随重定向后实际落地的地址.
+    /// </summary>
+    /// <remarks>
+    /// 为空表示"这一步没有响应"（robots 拒绝、429、重试耗尽）或"没有发生重定向"。
+    /// 消费方取解析基准时按 <c>string.IsNullOrEmpty(FinalUrl) ? Url : FinalUrl</c> 判断，
+    /// 不要假定它一定有值。
+    /// <para>以前只有下载器内部算出这个值、只写进 trace 属性，结果模型里没有，
+    /// 于是页面从 <c>/a</c> 302 到 <c>/b/</c> 之后，相对链接仍然按 <c>/a</c> 拼——
+    /// 内链会指向不存在的地址，而且没有任何日志提示。</para>
+    /// </remarks>
+    public string FinalUrl { get; set; } = string.Empty;
+    /// <summary>
     /// 下载内容
     /// </summary>
     public string Content { get; set; } = string.Empty;

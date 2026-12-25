@@ -111,14 +111,34 @@ public sealed class SupplierAddressGuardTests
     }
 
     /// <summary>
-    /// 空白名单（Any）保持 15.62 之前的兼容行为：只校验协议，不做地址限制.
+    /// 空白名单（Any）仍然拦私网/保留地址：公网放行，回环拒绝.
     /// </summary>
+    /// <remarks>
+    /// 第 80 项推翻本用例原来的断言（原名 <c>Check_AnyAllowlist_DoesNotInspectAddresses</c>，
+    /// 断言"空白名单只校验协议、127.0.0.1 也放行"）。理由：<c>supplierAllowedHosts</c> 的
+    /// appsettings 默认值就是 <c>[]</c>，"空白名单 = 什么地址都能打"等于 SSRF 开箱即得 ——
+    /// 能改配置的人可以让服务端访问回环、内网和云元数据。需要访问内网时把主机精确写进白名单
+    /// （<c>Exact</c> 分支不限制地址）。
+    /// </remarks>
     [Fact]
-    public void Check_AnyAllowlist_DoesNotInspectAddresses()
+    public void Check_AnyAllowlist_StillRejectsPrivateAddress()
     {
-        var decision = SupplierAddressGuard.Check(SupplierHostMatch.Any, "127.0.0.1", [IPAddress.Loopback]);
+        var loopback = SupplierAddressGuard.Check(SupplierHostMatch.Any, "127.0.0.1", [IPAddress.Loopback]);
+        Assert.False(loopback.Allowed);
+        Assert.Contains("非公网", loopback.Error);
 
-        Assert.True(decision.Allowed);
+        var metadata = SupplierAddressGuard.Check(
+            SupplierHostMatch.Any,
+            "169.254.169.254",
+            [IPAddress.Parse("169.254.169.254")]);
+        Assert.False(metadata.Allowed);
+
+        var publicHost = SupplierAddressGuard.Check(
+            SupplierHostMatch.Any,
+            "supplier.test",
+            [IPAddress.Parse("8.8.8.8")]);
+        Assert.True(publicHost.Allowed);
+        Assert.Equal([IPAddress.Parse("8.8.8.8")], publicHost.Addresses);
     }
 
     /// <summary>
@@ -235,10 +255,16 @@ public sealed class SupplierAddressGuardTests
     }
 
     /// <summary>
-    /// 空白名单（兼容默认）+ IP 字面量：不查 DNS、直接连，老部署行为不变.
+    /// 空白名单 + 回环 IP 字面量：拒绝，且一个 TCP 都不建.
     /// </summary>
+    /// <remarks>
+    /// 第 80 项推翻本用例原来的断言（原名 <c>FetchAsync_EmptyAllowlist_IpLiteralSkipsDns</c>，
+    /// 断言"空白名单下 127.0.0.1 直接连、老部署行为不变"）。改成"空白名单仍拦私网/保留地址"
+    /// 之后这条路径必然被拒 —— 这正是要堵的洞。要访问本机供应商，把 <c>127.0.0.1</c> 写进
+    /// <c>supplierAllowedHosts</c>（精确项不限地址），见 <c>FetchAsync_ExactHost_ConnectsToCheckedAddress</c>。
+    /// </remarks>
     [Fact]
-    public async Task FetchAsync_EmptyAllowlist_IpLiteralSkipsDns()
+    public async Task FetchAsync_EmptyAllowlist_RejectsLoopbackLiteral()
     {
         await using var server = new MiniHttpServer("10.0.0.1:8080");
         var client = new ProxySupplierClient(
@@ -248,9 +274,11 @@ public sealed class SupplierAddressGuardTests
 
         var result = await client.FetchAsync($"http://127.0.0.1:{server.Port}/list", null, 5);
 
-        Assert.True(result.Success);
-        Assert.Equal(1, result.Entries.Count);
-        Assert.Equal(new[] { "127.0.0.1" }, result.ResolvedAddresses.ToArray());
+        Assert.False(result.Success);
+        Assert.Contains("非公网", result.Error);
+        Assert.Contains("127.0.0.1", result.Error);
+        Assert.Empty(result.ResolvedAddresses);
+        Assert.Equal(0, server.Requests);
     }
 
     /// <summary>

@@ -158,9 +158,9 @@ public static class SupplierAddressGuard
         string? host,
         IReadOnlyList<IPAddress>? addresses)
     {
-        if (match is SupplierHostMatch.Any or SupplierHostMatch.Exact)
+        if (match == SupplierHostMatch.Exact)
         {
-            // 明确点名的主机不做地址限制：用户已经说了"就它"
+            // 明确点名的主机不做地址限制：用户已经说了"就它"（本地开发、内网部署靠这条）
             return SupplierAddressDecision.Allow(addresses ?? []);
         }
 
@@ -182,14 +182,16 @@ public static class SupplierAddressGuard
             return SupplierAddressDecision.Deny($"供应商主机 {host} 解析不到任何地址");
         }
 
-        // 通配命中：只要有一个地址落进受限段就整体拒绝。
+        // 通配命中或白名单为空：只要有一个地址落进受限段就整体拒绝。
         // 不做"挑出公网的那个连"——混合解析正是 rebinding 的常用手法，容忍一半等于没拦。
         foreach (var address in addresses)
         {
             if (IsPrivateOrReserved(address))
             {
-                return SupplierAddressDecision.Deny(
-                    $"供应商主机 {host} 解析到非公网地址 {address}（通配白名单只允许公网地址；需要访问内网请把该主机精确写进 supplierAllowedHosts）");
+                var reason = match == SupplierHostMatch.Any
+                    ? $"供应商主机 {host} 解析到非公网地址 {address}（supplierAllowedHosts 为空时默认只允许公网地址；需要访问内网请把该主机精确写进 supplierAllowedHosts）"
+                    : $"供应商主机 {host} 解析到非公网地址 {address}（通配白名单只允许公网地址；需要访问内网请把该主机精确写进 supplierAllowedHosts）";
+                return SupplierAddressDecision.Deny(reason);
             }
         }
 

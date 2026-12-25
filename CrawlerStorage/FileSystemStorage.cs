@@ -1804,6 +1804,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
                 IsSuccess = result.DownloadResult.IsSuccess,
                 IsContentInsufficient = result.DownloadResult.ContentQuality == ContentQuality.ShellOnly,
                 ErrorMessage = result.DownloadResult.ErrorMessage,
+                FinalUrl = result.DownloadResult.FinalUrl,
             },
             Content = new ContentPayload
             {
@@ -2009,6 +2010,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
                 DownloadResult = new DownloadResult
                 {
                     Url = contentInfo.Url,
+                    FinalUrl = contentInfo.Metadata.FinalUrl ?? string.Empty,
                     Content = contentInfo.Content.Html ?? string.Empty,
                     RawData = DecodeRawData(contentInfo.Content.RawData),
                     ContentFile = contentInfo.Content.ContentFile ?? string.Empty,
@@ -2104,6 +2106,16 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
         /// Gets or sets 失败原因.
         /// </summary>
         public string? ErrorMessage { get; set; }
+
+        /// <summary>
+        /// Gets or sets 跟随重定向后实际落地的地址.
+        /// </summary>
+        /// <remarks>
+        /// 第 80 项：不落盘的话，<c>DownloadResult.FinalUrl</c> 只在下载当次的内存结果里有值，
+        /// 一旦经过存储读回来就是空 —— 面板、导出、解析回溯全都看不到真实地址。
+        /// 旧数据没有这个键，反序列化得到 null，读侧按空串处理。
+        /// </remarks>
+        public string? FinalUrl { get; set; }
     }
 
     /// <summary>
