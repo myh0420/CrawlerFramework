@@ -2029,6 +2029,26 @@ A 组修后严格 `1s × 2^n`，日志打「本轮退避：基数 1s、乘数 2�
 
 **边界**：账本在内存里，进程重启清零；目前只覆盖"下载失败进死信"和"解析失败"两类；`429` 仍按可重试处理（它同样会被域名冷却挡住，语义待单独决定）；`download exception` 那条重投路径暂不记账。
 
+### 7.28 失败可见性：`runtime` 段的 `deferred`（重投中）与 `RateLimited`
+
+下载失败分两类：**终局**（进了死信，`runtime.total` 那一栏）和**重投中**（`FailAsync` 判定可重试、已放回队列）。以前只有第一类看得见，第二类既不成功也不失败，接口上是个空档。现在 `GET /api/Monitor/errors/statistics` 的 `runtime` 段给出三栏：
+
+| 字段 | 含义 |
+| --- | --- |
+| `deferredTotal` | 本轮截至目前「已重投、尚未终局」的失败**次数**（不是 URL 数：同一 URL 重投 3 次就是 3） |
+| `deferredByType` | 按错误类型分组的同一批次数，键是分类表里的正规拼写 |
+| `deferredRecent` | 最近 20 条现场：`url` / `statusCode` / `errorType` / `message` / `at` |
+
+同时：
+
+- `runtime.rateLimited`：429 的固定计数。`ErrorType=RateLimited` 由下载器写死，已加进 `CrawlErrorSummary.AllTypes`，不再被归成 `Unknown`。
+- 语义上 `total`（终局）与 `deferred`（重投中）互斥，同一 URL 只有终局那一刻才进 `total`。
+
+**429 的行为没变**：仍然可重试、仍然先给整域冷却（`Retry-After` 参与冷却时长），冷却结束再重投；`deferred` 只是把这段期间的状态显示出来。
+
+**顺带修掉的一处重复重投**：下载器抛异常时，引擎原先会在 catch 里自己放回队列一次，随后 `ProcessRequestAsync` 的 `scheduler.FailAsync` 又会放一次，同一 URL 被排两遍。现在只保留调度器那一处决策。注意：普通的连接失败不会走到这里（下载器自己就转成了 HTTP 500 失败结果），只有下载器真的抛出（被释放后调用、插件下载器抛出等）才触发。
+
+**已知边界**：`deferred` 只在内存，进程重启即丢；没有过期时间，只在每轮 `StartAsync` 时清零。
 
 ## 8. Web监控界面
 

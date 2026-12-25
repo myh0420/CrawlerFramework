@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 856 个测试
+    ├── CrawlerCore.Tests                     # 859 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -994,5 +994,17 @@ CrawlerMonitor
    - 关键点3: 只记死信。`FailAsync` 的返回值就是判据，重投中也记会让"反爬 N 条"退化成"重试了 N 次"
    - 关键坑（顺带修的悬空条目）: 反爬拦截原本 `retryable: True` 重投，而同一支代码刚给整域上冷却，重投回来的请求在冷却窗口里干等 —— 实测 15 秒内站点只收到 1 次请求，URL 既不成功也不记失败。改为按不可重试进死信后日志出现 `URL failed permanently (non-retryable)`
    - 实测（假站返回含 `Checking your browser` 的正文页，body `enableAntiBotDetection=true`）: 修前日志齐全但 errors/statistics 全 0 且无 runtime 段；修后 `runtime.total=1`、`runtime.antiBot=1`，recent 里是这条 URL（403 / AntiBot / JavaScript challenge detected），落库口径的 `antiBotErrors` 仍为 0（这些失败不落库，如实并列）
-   - 边界: 账本是内存态，进程重启清零，不承担历史累计；只覆盖"下载失败进死信"与"解析失败"；`429` 仍按可重试处理且同样可能被冷却挡住，语义待单独拍板；`download exception` 那条重投路径暂不记账
+   - 边界: 账本是内存态，进程重启清零，不承担历史累计；只覆盖"下载失败进死信"与"解析失败"；`429` 仍按可重试处理且同样可能被冷却挡住，语义待单独拍板；`download exception` 那条重投路径暂不记账（已由功能点 70 收敛：手动重投删除后异常链路同样落到 `FailAsync` 并被记账）
    - 计数: 单测 844 → 856（+12：AntiBot 计入 1 / 大小写不敏感且写回正规拼写 1 / 按状态码分类 4 / 明确类型不外推 1 / 累计 1 / 样本上限与最新在前 1 / 重置 1 / 引擎终局记账 1 / 重投时不记 1）
+
+- 功能点 70: 「重投中」失败可见化（`runtime.deferred*`）+ 下载异常路径双重重投收敛
+   - 问题: 下载失败分"终局"和"重投中"两类，接口上只有终局那栏；重投中的 URL 既不成功也不失败，是个悬空条目。429 更典型：整域冷却期间重投回来的请求干等，站点几乎收不到第二次请求，页面完全看不出"有东西在等"
+   - 改动1（去重投）: `CrawlerEngine.Workers.cs` 下载异常 catch 块里原来的 `AddUrlAsync` + `RetryCount++` 手动重投删除，只留一句 `LogDebug`；重投决策统一由调用方 `scheduler.FailAsync` 负责
+   - 改动2（可见化）: `RunFailureLedger` 增加 deferred 一栏（`DeferredTotal` / `RecordDeferred` / `GetDeferredCounts` / `GetDeferredRecent`，上限 20 条，`Reset` 一并清）；下载失败分支按 `FailAsync` 返回值分流：true → `RecordDeferred`，false → `Record`
+   - 改动3（429 归类）: 下载器对 429 写死 `ErrorType=RateLimited`，但不在 `CrawlErrorSummary.AllTypes` 里，账本按"明确但不在表内 → Unknown"处理，实测 2 条 429 全显示 Unknown。已把 `RateLimited` 加进白名单，`runtime` 段补固定字段 `rateLimited`
+   - 关键坑（重要更正）: 原判断"连接被 RST → 引擎 catch → 双重重投 → 站点收两次"被实测否证。`AdvancedDownloader.DownloadWithRetryAsync` 自己兜住 `HttpRequestException` 并返回 `StatusCode=500 / retryable: True`，引擎 catch 根本没进（修前修后日志都是同一条 attempt 1..4 链 + `with HTTP 500`）。双重重投只在下载器真的抛出、且 `retryStrategy != null`（DI 里注册了 `AdaptiveRetryStrategy` 单例）时才发生
+   - 实测（单测，真抛 + 传重试策略）: 修前 `AddUrlAsync` 被调 1 次 → FAIL；修后 0 次、`FailAsync` 1 次 → PASS
+   - 实测（假站 `/rate` 429，18s 窗口，maxRetries=3）: 修前 runtime 段无 deferred 字段、total/antiBot 全 0；修后 `deferredTotal=2`、`deferredByType={"RateLimited":2}`、`deferredRecent` 两条 429 现场；两组站点请求数都是 2 次（429 语义未改，仍走冷却后重投）
+   - 实测（假站 `/boom` RST）: 修前 4 次、修后 3 次请求，差异未定位到机制，该组不作双重重投判据，只作"这条链路本身没变"的记录
+   - 边界: deferred 只在内存、进程重启即丢、没有 TTL（仅每轮 Start 清零）；`deferredRecent` 20 条、死信 `recent` 50 条都是定长环；429 仍未判死信（`Retry-After` 后可能成功，判死信等于丢页面）；解析异常链路上还有一段同源手动重投（`Retrying parsing`），本项没动
+   - 计数: 单测 856 → 859（+3：deferred 与终局互不污染 1 / Reset 也清 deferred 1 / 异常路径只重投一次 1）
