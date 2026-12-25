@@ -41,6 +41,22 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($v)) { throw '版本号解析为空' }
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
 
+      # runner 上有没有 WebView2 运行时不确定。装上就能连桌面壳一起验（冒烟默认走壳）；
+      # 装不上也不阻塞发布 —— 冒烟脚本会自己降级到浏览器模式，并明确打印「桌面窗口这一段未覆盖」。
+      - name: Install WebView2 runtime
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+          try {
+            Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' `
+              -OutFile $setup -UseBasicParsing -TimeoutSec 180
+            Start-Process -FilePath $setup -ArgumentList '/silent', '/install' -Wait
+            Write-Host 'WebView2 运行时安装完成'
+          } catch {
+            Write-Host "WebView2 运行时安装失败（不阻塞发布）：$($_.Exception.Message)"
+          }
+
       - name: Publish self-contained single file
         shell: pwsh
         run: |

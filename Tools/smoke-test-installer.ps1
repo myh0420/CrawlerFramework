@@ -80,6 +80,16 @@ function Wait-Health {
         Start-Sleep -Seconds 2
 
         if ($Process.HasExited) {
+            # 起不来时最需要日志：不加这一段，CI 上只能看到「进程退出」四个字
+            Write-Host "==> 进程已退出（退出码 $($Process.ExitCode)），收集日志"
+            foreach ($name in @('desktop-crash.log', 'desktop-backend.log')) {
+                $path = Join-Path $script:logDir $name
+                if (Test-Path -LiteralPath $path) {
+                    Write-Host "--- $name（末 40 行）---"
+                    Get-Content -LiteralPath $path -Tail 40
+                }
+            }
+
             throw "进程启动后退出，退出码 $($Process.ExitCode)"
         }
 
@@ -95,7 +105,34 @@ function Wait-Health {
         }
     }
 
+    # 超时同样要留证据：CI 上没有本地日志可翻，只报「超时」等于没报
+    Write-Host "==> $TimeoutSeconds 秒内没有 /health 200，收集日志"
+    foreach ($name in @('desktop-crash.log', 'desktop-backend.log')) {
+        $path = Join-Path $script:logDir $name
+        if (Test-Path -LiteralPath $path) {
+            Write-Host "--- $name（末 40 行）---"
+            Get-Content -LiteralPath $path -Tail 40
+        }
+    }
+
     throw "$TimeoutSeconds 秒内 $HealthUrl 未返回 200"
+}
+
+function Test-WebView2Runtime {
+    # 与安装包里的判断同源：EdgeUpdate 客户端注册表三处任何一处有非零 pv 即视为已装
+    $keys = @(
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+        'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+        'HKCU:\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    )
+    foreach ($key in $keys) {
+        $pv = (Get-ItemProperty -Path $key -Name 'pv' -ErrorAction SilentlyContinue).pv
+        if ($pv -and $pv -ne '0.0.0.0') {
+            return $true
+        }
+    }
+
+    return $false
 }
 
 # 端口被占时不猜是谁：直接失败，避免把别人的进程当成本次的成果
@@ -143,9 +180,17 @@ if (-not (Test-Path $exe)) {
 
 # 默认走桌面壳：壳能显示出界面才说明 WebView2、后端拉起、端口三件事都对
 $shellExe = Join-Path (Join-Path $AppDir 'desktop') 'CrawlerDesktop.exe'
-$useShell = (-not $BrowserMode) -and (Test-Path $shellExe)
+$hasShell = Test-Path $shellExe
+$hasWebView2 = Test-WebView2Runtime
+$useShell = (-not $BrowserMode) -and $hasShell -and $hasWebView2
 
-Write-Step $(if ($useShell) { "启动桌面壳：$shellExe" } else { "启动浏览器模式：$exe（程序目录里没有壳，或指定了 -BrowserMode）" })
+if ((-not $BrowserMode) -and $hasShell -and (-not $hasWebView2)) {
+    Write-Host '    注意：本机没有 WebView2 运行时，桌面壳起不来。跳过壳验证，只验浏览器模式 —— 桌面窗口这一段本次未覆盖。'
+}
+
+$script:logDir = Join-Path $AppDir 'logs'
+
+Write-Step $(if ($useShell) { "启动桌面壳：$shellExe" } else { "启动浏览器模式：$exe（没有壳、缺 WebView2，或指定了 -BrowserMode）" })
 $app = if ($useShell) {
     Start-Process -FilePath $shellExe -WorkingDirectory $AppDir -PassThru
 } else {
