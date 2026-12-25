@@ -2270,6 +2270,56 @@ Retry-After: 5
 
 单测 **899 → 916**（+17：种子校验 8 例、存储读失败判定 9 例）。面板提示卡的视觉表现只核对了 `GET /` 返回 200 且脚本含该分支，**未做浏览器目视验证**。
 
+
+### 7.35 503 只剩一套字段、错误入口合并成 `Fail`、四个读端点纳管
+
+**1. 503 的正文统一了**
+
+以前有两种 503：存储初始化没完（字段是 `storageState` / `storageInitSeconds` / `hint`）和初始化完了但读不动（字段是 `storageAvailable` / `storageState:"Unreadable"` / `traceId`）。同一个状态码两种说法，面板要写两套判断。现在共用一条正文，9 个键恒定存在：
+
+```json
+{
+  "error": "存储读取失败（磁盘/权限/后端超时）：历史数据暂时不可用，稍后重试",
+  "level": "log",
+  "traceId": "68b78acd8593e21e873db956e1558b65",
+  "storageReady": true,
+  "storageAvailable": false,
+  "storageState": "Unreadable",
+  "storageInitSeconds": null,
+  "retryAfterSeconds": 5,
+  "hint": "初始化已完成但读不动（权限/磁盘/后端超时）：过一会儿可能自己好，面板按 Retry-After 重试即可；持续失败请看 traceId 对应的日志。"
+}
+```
+
+差别只在 `storageState`（`Initializing` / `Failed` / `Unreadable`）：初始化阶段 `storageReady:false`、`storageInitSeconds` 有值；读失败时 `storageReady:true`、`storageInitSeconds:null`。`Retry-After` 头与正文 `retryAfterSeconds` 同源。
+
+**2. 错误入口合并为 `Fail`**
+
+`ServerError`（第 75 项）与 `BadRequest`（第 76 项加的别名）做的是同一件事，名字却一个说"服务端错误"一个说"请求错误"，而实际状态码由异常分级决定。现在只有一个入口：
+
+- `ErrorExposure.User` → `400`，`error` 是脱敏后的原文（用户能照着改）
+- `ErrorExposure.Log` → `500`，`error` 是固定文案 + `traceId`
+- 503（存储暂时不可用）不在这个入口里，走 `StorageGateResponse`
+
+23 处调用点改名为 `Fail`，行为不变（可写存储下 `POST /control/start` 传 `notaurl` 仍是 `400 {"level":"user"}`）。
+
+**3. 四个读存储的端点纳管（含上一批的一处误判）**
+
+7.34 说 `/errors/distribution`、`/errors/recent`"读账本内存、不碰存储"——**这句是错的**：前者调 `GetErrorSummaryAsync`，后者调 `GetRecentAsync(onlyFailures: true)`，都读存储。deny-write 下实测修前全是 500，现在与 `/statistics` 一致：
+
+| 请求（deny-write） | 7.34 | 现在 |
+| --- | --- | --- |
+| `GET /api/Monitor/errors/distribution` | `500` + `level:"log"` | `503` + `Retry-After: 5` + 上面那条正文 |
+| `GET /api/Monitor/errors/recent?count=5` | `500` | `503` 同上 |
+| `GET /api/Monitor/statistics` | `503` 但只有 6 个键 | `503` 9 个键 |
+| `POST /api/Export/urls` | `500 {"success":false,…}` | `503` 同上 |
+
+`/export` 只降级"读存储"那一步：写临时文件失败、序列化失败属于另一类问题，重试不会变好，仍走 500。
+
+可写存储回归：四个端点全 200（export 返回 2 字节 `[]`）。
+
+单测 **916 → 921**（+5：503 正文的两种工厂、空 traceId、level、常量同源）。**初始化阶段的 503 没有 E2E**：文件存储初始化是毫秒级，本机造不出「初始化中」窗口，该形态只有 2 条单测覆盖。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。

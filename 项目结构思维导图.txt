@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 916 个测试
+    ├── CrawlerCore.Tests                     # 921 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -1079,3 +1079,15 @@ CrawlerMonitor
    - 实测（deny-write）: `/statistics` 修前 `500 level:"log"`（traceId `ac11eb07…`）→ 修后 `503 Retry-After: 5` + `storageState:"Unreadable"` + `storageAvailable:false`；`/urls` 同；`/urls/notaurl` 修前 `500 + level:"user"`（矛盾）→ 修后 `400 + level:"user"`；可写存储下 `/statistics` 仍 200
    - 边界: 面板提示卡未做浏览器目视验证（只核对 `GET /` 200 且脚本含该分支）；只降级三个读端点（`/export`、`/errors/distribution`、`/errors/recent` 未纳入）；Timeout/普通 IO 只有单测覆盖；种子校验不含域名白名单；`BadRequest` 与 `ServerError` 两名字并存
    - 计数: 单测 899 → 916（+17：SeedUrlValidator 8 + StorageReadFailure 9）
+
+- 功能点 77: 503 语义表合并、错误入口收敛成 `Fail`、四个读端点纳管
+   - 问题: 两种 503 字段集合不同（初始化 vs 读失败）；`ServerError` 回 400 与 `BadRequest` 别名并存；`/errors/distribution`、`/errors/recent`、`POST /api/Export/urls` 的读存储段 deny-write 下仍 500；第 76 项把前两个误判为"不碰存储"（实调 `GetErrorSummaryAsync` / `GetRecentAsync(onlyFailures:true)`）
+   - 改动1: 新增 `CrawlerCore/Diagnostics/StorageUnavailablePayload.cs` —— 9 字段恒定的 503 正文（error/level/traceId/storageReady/storageAvailable/storageState/storageInitSeconds/retryAfterSeconds/hint），工厂 `ForInitializing` / `ForReadFailure`；用 sealed class 不用 record（StyleCop 对 record 抛 AD0001）
+   - 改动2: `StorageGateResponse` 成为 503 唯一出口 —— `Create`（初始化门控）+ `FromReadFailure`（读失败）共用私有 `Write`；`Retry-After` 头与正文同源
+   - 改动3: `ErrorResponses.ServerError` + `BadRequest` 合并为 `Fail`，删除 `StorageUnavailable`；三控制器 23 处调用点改名，行为不变
+   - 改动4: `/errors/distribution`、`/errors/recent` 加 `catch when (IsReadFailure)` → 503；`/export` 只把读存储那一步包进降级（写临时文件/序列化失败仍 500）
+   - 关键取舍: 字段恒定存在不做"按情形删键"（`storageInitSeconds` 读失败为 null、`traceId` 取不到为空串）；正文放 Core 便于单测、HTTP 形态留 Monitor；名字描述"发生了什么"（Fail），状态码描述"谁的错"（400/500）
+   - 实测（deny-write）: `/errors/distribution` 500（traceId `713ff557…`）→ 503 + `Retry-After: 5` + 9 键；`/errors/recent` 500（`5a156475…`）→ 503；`/statistics` 503 但只有 6 键 → 503 9 键（新增 `storageReady:true`/`storageInitSeconds:null`/`hint`）；`POST /api/Export/urls` 500 `{"success":false,…}`（`cfbfd8d5…`）→ 503；四端点 body 逐字一致（仅 traceId 不同）
+   - 实测（可写存储回归）: 四端点全 200（export 返回 2 字节 `[]`）；`POST /control/start ["notaurl"]` 仍 400 `{"level":"user"}`
+   - 边界: 初始化阶段 503 无真机样本（文件存储毫秒级初始化，造不出窗口，只有 2 条单测）；`/export` 的 IO 失败分支未构造；`/errors/statistics` 仍是 200 + `historyAvailable:false` 的部分降级口径；"逐字一致"仅就本轮 4 次响应
+   - 计数: 单测 916 → 921（+5：两工厂、空 traceId、level、常量同源）
