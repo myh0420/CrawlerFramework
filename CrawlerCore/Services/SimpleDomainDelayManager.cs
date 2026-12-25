@@ -19,7 +19,20 @@ namespace  CrawlerFramework.CrawlerCore.Services
         /// <summary>
         /// 记录每个域名的最后访问时间.
         /// </summary>
+        /// <remarks>
+        /// 这是"放行时刻"（出队拿到许可的那一刻），作用是**占位**：同一域名在一个间隔内
+        /// 只允许一个线程放行，否则并发线程会同时判定可发、把请求一起打出去。
+        /// 但站点看到的是两次请求**发出**的间隔 —— 放行到真正发出之间还要过 robots 检查
+        /// （首次会实打实下载一次 /robots.txt）、反爬检查、地址校验，这段耗时若不计入，
+        /// 站点侧的实际间隔就会小于声明的 Crawl-delay。所以另记一份
+        /// <see cref="lastDispatchTimes"/>，间隔判定用两者中更晚的那个。
+        /// </remarks>
         private readonly ConcurrentDictionary<string, DateTime> lastAccessTimes = [];
+
+        /// <summary>
+        /// 记录每个域名最后一次**实际发出**请求的时间（间隔判定的真实基准）.
+        /// </summary>
+        private readonly ConcurrentDictionary<string, DateTime> lastDispatchTimes = [];
 
         /// <summary>
         /// 每个域名一把门控锁，保证“查冷却 + 记录访问”原子完成.
@@ -360,12 +373,13 @@ namespace  CrawlerFramework.CrawlerCore.Services
         {
             var blockRemaining = this.GetBlockCooldown(domain);
 
-            if (!this.lastAccessTimes.TryGetValue(domain, out var lastAccess))
+            var anchor = this.GetLastContact(domain);
+            if (anchor is null)
             {
                 return blockRemaining;
             }
 
-            var remaining = lastAccess + this.GetDelayForRequestType(domain, requestType) - DateTime.UtcNow;
+            var remaining = anchor.Value + this.GetDelayForRequestType(domain, requestType) - DateTime.UtcNow;
             if (remaining < TimeSpan.Zero)
             {
                 remaining = TimeSpan.Zero;
@@ -373,6 +387,28 @@ namespace  CrawlerFramework.CrawlerCore.Services
 
             // 封禁冷却通常比常规限速间隔长得多，两者取大，避免被限速值掩盖
             return blockRemaining > remaining ? blockRemaining : remaining;
+        }
+
+        /// <summary>
+        /// 取该域名"最后接触站点"的时刻：放行时刻与真实发出时刻中更晚的一个。
+        /// </summary>
+        /// <param name="domain">域名.</param>
+        /// <returns>两者都未记录时为 null.</returns>
+        /// <remarks>
+        /// 间隔必须从"更晚的那个锚点"算：只放出队时间会漏掉放行→发出的耗时，
+        /// 只放发出时间又会让"尚未发出"的请求在并发下被重复放行。
+        /// </remarks>
+        private DateTime? GetLastContact(string domain)
+        {
+            var hasAccess = this.lastAccessTimes.TryGetValue(domain, out var granted);
+            var hasDispatch = this.lastDispatchTimes.TryGetValue(domain, out var dispatched);
+
+            if (hasAccess && hasDispatch)
+            {
+                return granted > dispatched ? granted : dispatched;
+            }
+
+            return hasAccess ? granted : (hasDispatch ? dispatched : null);
         }
 
         /// <summary>
@@ -398,13 +434,14 @@ namespace  CrawlerFramework.CrawlerCore.Services
                 return Task.FromResult(false);
             }
 
-            if (!this.lastAccessTimes.TryGetValue(domain, out DateTime value))
+            var anchor = this.GetLastContact(domain);
+            if (anchor is null)
             {
                 return Task.FromResult(true);
             }
 
             var delay = this.GetDelayForRequestType(domain, requestType);
-            var nextAccessTime = value + delay;
+            var nextAccessTime = anchor.Value + delay;
 
             return Task.FromResult(DateTime.UtcNow >= nextAccessTime);
         }
@@ -432,6 +469,32 @@ namespace  CrawlerFramework.CrawlerCore.Services
         }
 
         /// <summary>
+        /// 记录"请求真的要发出去了"：间隔判定从此锚点起算.
+        /// </summary>
+        /// <param name="domain">域名.</param>
+        /// <returns>已完成任务.</returns>
+        /// <remarks>
+        /// 引擎在调用下载器前紧邻调用它。放行（<see cref="RecordAccessAsync"/>）到发出之间
+        /// 还夹着 robots 检查、反爬检查、地址校验，站点看到的是发出间隔，不是放行间隔。
+        /// </remarks>
+        public Task RecordDispatchAsync(string domain)
+        {
+            return this.RecordDispatchAsync(domain, "default");
+        }
+
+        /// <summary>
+        /// 记录"请求真的要发出去了"（带请求类型）.
+        /// </summary>
+        /// <param name="domain">域名.</param>
+        /// <param name="requestType">请求类型.</param>
+        /// <returns>已完成任务.</returns>
+        public Task RecordDispatchAsync(string domain, string requestType)
+        {
+            this.lastDispatchTimes[domain] = DateTime.UtcNow;
+            return Task.CompletedTask;
+        }
+
+        /// <summary>
         /// 原子占用一次请求名额：冷却未结束时返回剩余时间，放行时同步写入访问时间.
         /// </summary>
         /// <param name="domain">域名.</param>
@@ -453,9 +516,12 @@ namespace  CrawlerFramework.CrawlerCore.Services
                 var delay = this.GetDelayForRequestType(domain, requestType);
                 var now = DateTime.UtcNow;
 
-                if (this.lastAccessTimes.TryGetValue(domain, out var lastAccess))
+                // 锚点取"放行时刻"与"真实发出时刻"中更晚的一个：
+                // 前者防并发重复放行，后者保证站点侧看到的间隔不小于 delay
+                var anchor = this.GetLastContact(domain);
+                if (anchor is not null)
                 {
-                    var nextAccess = lastAccess + delay;
+                    var nextAccess = anchor.Value + delay;
                     if (now < nextAccess)
                     {
                         return new DomainGateDecision(false, nextAccess - now);

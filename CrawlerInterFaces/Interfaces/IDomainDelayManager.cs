@@ -41,6 +41,20 @@ namespace CrawlerFramework.CrawlerInterFaces.Interfaces
         Task RecordAccessAsync(string domain, string requestType);
 
         /// <summary>
+        /// 记录"请求真的要发出去了"：间隔基准从这一刻起算
+        /// </summary>
+        /// <remarks>
+        /// 与 <see cref="RecordAccessAsync(string,string)"/> 的区别：那个记的是**放行时刻**（出队拿到许可），
+        /// 这个记的是**真实发出时刻**。两者之间还夹着 robots 检查（首次会实打实下载一次 /robots.txt）、
+        /// 反爬检查与地址校验，站点看到的间隔是发出间隔，只按放行时刻算会让实际间隔偏小。
+        /// 未实现该语义的实现可以什么都不做，行为退回"按放行时刻计时"。
+        /// </remarks>
+        /// <param name="domain">域名</param>
+        /// <param name="requestType">请求类型</param>
+        /// <returns>异步任务</returns>
+        Task RecordDispatchAsync(string domain, string requestType);
+
+        /// <summary>
         /// 设置域名延迟
         /// </summary>
         void SetDelay(string domain, TimeSpan delay);

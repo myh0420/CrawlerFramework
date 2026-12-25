@@ -118,6 +118,28 @@ public interface IScheduler : ICrawlerComponent
     void SetDomainDelay(string domain, TimeSpan delay);
 
     /// <summary>
+    /// 记录某域名"请求已实际发出"，限速的间隔基准按这一刻起算
+    /// </summary>
+    /// <param name="domain">域名</param>
+    /// <remarks>
+    /// 放行（出队拿到许可）与请求真正发出之间还夹着 robots 检查（首次会实打实下载一次
+    /// /robots.txt）、反爬检查与地址校验。站点看到的是两次请求**发出**的间隔，
+    /// 只按放行时刻计时会让实际间隔小于声明的 Crawl-delay。
+    /// </remarks>
+    Task RecordDomainDispatch(string domain);
+
+    /// <summary>
+    /// 为某个域名设置并发上限（覆盖默认值）
+    /// </summary>
+    /// <param name="domain">域名</param>
+    /// <param name="maxConcurrency">上限，小于等于 0 时按 1 处理</param>
+    /// <remarks>
+    /// 站点声明 <c>Crawl-delay</c> 时语义是"两次请求最小间隔"，并发跑就一定违反：
+    /// 两个请求同时放行、几乎同时发出，间隔接近 0。这里给它单独上限定为 1。
+    /// </remarks>
+    void SetDomainMaxConcurrency(string domain, int maxConcurrency);
+
+    /// <summary>
     /// 按本轮运行配置重置 URL 过滤规则（域名白名单 / 路径黑名单）
     /// </summary>
     /// <param name="allowedDomains">

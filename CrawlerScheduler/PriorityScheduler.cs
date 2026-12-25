@@ -797,6 +797,36 @@ public class PriorityScheduler : IScheduler
     }
 
     /// <summary>
+    /// 记录某域名"请求已实际发出"
+    /// </summary>
+    /// <param name="domain">域名</param>
+    /// <returns>已完成任务</returns>
+    public Task RecordDomainDispatch(string domain)
+    {
+        if (string.IsNullOrEmpty(domain))
+        {
+            return Task.CompletedTask;
+        }
+
+        return _delayManager.RecordDispatchAsync(domain, "default");
+    }
+
+    /// <summary>
+    /// 为某个域名设置并发上限
+    /// </summary>
+    /// <param name="domain">域名</param>
+    /// <param name="maxConcurrency">上限，小于等于 0 时按 1 处理</param>
+    public void SetDomainMaxConcurrency(string domain, int maxConcurrency)
+    {
+        if (string.IsNullOrEmpty(domain))
+        {
+            return;
+        }
+
+        _delayManager.SetMaxConcurrency(domain, maxConcurrency);
+    }
+
+    /// <summary>
     /// 按本轮运行配置重置 URL 过滤规则.
     /// </summary>
     /// <param name="allowedDomains">允许的域名；空数组表示不改动.</param>

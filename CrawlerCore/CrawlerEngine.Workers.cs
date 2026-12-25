@@ -679,8 +679,12 @@ public partial class CrawlerEngine
 
         this.scheduler.SetDomainDelay(domain, effective);
 
+        // Crawl-delay 的语义是"两次请求的最小间隔"，并发跑就一定违反：两个请求同时放行、
+        // 几乎同时发出，站点侧看到的间隔接近 0。所以声明了 Crawl-delay 的域名并发收到 1。
+        this.scheduler.SetDomainMaxConcurrency(domain, 1);
+
         this.logger.LogInformation(
-            "robots.txt 声明 Crawl-delay={Site}s，域名 {Domain} 的最小请求间隔按 {Effective}s 生效（配置值 {Configured}s）",
+            "robots.txt 声明 Crawl-delay={Site}s，域名 {Domain} 的最小请求间隔按 {Effective}s 生效、并发收到 1（配置值 {Configured}s）",
             siteDelay.TotalSeconds,
             domain,
             effective.TotalSeconds,
@@ -764,6 +768,7 @@ public partial class CrawlerEngine
                     {
                         var pluginDownloader = await this.GetOrCreatePluginInstanceAsync<IDownloader>(plugin);
                         this.logger.LogInformation("Using plugin downloader '{Name}' (priority: {Priority}) for {Url}", plugin.PluginName, plugin.Priority, request.Url);
+                        await this.scheduler.RecordDomainDispatch(domain);
                         downloadResult = await pluginDownloader.DownloadAsync(request);
 
                         // 如果下载成功，跳出循环
@@ -787,12 +792,14 @@ public partial class CrawlerEngine
                 if (downloadResult == null || string.IsNullOrEmpty(downloadResult.Content))
                 {
                     this.logger.LogInformation("All plugin downloaders failed, using default downloader for {Url}", request.Url);
+                    await this.scheduler.RecordDomainDispatch(domain);
                     downloadResult = await this.downloader.DownloadAsync(request);
                 }
             }
             else
             {
                 // 否则使用默认下载器
+                await this.scheduler.RecordDomainDispatch(domain);
                 downloadResult = await this.downloader.DownloadAsync(request);
             }
 

@@ -150,4 +150,88 @@ public class SimpleDomainDelayManagerTests
 
         Assert.Equal(1, granted);
     }
+
+    /// <summary>
+    /// 间隔从"请求实际发出"起算，而不是从"出队放行"起算.
+    /// </summary>
+    /// <remarks>
+    /// 放行与发出之间夹着 robots 检查（首次会实打实下载一次 /robots.txt）、反爬检查与地址校验。
+    /// 只用放行时刻计时，站点侧看到的相邻请求间隔会小于声明的值。
+    /// 构造成时间轴：放行 → 等 250ms → 记录发出 → 再等 100ms。
+    /// 此时距放行已 350ms（超过 300ms 的间隔），但距发出只有 100ms —— 门控必须仍拒绝。
+    /// </remarks>
+    [Fact]
+    public void TryReserveSlot_AfterDispatch_CountsFromDispatchNotGrant()
+    {
+        var manager = new SimpleDomainDelayManager();
+        manager.Configure(TimeSpan.FromMilliseconds(300), 4);
+
+        var first = manager.TryReserveSlot("j.example.com", "default");
+        Assert.True(first.Granted);
+
+        Thread.Sleep(250);
+
+        // 放行后 250ms 才真正发出：间隔基准从这里重新起算
+        manager.RecordDispatchAsync("j.example.com", "default").GetAwaiter().GetResult();
+
+        Thread.Sleep(100);
+
+        var second = manager.TryReserveSlot("j.example.com", "default");
+        Assert.False(second.Granted);
+    }
+
+    /// <summary>
+    /// 没记录发出时刻时行为不变：仍按放行时刻计时，超过间隔后放行.
+    /// </summary>
+    [Fact]
+    public void TryReserveSlot_WithoutDispatch_KeepsGrantBasedTiming()
+    {
+        var manager = new SimpleDomainDelayManager();
+        manager.Configure(TimeSpan.FromMilliseconds(200), 4);
+
+        Assert.True(manager.TryReserveSlot("k.example.com", "default").Granted);
+
+        Thread.Sleep(260);
+
+        Assert.True(manager.TryReserveSlot("k.example.com", "default").Granted);
+    }
+
+    /// <summary>
+    /// 发出时刻会推迟剩余冷却：GetRemainingDelay 取两者中更晚的锚点.
+    /// </summary>
+    [Fact]
+    public void GetRemainingDelay_UsesLaterOfGrantAndDispatch()
+    {
+        var manager = new SimpleDomainDelayManager();
+        manager.Configure(TimeSpan.FromMilliseconds(300), 4);
+
+        Assert.True(manager.TryReserveSlot("l.example.com", "default").Granted);
+        Thread.Sleep(200);
+        manager.RecordDispatchAsync("l.example.com", "default").GetAwaiter().GetResult();
+
+        // 距发出只有 0ms 左右，剩余应接近 300ms；若按放行算只剩 100ms
+        var remaining = manager.GetRemainingDelay("l.example.com", "default");
+        Assert.True(remaining > TimeSpan.FromMilliseconds(200), $"剩余 {remaining.TotalMilliseconds}ms 偏小，说明没按发出时刻起算");
+    }
+
+    /// <summary>
+    /// 按域名收并发：Crawl-delay 语义是两次请求最小间隔，并发必须收到 1.
+    /// </summary>
+    [Fact]
+    public async Task SetMaxConcurrency_PerDomain_LimitsToConfiguredValue()
+    {
+        var manager = new SimpleDomainDelayManager();
+        manager.Configure(TimeSpan.Zero, 8);
+
+        manager.SetMaxConcurrency("m.example.com", 1);
+
+        Assert.True(await manager.TryAcquireConcurrencyPermitAsync("m.example.com"));
+        Assert.False(await manager.TryAcquireConcurrencyPermitAsync("m.example.com"));
+
+        // 未单独设置的域名仍走默认 8
+        Assert.True(await manager.TryAcquireConcurrencyPermitAsync("n.example.com"));
+        Assert.True(await manager.TryAcquireConcurrencyPermitAsync("n.example.com"));
+
+        manager.ReleaseConcurrencyPermit("m.example.com");
+    }
 }
