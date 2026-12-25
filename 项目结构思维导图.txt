@@ -1294,3 +1294,8 @@ CrawlerMonitor
    - 未覆盖: WebView2 缺失分支没在真机验过；Inno 6.7 提示 `x64` 已弃用但为照顾 CI 旧版本没改 `x64compatible`；托盘菜单项未逐项点验；首页套 `_Layout` 的结构问题只用 `overflow-x: clip` 压住症状未根治   - 静默卸载（补）: `UninstallSilent` 下 `[Code]` 里的 `MsgBox` 照样弹（`/SUPPRESSMSGBOXES` 只管标准对话框），无人可点则卸载永久挂起——CI 冒烟四连失败的真因；改静默不弹框、默认保留数据，删数据要显式 `/DELETEAPPDATA`，日志写明走了哪支
    - 卸载判定（补）: 先看 `unins000.dat` 是否已清除（=卸载器跑完），清了但主程序还在则自行强删验证「只是被占用」，记 warning 而不是判死；冒烟带 `/DELETEAPPDATA` 并断言 `crawler_data` 0 文件
    - CI 可观测性（补）: 同进程 `& script.ps1` 时脚本内的 `exit` 会把 step 的 pwsh 一起结束，后面的 `::error::` 注解根本不执行 → 改 `pwsh -NoProfile -File` 子进程 + `$LASTEXITCODE`，注解带末 60 行才拿到根因
+   - 启动读配置（第96项）: `CrawlerHub.ControlCrawler("start")` 原来自建硬编码配置（`SeedUrls=["https://example.com"]`、深度2、并发5），配置页填的种子/深度/并发对启动一律无效；新增 `CrawlRunConfigurationFactory` 把 `crawlerConfig` 段翻成运行配置，SignalR 与 `POST /control/start` 两条入口共用；Headless/Proxy 故意不填（另有真身）
+   - 空种子显式拒绝: 页面按钮回 `Success=false` + 中文提示（前端 ControlResult 渲染成红字）；API 回 400 + `level:user`；不再"启动成功但什么都不抓"
+   - 发布包清种子: `release.yml` 在 publish 后把 `publish/appsettings.json` 的 `Seeds.seedUrls` 清空——开发机试过的站点不能跟安装包出厂（与 crawler_data 泄漏同类）
+   - 使用说明重写: 第 0 节「第一次使用五步」（打开 → Config→Seeds 填网址 → Save → Start → 看 Crawled URLs → Stop）；补英文按钮对照表（Start Crawler/Pause/Resume/Stop Crawler/Save Configuration）、关闭三分支、静默卸载 `/DELETEAPPDATA`；向导里「查看使用说明」由 unchecked 改默认勾选；Release notes 同样步骤化
+   - 实测（第96项）: 配置有两个种子时空 body 调 start（maxPages=2/depth=1/关robots）→ 20 秒新增 3 条，URL 正是配置里的两个种子+一条站内跳转；清空种子后 → 400 中文提示；安装 1.1.1 后种子数 0、同样 400；安装包 117.37 MB、冒烟通过；单测 1037 通过（新增 5 条映射测试）；脱敏扫描 432 文件 0 命中

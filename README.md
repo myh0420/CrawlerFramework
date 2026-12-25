@@ -2849,6 +2849,69 @@ pwsh -File Tools/smoke-test-installer.ps1 -AppDir .\deploy\installer\publish -Br
 
 最后修法：静默卸载一律不弹框，默认**保留**数据；要连数据一起删显式传 `/DELETEAPPDATA`，并把这个参数用在冒烟脚本里，顺带加回「卸载后 `crawler_data` 必须 0 文件」的断言。教训是「静默」这个词必须覆盖到自己写的每一处交互，而不是只信命令行开关。
 
+### 7.54 装完第一件事：填起始网址
+
+用户的反馈是「安装后使用说明不清楚」。查下去发现不清楚的不只是文字 —— **首页的 `Start Crawler` 从来没读过配置**。
+
+`CrawlerHub.ControlCrawler("start")` 里 new 了一份硬编码配置：
+
+```csharp
+var crawlConfig = new AdvancedCrawlConfiguration
+{
+    MaxConcurrentTasks = 5,
+    MaxDepth = 2,
+    SeedUrls = ["https://example.com"],   // IANA 保留域名，永远抓不到东西
+    ...
+};
+```
+
+后果是三层叠加的：
+
+| 用户做的事 | 实际发生 |
+| --- | --- |
+| 在 Config 页填 Seed URLs、点 Save Configuration | 写进了 appsettings.json，但 `Start Crawler` 不读它 |
+| 把 Max Depth 改成 1、并发改成 2 | 同上，启动照样用 2 和 5 |
+| 点 Start Crawler | 回报「started successfully」，抓 `example.com`，列表里一条可用的都没有 |
+
+所以这一版先修功能，再改说明。
+
+**做法**：新增 `CrawlRunConfigurationFactory`，把 appsettings 的 `crawlerConfig` 段翻成一次运行的 `AdvancedCrawlConfiguration`，两条入口共用：
+
+| 入口 | 行为 |
+| --- | --- |
+| SignalR `ControlCrawler("start")`（页面按钮） | 按配置启动；种子为空时回 `Success=false` + 中文提示，不再报假成功 |
+| `POST /api/Monitor/control/start`（外部调用） | 请求体不带 `seedUrls` 时补配置里的种子；仍为空则 `400` + `level:"user"`；**只补种子**，请求体里显式写的深度/并发不被覆盖 |
+
+`Headless` 与 `Proxy` 故意不填：它们的真身在 `crawlerConfig:Headless`、`crawlerConfig:Proxy`，在这里赋非空值等于用一次启动盖掉运维在配置文件里的选择。
+
+**发布包也要干净**：`release.yml` 在 publish 之后清空 `publish/appsettings.json` 的 `Seeds.seedUrls`。开发机上试站点留下的种子跟着出厂，用户点启动抓的就是别人的站，而页面上看不出来 —— 和「安装包里混进 crawler_data」是同一类问题。
+
+登录后的第一屏改成有话说：
+
+```
+还没有起始网址：打开顶部 Config → Seeds 标签，填至少一个网址并点 Save Configuration，再回来点 Start Crawler。
+```
+
+**使用说明**（`deploy/installer/使用说明.txt`）重写成「第 0 节：第一次使用五步」：
+
+1. 开始菜单打开，等状态栏显示「本地服务已就绪」
+2. `Config → Seeds`，一行一个网址，点 `Save Configuration`
+3. 回 `Home` 点 `Start Crawler`（页面记一行「已按配置启动，种子 N 条」）
+4. 往下滚看 `Crawled URLs`，或工具栏「数据目录」
+5. `Stop Crawler`
+
+配套加了英文按钮对照表（`Start Crawler` / `Pause` / `Resume` / `Stop Crawler` / `Save Configuration`），因为界面本身是英文、说明是中文，对不上就会卡在第 3 步。安装向导里「查看使用说明」的勾选框从「默认不选」改成**默认勾选**。
+
+实测（命令级）：
+
+| 场景 | 结果 |
+| --- | --- |
+| 配置里有两个种子，空 body 调 `control/start`（`maxPages=2`,`maxDepth=1`,关 robots） | 20 秒内 content 新增 3 条，最新记录 URL 正是配置里的两个种子及其中一条站内跳转 |
+| 清空配置种子后调 `control/start`（body `{}`） | `400`，`{"error":"还没有起始网址：先打开 Config → Seeds 填写至少一个网址并保存，或在本请求体里带 seedUrls。","level":"user"}` |
+| 安装 1.1.1 后直接调 `control/start` | 同上 `400`；安装目录 `appsettings.json` 里种子数 = 0 |
+| 安装包冒烟 | 117.37 MB（ISCC 117.34 秒），装 → 壳 `/health` 200（73 秒）→ 停 → 卸载，主程序移除、`crawler_data` 清空 |
+| 单测 | 1037 通过 0 失败（新增 5 条映射测试） |
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
