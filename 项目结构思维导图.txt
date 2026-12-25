@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 975 个测试
+    ├── CrawlerCore.Tests                     # 979 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -1167,3 +1167,18 @@ CrawlerMonitor
    - 实测（本地假站，页面 137 字节、可见文字 23 字符，判据是日志有无 `falling back to headless`，2×2 对照）: A（全局 10 + 按站 200）→ 进入兜底；B（全局 200 + 按站 10）→ 不进入；C（全局 10 无覆盖）→ 不进入；D（全局 200 无覆盖）→ 进入（日志 `visible text 23 chars`）。A↔C、B↔D 各只差一个变量且方向相反，证明决定性因素是按站点配置而非全局值
    - 边界: 只按主机名匹配，不看端口与路径（`127.0.0.1:8721` 与 `:9000` 共用一条）；IP 字面量不做网段展开；E2E 用 `enableJavascript=false` 只验证决策点，未验证真浏览器渲染产出；阈值未进 `/config` 可视化入口
    - 计数: 单测 967 → 975（HeadlessRenderPolicyTests +8：精确优先 / 父域命中子域 / 标签边界不误伤 / 最长父域优先 / 前导点与大小写 / 0 值 / 未命中兜底 / 空表与坏 URL 兜底）
+
+- 功能点 84: Crawl-delay 计时锚点从"放行"改到"发出"
+   - 问题: 限速记的是 `TryReserveSlot` 放行那一刻，而放行到真正发出之间还夹着 robots 检查（首次会实打实再下载一次 `/robots.txt`）、反爬检查、供应商地址校验；站点日志只看到达时刻，锚点提前就把站点侧看到的间隔压短——声明 `Crawl-delay: 2` 实际可能只剩 1.1 秒，是"自称遵守、实际没遵守"
+   - 为什么不直接把锚点挪到发出: 只留发出锚点会开反向漏洞——A 发出后 B 立刻能通过检查（还没有 B 的发出记录），B 一发出又重置间隔，每隔一个间隔挤进两个请求、速率翻倍
+   - 改动1: `SimpleDomainDelayManager` 双时间戳——`lastAccessTimes`（放行，作占位：一个窗口只放行一个，防并发重复放行）+ `lastDispatchTimes`（发出，真实间隔基准）
+   - 改动2: `TryReserveSlot` / `CanProcessAsync` / `GetRemainingDelay` 三处判定统一取两者中**更晚**的锚点（`GetLastContact`）——取更早会放过窗口内第二个请求
+   - 改动3: 引擎在三处 `DownloadAsync` 前紧邻 `RecordDomainDispatch(domain)`（插件循环内 / 插件全失败回退默认下载器 / 无插件直接默认），只补一处另外两条路径就不计入间隔
+   - 改动4: robots 声明 Crawl-delay 时 `SetDomainMaxConcurrency(domain, 1)`——间隔约束与并发互斥本身不可并存（同时放行、几乎同时发出，站点侧间隔趋近 0），日志写明"并发收到 1"
+   - 接口: `IDomainDelayManager.RecordDispatchAsync`、`IScheduler.RecordDomainDispatch` / `SetDomainMaxConcurrency`；未实现 `RecordDispatchAsync` 的自定义延迟管理器退回旧行为（只按放行计时），扩展点不被改动打断
+   - 实测（本地假站 `/robots.txt` 声明 Crawl-delay: 2，4 种子页、并发 4、`respectCrawlDelay=true`，各跑 14 秒取相邻页面请求到达间隔）: 修前 `[1193, 2082, 2022]`、最小 **1193ms**（违反）；修后 `[2014, 2002, 2034]`、最小 **2002ms**（满足）
+   - 现场形态: 修前那 1193ms 落在第 1、2 页之间——第一页放行时 robots 刚读完、间隔刚设上，放行到发出的反爬/地址校验耗时把间隔吃掉一部分；后两个间隔 2082/2022 正常，只有"间隔刚生效后的第一次"被压短，是锚点提前的典型形态而非抖动
+   - 日志证据: 修后 `robots.txt 声明 Crawl-delay=2s，域名 <host> 的最小请求间隔按 2s 生效、并发收到 1（配置值 0.5s）`；修前同句无"并发收到 1"
+   - 边界: `RecordDomainDispatch` 只在引擎三处，新增下载入口漏补不报错、只静默退回按放行计时；每域只写一次（`crawlDelayApplied`），robots 缓存重取后站方撤了声明并发仍为 1 直到重启；`/robots.txt` 自身请求不计入限速（修后第 1 页距 robots 仅 75ms）；"并发收到 1"由日志与单测确认，**未单独构造站点侧同时收到两个请求的用例**，本次串行化主因是 2 秒间隔门控
+   - 计数: 单测 975 → 979（+4：按发出计时而非放行 / 无发出记录时行为不变 / 剩余冷却取更晚锚点 / 按域收并发）
+   - Rust 重写提示: 这类缺陷不在类型签名与错误处理里，只活在"这个时间戳记的是哪一刻"的隐含约定中，移植几乎必然继续记在放行点；要挡只能让间隔判定接受显式 `DispatchRecord`（grant + dispatch 两时刻）而非一个 `DateTime`，编译器能挡、注释挡不住

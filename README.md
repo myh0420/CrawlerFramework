@@ -2532,6 +2532,44 @@ A 对 C、B 对 D，两个方向都成立：决定性因素是**按站点那条�
 
 **边界**：只按**主机名**匹配，不看端口与路径（`127.0.0.1:8721` 与 `127.0.0.1:9000` 共用一条配置）；IP 字面量同样按字符串匹配，`127.0.0.1` 不会命中 `127.0.0.2`；`ShouldRender` 之外没有第二处判阈值（判完之后的隔离、超时逻辑不变）；E2E 用 `enableJavascript=false` 只看「是否进入兜底」这个决策点，**没有验证真浏览器渲染后的产出质量**。
 
+### 7.42 Crawl-delay 改按「实际发出」计时，该域并发收到 1
+
+**问题**：限速记的是「出队放行」时刻。放行到真正发出之间还隔着 robots 检查（首次会实打实再下载一次 `/robots.txt`）、反爬检查、供应商地址校验。站点看到的是两次请求**到达**的间隔，按放行计时就比声明的 `Crawl-delay` 短。另一层：`Crawl-delay` 的语义是「两次请求最小间隔」，并发跑必然违反 —— 多个请求同时放行、几乎同时发出。
+
+**改动**：
+
+1. `SimpleDomainDelayManager` 双时间戳：`lastAccessTimes` 记**放行**（保留占位语义，一个间隔内只放行一个，防并发重复放行），`lastDispatchTimes` 记**发出**。`TryReserveSlot`、`CanProcessAsync`、`GetRemainingDelay` 三处判定统一取两者中**更晚**的锚点。
+2. 引擎在三处调用下载器前紧邻 `await scheduler.RecordDomainDispatch(domain)`，把「发出」落到真实时刻。
+3. robots 声明 `Crawl-delay` 时 `SetDomainMaxConcurrency(domain, 1)`，日志随之写明「并发收到 1」。
+4. 新接口：`IDomainDelayManager.RecordDispatchAsync`、`IScheduler.RecordDomainDispatch` / `SetDomainMaxConcurrency`。自定义延迟管理器没实现 `RecordDispatchAsync` 时退回旧行为（只按放行计时），不会编译不过。
+
+**实测**（本地假站 `/robots.txt` 声明 `Crawl-delay: 2`；4 个种子页、`maxDepth=0`、`maxConcurrentTasks=4`、`perDomainMaxConcurrency=4`、`respectCrawlDelay=true`；假站把每次请求的到达时刻写盘，取相邻**页面**请求间隔）：
+
+到达时刻（相对 `/robots.txt`）：
+
+| | robots | 第 1 页 | 第 2 页 | 第 3 页 | 第 4 页 |
+| --- | --- | --- | --- | --- | --- |
+| 修前 | +0ms | +531ms | +1724ms | +3807ms | +5829ms |
+| 修后 | +0ms | +75ms | +2088ms | +4090ms | +6124ms |
+
+相邻页面请求间隔：
+
+| | 间隔 1 | 间隔 2 | 间隔 3 | 最小 | 判定（声明 2000ms） |
+| --- | --- | --- | --- | --- | --- |
+| 修前 | 1193ms | 2082ms | 2022ms | **1193ms** | 违反 |
+| 修后 | 2014ms | 2002ms | 2034ms | **2002ms** | 满足 |
+
+修前那个 1193ms 就落在第 1 页与第 2 页之间：`/p1` 放行时 robots 刚读完、2 秒间隔刚设上，而放行到发出之间还夹着反爬与地址校验，实际发出晚于放行 —— 站点侧看到的间隔被压短，正是「按放行计时」的漏洞。修后同一位置变成 2002ms，且三个间隔都在 2 秒线上，说明节奏已从「出队受控」变成「发出受控」。
+
+**单测**：975 → **979**（按发出计时而非放行 / 无发出记录时行为不变 / 剩余冷却取更晚锚点 / 按域收并发）。全量 `已通过! - 失败: 0`。
+
+**边界**：
+
+- `RecordDomainDispatch` 只挂在引擎这三处 `DownloadAsync` 之前，将来新增下载入口要同步补，否则那条路径仍按放行计时。
+- `SetDomainMaxConcurrency(domain, 1)` 只在 robots 声明 `Crawl-delay` 时生效，不改用户配的 `perDomainMaxConcurrency`；且每域只写一次（`crawlDelayApplied`），robots 缓存过期重取后若站方撤了 Crawl-delay，并发仍是 1，直到重启进程。
+- `/robots.txt` 自身的请求不计入限速（每域一次，且是「先读规则再守规则」的前置），所以修后第 1 页距 robots 只有 75ms。
+- 「并发收到 1」由日志与单测确认，**没有单独构造「站点侧同时收到两个请求」的用例**；本次 E2E 观察到的串行化，主因是 2 秒间隔门控。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
