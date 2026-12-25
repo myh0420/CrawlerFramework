@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 899 个测试
+    ├── CrawlerCore.Tests                     # 916 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -1066,3 +1066,16 @@ CrawlerMonitor
    - 实测（deny-write ACL，`/statistics`）: 修前 `500 {"error":"Access to the path '<path> is denied."}`；修后 `500 {"error":"服务端内部错误，详情见服务端日志（traceId: f8af…）","level":"log","traceId":"f8af…"}`，日志搜 `f8af49d0` 命中 1 条；`/status` 仍 200 且 `storageAvailable=false`（第 74 项降级未被破坏）
    - 边界: `level:"user"` 无 E2E 样本（控制器里没有可被外部请求触发的参数类抛出点，只有 6 条单测）；`deferredDropped` 单 seed 未构造溢出；分级只看异常类型、没有端点级定级；429 仍可重试未判死信；AntiBot 冷却无可见位；`EnforceDestructiveConfirmation` 的 500 不进新入口（不是异常分支）
    - 计数: 单测 880 → 899（+19：ErrorTextPolicy 6 + DeferredLifecycle 4 + RateLimitWaitRegistry 7 + RateLimitWaitEngine 2）
+
+- 功能点 76: 种子入口校验、状态码跟随分级、存储读失败降级 503
+   - 问题: `control/start` 传 `seedUrls:["notaurl"]` 回 `200 "Crawler started successfully"`，实际 `runtime.total=0`、站点 0 次请求（谎报成功）；`level:"user"` 配 500（`/urls/notaurl` 实测 `500 + {"level":"user"}`）；deny-write 下 `/statistics`、`/urls`、`/urls/{url}` 仍整体 500
+   - 改动1: 新增 `CrawlerCore/Validation/SeedUrlValidator.cs` —— `Normalize` 去空白/去重，拒空条目、相对地址、非 http(s)、缺主机名；抛 `ArgumentException` 且消息带 `seedUrls[i]` 下标
+   - 改动2: `CrawlerEngine.AddSeedUrlsAsync` 入口过校验；`StartAsync(config)` **方法入口**先校验再动任何状态（第一版放在 `StartAsync(workerCount)` 之后，会留"回 400 但引擎在跑、零种子"的半成品，已改）
+   - 改动3: `ErrorResponses.ServerError` 状态码跟随分级（User→400、Log→500，日志 Warning/Error 同步），新增 `BadRequest`（语义别名）与 `StorageUnavailable`（503 + `Retry-After` 头 + `storageState:"Unreadable"`）
+   - 改动4: 新增 `CrawlerCore/Diagnostics/StorageReadFailure.cs` —— 只把 Unauthorized/DirectoryNotFound/PathTooLong/IO/Timeout 判为可降级；三个读端点加 `catch when (IsReadFailure)` → 503
+   - 改动5: `Index.cshtml` 的 `showStorageHint` 增 `state === 'Unreadable'` 分支（固定文案 + traceId + 重试秒数），不再把读失败显示成"正在初始化（已 0.0s）"
+   - 关键取舍: 校验放引擎入口而非只放控制器（API/CLI/程序内调用同一道关）；状态码跟随分级而非逐处加 400（21 处调用点各写一遍必然漏，且这是行为变化：user 级以前也 500）；读失败给 503 而不是 200+空数据（`total:null`/`[]` 会把"读不到"画成"零数据"）
+   - 实测（假站 8995 + deny-write）: 非法种子 `200 started`（修前，随后 total=0、站点 0 次）→ `400 {"error":"seedUrls[0]：不是合法的绝对 URL…","level":"user","traceId":"116d162c…"}`，`isRunning=false`，3s 内站点 0 次；`add-seeds ["ftp://a.test/x"]` → 400；合法种子 `http://127.0.0.1:8995/ok` → 200 且 6s 内 `/robots.txt`、`/ok` 各 1 次
+   - 实测（deny-write）: `/statistics` 修前 `500 level:"log"`（traceId `ac11eb07…`）→ 修后 `503 Retry-After: 5` + `storageState:"Unreadable"` + `storageAvailable:false`；`/urls` 同；`/urls/notaurl` 修前 `500 + level:"user"`（矛盾）→ 修后 `400 + level:"user"`；可写存储下 `/statistics` 仍 200
+   - 边界: 面板提示卡未做浏览器目视验证（只核对 `GET /` 200 且脚本含该分支）；只降级三个读端点（`/export`、`/errors/distribution`、`/errors/recent` 未纳入）；Timeout/普通 IO 只有单测覆盖；种子校验不含域名白名单；`BadRequest` 与 `ServerError` 两名字并存
+   - 计数: 单测 899 → 916（+17：SeedUrlValidator 8 + StorageReadFailure 9）

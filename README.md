@@ -2207,6 +2207,69 @@ A 组修后严格 `1s × 2^n`，日志打「本轮退避：基数 1s、乘数 2�
 
 已知留白：`level:"user"` 没有 E2E 样本（控制器里没有可被外部请求触发的参数类抛出点），只有 6 条单测覆盖；`deferredDropped` 只在 21 条以上不同 URL 的 429 才会非零，本轮单 seed 只确认了字段存在。
 
+
+### 7.34 种子入口校验、状态码跟随分级、存储读失败降级成 503
+
+7.33 之后还剩三处"数不撒谎"上的漏洞，本批一起补。**其中第 2 条是行为变化**，升级前请先看。
+
+**1. 非法种子不再"报成功"**
+
+以前 `POST /api/Monitor/control/start` 传 `seedUrls: ["notaurl"]` 会返回：
+
+```json
+{ "message": "Crawler started successfully", "warnings": [], "configAudit": { "...": "..." } }
+```
+
+而实测那只脏种子既不会被抓、也不报错（`runtime.total=0`、`unknown=0`、站点 0 次请求）——"启动成功"与"什么都没干"同时成立。现在入口就校验：
+
+```json
+{
+  "error": "seedUrls[0]：不是合法的绝对 URL（需要 http:// 或 https:// 开头）：notaurl",
+  "level": "user",
+  "traceId": "116d162c5789e3bdeb880fc839037654"
+}
+```
+
+- 规则：绝对 URL、只允许 `http`/`https`、必须有主机名、非空；空白与重复项在入队前被规整掉。
+- 校验在引擎的 `AddSeedUrlsAsync` 里，所以 `control/start` 的请求体种子、`control/add-seeds`、CLI/程序内调用过的是同一道关。
+- 校验发生在 `StartAsync(workerCount)` **之前**：被拒时 `isRunning=false`，不会留下"报错了但爬虫在跑、零种子"的半成品。
+
+**2. 状态码跟着分级走（行为变化）**
+
+7.33 加了 `level` 字段但状态码一律 500，于是出现"说这是你的错，却回服务端故障码"：
+
+| 请求 | 7.33 | 现在 |
+| --- | --- | --- |
+| `GET /api/Monitor/urls/notaurl` | `500` + `{"level":"user"}` | `400` + `{"level":"user"}` |
+| `POST /control/start` 非法种子 | `500`（任何异常都 500） | `400` + `{"level":"user"}` |
+| 存储/IO 类故障 | `500` + `{"level":"log"}` | `500` + `{"level":"log"}`（不变） |
+
+调用方若按"500 就是服务端故障"分流，现在要同时看 `level`（`user` → 改请求；`log` → 稍后重试并拿 `traceId` 查日志）。
+
+**3. 存储读不动时给 503，不再整体 500**
+
+存储目录被改权限、磁盘被摘、后端超时时，`/statistics`、`/urls`、`/urls/{url}` 以前直接 500（面板会停在上一次的数字）。现在：
+
+```
+HTTP/1.1 503
+Retry-After: 5
+
+{
+  "error": "存储读取失败（磁盘/权限/后端超时）：历史数据暂时不可用，稍后重试",
+  "level": "log",
+  "traceId": "860f2c72e3ae48b6a60cfe66ebb2ad77",
+  "storageAvailable": false,
+  "storageState": "Unreadable",
+  "retryAfterSeconds": 5
+}
+```
+
+- 只降级 I/O 与超时（`UnauthorizedAccessException`、`DirectoryNotFoundException`、`PathTooLongException`、`IOException`、`TimeoutException`）；`ArgumentException`、`NullReferenceException` 这类代码缺陷仍走 500，不被降级掩盖。
+- 面板的 `showStorageHint` 新增 `Unreadable` 分支：橙色提示 + 固定文案 + `traceId` + "5 秒后自动重试"，不再套用"正在初始化（已 0.0s）"那句话，也不再写 0 冒充"零数据"。
+- 正常路径不受影响：可写存储下 `/statistics` 仍 200。
+
+单测 **899 → 916**（+17：种子校验 8 例、存储读失败判定 9 例）。面板提示卡的视觉表现只核对了 `GET /` 返回 200 且脚本含该分支，**未做浏览器目视验证**。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
