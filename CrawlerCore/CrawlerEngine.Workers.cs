@@ -358,17 +358,19 @@ public partial class CrawlerEngine
                 // 存储失败原来会一路冒到最外层 catch：那里只有一句 ex.Message，
                 // 既没有分类（账本里只会落到 Unknown）、也不进死信/deferred 两栏，
                 // 页面上表现为"处理数不动、失败数不动"。这里给它一条和下载/解析同形的路。
-                var reason = $"storage exception: {storageEx.GetType().Name}";
+                var storageRetryable = Retry.StorageFailurePolicy.IsRetryable(storageEx);
+                var reason = $"storage exception: {storageEx.GetType().Name} ({Retry.StorageFailurePolicy.Describe(storageEx)})";
                 this.logger.LogDebug(
-                    "Storage failure left to scheduler retry policy: {Url} ({Error})",
+                    "Storage failure left to scheduler retry policy: {Url} ({Error}, retryable: {Retryable})",
                     request.Url,
-                    storageEx.GetType().Name);
+                    storageEx.GetType().Name,
+                    storageRetryable);
 
                 this.metrics?.RecordUrlFailed(request.Url);
 
-                // 存储故障（句柄占用、磁盘瞬时不可写）大多会自己恢复，按可重投上报；
-                // 次数仍由调度器的重试预算兜住，不会无限重排。
-                var storageRequeued = await this.scheduler.FailAsync(request, reason, retryable: true);
+                // 瞬时故障（句柄占用、I/O 抖动、后端超时）留着重投机会，次数由调度器预算控制；
+                // 权限/路径/磁盘满这类确定性故障直接进死信 —— 重试只会白打站点、把 deferred 灌满噪声。
+                var storageRequeued = await this.scheduler.FailAsync(request, reason, storageRetryable);
 
                 if (storageRequeued)
                 {

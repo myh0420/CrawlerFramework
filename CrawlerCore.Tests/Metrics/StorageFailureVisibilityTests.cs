@@ -57,6 +57,54 @@ public sealed class StorageFailureVisibilityTests
         Assert.False(ledger.GetCounts().ContainsKey("Unknown"));
     }
 
+    [Fact]
+    public async Task StoragePermissionDenied_IsReportedAsNonRetryable()
+    {
+        // 权限拒绝是确定性失败：不能报可重投，否则一个页面会把重试预算烧完、白打站点 4 次
+        var storage = () => new UnauthorizedAccessException("Access to the path is denied.");
+        var (engine, scheduler, ledger) = Build(failAsyncReturns: false, storageException: storage);
+
+        bool? reportedRetryable = null;
+        scheduler.Setup(s => s.FailAsync(It.IsAny<CrawlRequest>(), It.IsAny<string>(), It.IsAny<bool>()))
+            .Callback<CrawlRequest, string, bool>((_, _, retryable) => reportedRetryable = retryable)
+            .ReturnsAsync(false);
+
+        await using (engine)
+        {
+            await engine.StartAsync(new AdvancedCrawlConfiguration { MaxConcurrentTasks = 1 });
+            await WaitForFailAsync(scheduler);
+            await engine.StopAsync(false);
+        }
+
+        Assert.False(reportedRetryable);
+        Assert.Equal(1, ledger.Total);
+
+        // 原因里要留下判定标注，日志/账本上一眼能看出为什么没重试
+        Assert.Contains("permanent", ledger.GetRecent(1)[0].Message);
+    }
+
+    [Fact]
+    public async Task StorageTransientIOException_IsStillReportedAsRetryable()
+    {
+        // 句柄占用这类瞬时故障必须留重投机会，不能被上一批的收紧误伤
+        var storage = () => new IOException("The process cannot access the file because it is being used by another process.");
+        var (engine, scheduler, _) = Build(failAsyncReturns: true, storageException: storage);
+
+        bool? reportedRetryable = null;
+        scheduler.Setup(s => s.FailAsync(It.IsAny<CrawlRequest>(), It.IsAny<string>(), It.IsAny<bool>()))
+            .Callback<CrawlRequest, string, bool>((_, _, retryable) => reportedRetryable = retryable)
+            .ReturnsAsync(true);
+
+        await using (engine)
+        {
+            await engine.StartAsync(new AdvancedCrawlConfiguration { MaxConcurrentTasks = 1 });
+            await WaitForFailAsync(scheduler);
+            await engine.StopAsync(false);
+        }
+
+        Assert.True(reportedRetryable);
+    }
+
     private static async Task WaitForFailAsync(Mock<IScheduler> scheduler)
     {
         var deadline = DateTime.UtcNow.AddSeconds(5);
@@ -71,7 +119,9 @@ public sealed class StorageFailureVisibilityTests
         }
     }
 
-    private static (CrawlerEngine Engine, Mock<IScheduler> Scheduler, RunFailureLedger Ledger) Build(bool failAsyncReturns)
+    private static (CrawlerEngine Engine, Mock<IScheduler> Scheduler, RunFailureLedger Ledger) Build(
+        bool failAsyncReturns,
+        Func<Exception>? storageException = null)
     {
         const string url = "http://storage.test/page";
         var queue = new ConcurrentQueue<CrawlRequest>();
@@ -106,8 +156,10 @@ public sealed class StorageFailureVisibilityTests
             });
 
         var storage = new Mock<IStorageProvider>();
+
+        // 默认用普通 IOException（HResult=COR_E_IO，判瞬时）；磁盘满的 0x80070070 另有单测覆盖
         storage.Setup(s => s.SaveAsync(It.IsAny<CrawlResult>()))
-            .ThrowsAsync(new IOException("disk is full"));
+            .ThrowsAsync(storageException?.Invoke() ?? new IOException("sharing violation"));
 
         var ledger = new RunFailureLedger();
         var engine = new CrawlerEngine(
