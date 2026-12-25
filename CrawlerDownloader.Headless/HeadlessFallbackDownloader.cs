@@ -317,6 +317,15 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IReque
     public ShellPageDiagnostics? Diagnostics { get; set; }
 
     /// <summary>
+    /// Gets or sets 按主机名覆盖的可见文字阈值（未配置时为 null，全部走 <see cref="MinVisibleTextLength"/>）.
+    /// </summary>
+    /// <remarks>
+    /// 一个全局阈值会同时误伤两端：正文靠接口的 SPA 嫌它小（漏判、留半壳），
+    /// 静态小页嫌它大（每抓一次白起一次浏览器）。按站点覆盖就是让这两类各用各的数。
+    /// </remarks>
+    public IReadOnlyDictionary<string, int>? MinVisibleTextLengthByDomain { get; set; }
+
+    /// <summary>
     /// Gets or sets 浏览器兜底的墙钟上限（含首次启动浏览器）；为零或负表示用兜底下载器自己的 Timeout.
     /// </summary>
     public TimeSpan FallbackTimeout { get; set; }
@@ -392,7 +401,13 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IReque
             return httpResult;
         }
 
-        if (!HeadlessRenderPolicy.ShouldRender(httpResult, this.minVisibleTextLength))
+        // 阈值按站点取：全局值兜底，配了覆盖的站用自己的数（同一个数喂所有站必然误伤一端）
+        var threshold = HeadlessRenderPolicy.ResolveMinVisibleTextLength(
+            request.Url,
+            this.minVisibleTextLength,
+            this.MinVisibleTextLengthByDomain);
+
+        if (!HeadlessRenderPolicy.ShouldRender(httpResult, threshold))
         {
             return httpResult;
         }

@@ -46,6 +46,95 @@ public class HeadlessRenderPolicyTests
     }
 
     [Fact]
+    public void ResolveMinVisibleTextLength_ExactHost_Wins()
+    {
+        var byDomain = new Dictionary<string, int> { ["example.com"] = 200, ["www.example.com"] = 300 };
+
+        var threshold = HeadlessRenderPolicy.ResolveMinVisibleTextLength(
+            "https://www.example.com/a", 60, byDomain);
+
+        Assert.Equal(300, threshold);
+    }
+
+    [Fact]
+    public void ResolveMinVisibleTextLength_ParentDomain_AppliesToSubdomain()
+    {
+        // 按站点配 example.com 就该管住它所有子域，否则 www 前缀会让配置形同虚设
+        var byDomain = new Dictionary<string, int> { ["example.com"] = 300 };
+
+        var threshold = HeadlessRenderPolicy.ResolveMinVisibleTextLength(
+            "https://www.example.com/a", 60, byDomain);
+
+        Assert.Equal(300, threshold);
+    }
+
+    [Fact]
+    public void ResolveMinVisibleTextLength_SuffixWithoutLabelBoundary_DoesNotMatch()
+    {
+        // notexample.com 与 example.com 是两个站，后缀匹配必须带点边界
+        var byDomain = new Dictionary<string, int> { ["example.com"] = 300 };
+
+        var threshold = HeadlessRenderPolicy.ResolveMinVisibleTextLength(
+            "https://notexample.com/a", 60, byDomain);
+
+        Assert.Equal(60, threshold);
+    }
+
+    [Fact]
+    public void ResolveMinVisibleTextLength_LongestParentWins()
+    {
+        var byDomain = new Dictionary<string, int> { ["com"] = 100, ["example.com"] = 200 };
+
+        var threshold = HeadlessRenderPolicy.ResolveMinVisibleTextLength(
+            "https://www.example.com/a", 60, byDomain);
+
+        Assert.Equal(200, threshold);
+    }
+
+    [Fact]
+    public void ResolveMinVisibleTextLength_KeyWithLeadingDotAndMixedCase_StillMatches()
+    {
+        var byDomain = new Dictionary<string, int> { [".Example.com"] = 300 };
+
+        var threshold = HeadlessRenderPolicy.ResolveMinVisibleTextLength(
+            "https://www.example.com/a", 60, byDomain);
+
+        Assert.Equal(300, threshold);
+    }
+
+    [Fact]
+    public void ResolveMinVisibleTextLength_ZeroOverride_TurnsFallbackOffForThatSite()
+    {
+        // 0 是合法值：该站任何可见文字都不算壳页，等于关掉它的浏览器兜底
+        var byDomain = new Dictionary<string, int> { ["static.example.com"] = 0 };
+
+        var threshold = HeadlessRenderPolicy.ResolveMinVisibleTextLength(
+            "https://static.example.com/a", 60, byDomain);
+
+        Assert.Equal(0, threshold);
+    }
+
+    [Fact]
+    public void ResolveMinVisibleTextLength_NoMatch_FallsBackToGlobal()
+    {
+        var byDomain = new Dictionary<string, int> { ["other.com"] = 300 };
+
+        var threshold = HeadlessRenderPolicy.ResolveMinVisibleTextLength(
+            "https://www.example.com/a", 60, byDomain);
+
+        Assert.Equal(60, threshold);
+    }
+
+    [Fact]
+    public void ResolveMinVisibleTextLength_EmptyMapOrBadUrl_FallsBackToGlobal()
+    {
+        Assert.Equal(60, HeadlessRenderPolicy.ResolveMinVisibleTextLength("https://a.com/x", 60, null));
+        Assert.Equal(60, HeadlessRenderPolicy.ResolveMinVisibleTextLength("https://a.com/x", 60, new Dictionary<string, int>()));
+        Assert.Equal(60, HeadlessRenderPolicy.ResolveMinVisibleTextLength("/relative/path", 60, new Dictionary<string, int> { ["a.com"] = 300 }));
+        Assert.Equal(60, HeadlessRenderPolicy.ResolveMinVisibleTextLength(null, 60, new Dictionary<string, int> { ["a.com"] = 300 }));
+    }
+
+    [Fact]
     public void ShouldRender_FailedResult_ReturnsTrue()
     {
         var result = new DownloadResult { IsSuccess = false, Content = string.Empty };

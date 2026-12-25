@@ -86,6 +86,16 @@ public class HeadlessOptions
     public int MinVisibleTextLength { get; set; } = HeadlessRenderPolicy.DefaultMinVisibleTextLength;
 
     /// <summary>
+    /// Gets or sets 按主机名覆盖的可见文字阈值（键为主机名，空表示全部用 <see cref="MinVisibleTextLength"/>）.
+    /// </summary>
+    /// <remarks>
+    /// 配置写法：<c>crawlerConfig:Headless:minVisibleTextLengthByDomain:example.com = 300</c>。
+    /// 匹配走 <see cref="HeadlessRenderPolicy.ResolveMinVisibleTextLength"/>：精确优先，
+    /// 其次父域后缀（<c>www.example.com</c> 命中 <c>example.com</c>），多个命中取最长。
+    /// </remarks>
+    public Dictionary<string, int> MinVisibleTextLengthByDomain { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Gets or sets 单页最多保留多少条 API 响应。
     /// </summary>
     public int MaxCapturedResponses { get; set; } = 20;

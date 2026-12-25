@@ -96,6 +96,66 @@ public static class HeadlessRenderPolicy
         RegexOptions.Compiled);
 
     /// <summary>
+    /// 按站点解析可见文字阈值：没配覆盖就用全局值。
+    /// </summary>
+    /// <param name="url">待抓取地址（取它的主机名）。</param>
+    /// <param name="fallback">全局阈值。</param>
+    /// <param name="byDomain">按主机名配置的阈值覆盖；为 null 或空表示不做覆盖。</param>
+    /// <returns>本次请求实际使用的阈值。</returns>
+    /// <remarks>
+    /// 判"壳页"只有一个全局阈值时，两类站会被同一个数误伤：正文靠接口的 SPA 要调大，
+    /// 静态小页要调小。按站点覆盖解决的是"一个站一个数"的诉求，匹配规则是：
+    /// 精确匹配优先；其次按标签边界的父域匹配（<c>www.example.com</c> 命中 <c>example.com</c>），
+    /// 多个父域命中取最长（最具体）的那个。<c>notexample.com</c> 不会命中 <c>example.com</c> ——
+    /// 后缀匹配必须带 <c>.</c> 边界，否则相邻域名会互相串。
+    /// </remarks>
+    public static int ResolveMinVisibleTextLength(
+        string? url,
+        int fallback,
+        IReadOnlyDictionary<string, int>? byDomain)
+    {
+        if (byDomain is not { Count: > 0 }
+            || string.IsNullOrWhiteSpace(url)
+            || !Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            || string.IsNullOrEmpty(uri.Host))
+        {
+            return fallback;
+        }
+
+        var host = uri.Host;
+        var bestWeight = 0;
+        var resolved = fallback;
+
+        foreach (var pair in byDomain)
+        {
+            var key = pair.Key?.Trim().TrimStart('.').Trim() ?? string.Empty;
+            if (key.Length == 0)
+            {
+                continue;
+            }
+
+            var isExact = host.Equals(key, StringComparison.OrdinalIgnoreCase);
+            var isSuffix = !isExact && host.EndsWith("." + key, StringComparison.OrdinalIgnoreCase);
+            if (!isExact && !isSuffix)
+            {
+                continue;
+            }
+
+            // 精确匹配给最大权重：写了完整主机名就该压过任何父域配置
+            var weight = isExact ? int.MaxValue : key.Length;
+            if (weight < bestWeight)
+            {
+                continue;
+            }
+
+            bestWeight = weight;
+            resolved = pair.Value;
+        }
+
+        return resolved;
+    }
+
+    /// <summary>
     /// 判断是否需要用无头浏览器重新渲染。
     /// </summary>
     /// <param name="httpResult">HTTP 直连抓取结果；为 null 表示未抓到。</param>

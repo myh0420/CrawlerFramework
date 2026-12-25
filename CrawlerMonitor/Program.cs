@@ -361,6 +361,17 @@ internal class Program
                     options.MinVisibleTextLength = int.TryParse(headless["minVisibleTextLength"], out var minText) && minText >= 0
                         ? minText
                         : HeadlessRenderPolicy.DefaultMinVisibleTextLength;
+
+                    // 按站点覆盖阈值：键是主机名、值是阈值。某条写错（非整数/负数）就跳过那一条，
+                    // 不能让一处笔误把整个覆盖表连带全局值一起废掉
+                    foreach (var child in headless.GetSection("minVisibleTextLengthByDomain").GetChildren())
+                    {
+                        if (!string.IsNullOrWhiteSpace(child.Key)
+                            && int.TryParse(child.Value, out var perDomain) && perDomain >= 0)
+                        {
+                            options.MinVisibleTextLengthByDomain[child.Key] = perDomain;
+                        }
+                    }
                 });
             }
 
