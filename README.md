@@ -2064,6 +2064,27 @@ A 组修后严格 `1s × 2^n`，日志打「本轮退避：基数 1s、乘数 2�
 
 **已知边界**：域名熔断打开时解析失败会直接进死信（既有语义）；存储阶段（`StoreResultAsync`）的失败仍由外层异常兜住，不分类、不进账本。
 
+### 7.30 存储失败：`runtime.storage` + `historyAvailable`（存储坏了也看得见）
+
+存储阶段（`StoreResultAsync`）失败以前会冒到最外层异常处理：`FailAsync` 用默认参数、不进失败账本、统计里只能落到 `Unknown`。现在与下载/解析同形：
+
+- 按 `Storage` 分类，`FailAsync` 单点决策（可重投上报），按返回值分别进 `runtime` 的死信栏或 `deferred` 栏；
+- `runtime` 段新增固定字段 `storage`；
+- 解析失败/下载失败的现场不受影响（各自仍记 `Parse` / 原状态码）。
+
+**同时修掉一处"失败自己看不见自己"的缺陷**：`GET /api/Monitor/errors/statistics` 原本依赖存储读，存储一坏就整体 500 —— 于是"存储失败"这件事反而完全不可见。现在历史计数降级为零并标注：
+
+| 字段 | 含义 |
+| --- | --- |
+| `historyAvailable` | `false` 表示存储历史读不出来（磁盘/权限类故障），上面的 `totalProcessed` / `totalErrors` / 各 `*Errors` 全部按 0 返回 |
+| `historyNote` | 降级原因说明，`historyAvailable=true` 时为 `null` |
+
+`runtime` 段（`deferredTotal` / `deferredByType` / `deferredRecent` / `recent`）是内存口径，不依赖存储，因此存储坏掉时它仍然可用 —— 这正是它的价值所在。
+
+**判读提示**：看到 `historyAvailable=false` 时不要相信上面的 0，要结合 `runtime` 与 `historyNote` 一起看。
+
+**已知边界**：存储失败统一按可重投上报（重试预算用尽才进死信），没有按异常类型区分永久/瞬时；磁盘满时日志文件本身也可能写不进去。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。

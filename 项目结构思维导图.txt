@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 861 个测试
+    ├── CrawlerCore.Tests                     # 863 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -1020,3 +1020,14 @@ CrawlerMonitor
    - 为什么没有真站解析失败 E2E: 内置 `AdvancedParser` 在 `TryLoadHtml` 里兜住了 HTML 加载失败并始终返回结果对象，普通畸形 HTML 不抛；要构造真实解析异常需挂会抛的插件解析器（另一条装配链）。故判据是引擎级测试，E2E 只作成功路径回归
    - 边界: 解析失败仍不落库（只在 `runtime` 段可见）；域名熔断打开时解析失败直接进死信（既有语义）；存储阶段（`StoreResultAsync`）失败仍由外层 catch 兜住，不分类、不进账本
    - 计数: 单测 859 → 861（+2：解析异常只重投一次并记 deferred 1 / 策略判否走死信 1）
+
+- 功能点 72: 存储阶段失败的分类与可见化（+ `errors/statistics` 在存储故障下的降级）
+   - 问题: `StoreResultAsync` 抛出后一路冒到 `ProcessRequestAsync` 最外层 catch —— 那里只有 `ex.Message`、`FailAsync` 用默认 `retryable: true`、不写失败账本，统计里只能落 `Unknown`；更糟的是唯一能看失败的 `/errors/statistics` 自己依赖存储读，存储一坏就 500，"存储失败"因此完全不可见
+   - 改动1: 存储阶段单独 try/catch（排除 `OperationCanceledException`），按 `Storage` 分类、`FailAsync` 单点决策、按返回值分记死信栏 / deferred 栏；同时触发 `OnCrawlError`
+   - 改动2: `CrawlErrorSummary.AllTypes` 补 `Storage`；`runtime` 段新增固定字段 `storage`
+   - 改动3: `GetErrorStatistics` 里 `GetErrorSummaryAsync()` 单独兜住 —— 失败时历史计数按 0 返回并带 `historyAvailable=false` / `historyNote`，内存口径的 `runtime` 段照常返回
+   - 关键点: `runtime` 段是唯一不依赖存储的观测面，存储故障时必须可用；`historyNote` 只给固定说明，不回显底层异常消息（异常消息里通常带绝对路径）
+   - 实测（真跑，假站 200 页 + deny-write ACL 制造真实 `UnauthorizedAccessException`）: 修前 `/errors/statistics` 500（`Access to the path '...\metadata\url_states' is denied`）、站点 4 次请求、`Storage error` ×4 + `Error processing` ×4、账本无记录；修后同端点 200、`historyAvailable=false`、`runtime.total=1` / `storage=1` / `deferredTotal=3` / `deferredByType={"Storage":3}`、死信现场 `0/Storage/storage exception: UnauthorizedAccessException`、`Error processing` 0 次、站点仍 4 次请求
+   - E2E 构造坑（记录下来）: 直接把存储目录指到不存在的盘，`FileSystemStorage` 构造时 `EnsureDirectories` 就抛 → Host 启动失败、`/health` 不可达；必须先建出 `content` / `metadata\crawl_states` / `metadata\url_states` 再加 deny-write ACL。另：复用端口前必须确认上一轮 Monitor 已退出，否则新进程 bind 失败、请求打到旧进程（本轮踩过一次，前一组数据作废重跑）
+   - 边界: 存储失败统一按可重投上报，未按异常类型区分永久/瞬时（`UnauthorizedAccessException` 也重试）；磁盘满时日志本身可能写不进；`control/start` 不做存储可写性预检
+   - 计数: 单测 861 → 863（+2：存储异常只重投一次并记 Storage deferred 1 / 重试耗尽进死信且不落 Unknown 1）
