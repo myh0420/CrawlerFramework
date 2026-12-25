@@ -73,8 +73,8 @@ public class LinkExtractor : IContentExtractor, IPlugin
                     var href = node.GetAttributeValue("href", string.Empty).Trim();
                     if (!string.IsNullOrEmpty(href))
                     {
-                        // 转换为绝对URL
-                        var absoluteUrl = ToAbsoluteUrl(downloadResult.Url, href);
+                        // 转换为绝对URL（基准取最终落地地址：/a 302 到 /b/ 后，相对链接必须相对 /b/）
+                        var absoluteUrl = ToAbsoluteUrl(downloadResult.EffectiveUrl, href);
                         if (absoluteUrl != null)
                         {
                             result.Links.Add(absoluteUrl);
@@ -92,7 +92,7 @@ public class LinkExtractor : IContentExtractor, IPlugin
                     var src = node.GetAttributeValue("src", string.Empty).Trim();
                     if (!string.IsNullOrEmpty(src))
                     {
-                        var absoluteUrl = ToAbsoluteUrl(downloadResult.Url, src);
+                        var absoluteUrl = ToAbsoluteUrl(downloadResult.EffectiveUrl, src);
                         if (absoluteUrl != null)
                         {
                             result.Data[$"Image_{result.Data.Count}"] = absoluteUrl;

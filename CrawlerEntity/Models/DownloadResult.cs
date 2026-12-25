@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Text.Json.Serialization;
 using System.Threading.Tasks;
 
 namespace  CrawlerFramework.CrawlerEntity.Models;
@@ -29,6 +30,19 @@ public class DownloadResult
     /// 内链会指向不存在的地址，而且没有任何日志提示。</para>
     /// </remarks>
     public string FinalUrl { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets 取解析基准时应使用的地址：有最终地址用最终地址，否则退回请求地址.
+    /// </summary>
+    /// <remarks>
+    /// 这是"相对链接该怎么拼"的唯一判定点。各提取器、选择器指纹、AI 上下文都走它，
+    /// 免得每处各写一遍 <c>string.IsNullOrEmpty(FinalUrl) ? Url : FinalUrl</c> 再各自漏一个。
+    /// <para>加 <see cref="JsonIgnoreAttribute"/> 是刻意的：它由另外两个属性算出，
+    /// 序列化出去只会让 <c>/statistics</c> 的结果多一个恒等冗余键，主键形状没必要变。</para>
+    /// </remarks>
+    [JsonIgnore]
+    public string EffectiveUrl => string.IsNullOrEmpty(this.FinalUrl) ? this.Url : this.FinalUrl;
+
     /// <summary>
     /// 下载内容
     /// </summary>

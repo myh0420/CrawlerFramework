@@ -109,7 +109,9 @@ public class AIAssistedExtractor : IContentExtractor, IPlugin
     {
         try
         {
-            var url = downloadResult.Url;
+            // 交给 AI 的页面标识用最终落地地址：原始地址是 /a、实际内容是 /b/ 时，
+            // 拿 /a 当上下文会让模型按错误的站点结构解释正文。
+            var url = downloadResult.EffectiveUrl;
 
             // 直接把已解析的 DOM 交给 AI 助手：不再把整页序列化成 HTML 再重新解析，
             // 单页可省掉 2~3 次完整 DOM 构建。
@@ -134,7 +136,7 @@ public class AIAssistedExtractor : IContentExtractor, IPlugin
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "AI-assisted extraction failed for {Url}", downloadResult.Url);
+            this.logger.LogError(ex, "AI-assisted extraction failed for {Url}", downloadResult.EffectiveUrl);
             return new ExtractionResult();
         }
     }

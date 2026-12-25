@@ -105,8 +105,10 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
             return result;
         }
 
-        var host = ResolveHost(downloadResult?.Url);
-        var url = downloadResult?.Url;
+        // 指纹按最终落地地址归属：跨主机 302 后页面属于目标主机，
+        // 记到原始请求主机下会让自愈规则学到别人的结构。
+        var host = ResolveHost(downloadResult?.EffectiveUrl);
+        var url = downloadResult?.EffectiveUrl;
         foreach (var rule in this.config.Rules)
         {
             if (string.IsNullOrWhiteSpace(rule.Name) || string.IsNullOrWhiteSpace(rule.XPath))
