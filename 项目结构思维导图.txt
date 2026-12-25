@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 859 个测试
+    ├── CrawlerCore.Tests                     # 861 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -1008,3 +1008,15 @@ CrawlerMonitor
    - 实测（假站 `/boom` RST）: 修前 4 次、修后 3 次请求，差异未定位到机制，该组不作双重重投判据，只作"这条链路本身没变"的记录
    - 边界: deferred 只在内存、进程重启即丢、没有 TTL（仅每轮 Start 清零）；`deferredRecent` 20 条、死信 `recent` 50 条都是定长环；429 仍未判死信（`Retry-After` 后可能成功，判死信等于丢页面）；解析异常链路上还有一段同源手动重投（`Retrying parsing`），本项没动
    - 计数: 单测 856 → 859（+3：deferred 与终局互不污染 1 / Reset 也清 deferred 1 / 异常路径只重投一次 1）
+
+- 功能点 71: 解析异常链路的第二处手动重投收敛（第 70 项遗留的同源问题）
+   - 问题: 解析失败两条出口（解析器返回空结果 / 抛异常）最后都走 `scheduler.FailAsync`，但抛异常那条在 `ParseContentAsync` 的 catch 里又自己 `RetryCount++` + `AddUrlAsync` 投了一遍 —— 与下载异常同一个病，只是换了阶段。更糟的是空结果那条走 `FailAsync` 默认参数 `retryable: true`，自适应策略说"不重投"根本不生效
+   - 改动1: 新增私有 `ParseOutcome(ParseResult? Result, bool Retryable, string Reason)`；解析异常在 `ParseContentAsync` 里只算"可不可以重投"（`AdaptiveRetryStrategy.ShouldRetryAsync`），放回队列的动作只在 `ProcessRequestAsync` 里做一次
+   - 改动2: 解析重投中也进 deferred 栏（第 70 项只让下载失败进了）；终局仍记 `Parse`、`statusCode=0`
+   - 关键点: `IErrorHandlingService.HandleParseException` 返回兜底结果时仍算解析成功（旧语义保留），只有返回 null 才进入失败判定
+   - 实测（引擎级 Moq 桩，策略允许重投）: 修前 `AddUrlAsync` 被调 1 次（双重重投）、deferred 里没有解析条目 → FAIL；修后 0 次、`FailAsync` 1 次、`deferredTotal=1` / `{"Parse":1}`、原因串带异常类型 → PASS
+   - 实测（策略判不可重投，`baseMaxRetries=0`）: 修前 `FailAsync(retryable: false)` 0 次（默认 true 盖住了策略）→ FAIL；修后 1 次、进死信 `Parse=1`、`deferredTotal=0` → PASS
+   - 实测（E2E 真跑，假站单页 + 内链，16s 窗口）: 修前修后都是 2 条 URL 落库、`isSuccess=true` / 200、站点 2 次请求、`errors.total=0` —— 用来证明解析成功路径无回归
+   - 为什么没有真站解析失败 E2E: 内置 `AdvancedParser` 在 `TryLoadHtml` 里兜住了 HTML 加载失败并始终返回结果对象，普通畸形 HTML 不抛；要构造真实解析异常需挂会抛的插件解析器（另一条装配链）。故判据是引擎级测试，E2E 只作成功路径回归
+   - 边界: 解析失败仍不落库（只在 `runtime` 段可见）；域名熔断打开时解析失败直接进死信（既有语义）；存储阶段（`StoreResultAsync`）失败仍由外层 catch 兜住，不分类、不进账本
+   - 计数: 单测 859 → 861（+2：解析异常只重投一次并记 deferred 1 / 策略判否走死信 1）

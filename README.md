@@ -2050,6 +2050,20 @@ A 组修后严格 `1s × 2^n`，日志打「本轮退避：基数 1s、乘数 2�
 
 **已知边界**：`deferred` 只在内存，进程重启即丢；没有过期时间，只在每轮 `StartAsync` 时清零。
 
+### 7.29 解析失败：重投只投一次，且重投中在 `runtime.deferred` 里看得见
+
+解析失败分两种入口：解析器返回空结果、解析器抛异常。两者最后都落到 `scheduler.FailAsync`。变化有三点：
+
+- **抛异常那条不再自己重投**。原来 `ParseContentAsync` 的 catch 里会 `RetryCount++` + `AddUrlAsync` 一次，`FailAsync` 再投一次 —— 同一条 URL 排两遍。现在只有 `FailAsync` 一处决策。
+- **`retryable` 不再恒为 true**。旧代码 `FailAsync(request, "parse returned no result")` 走默认参数，解析失败无论自适应策略怎么判都会被重投；现在把「策略允许重投吗」的答案随失败现场一起返回，然后一次性传给 `FailAsync`。
+- **解析重投中进 `deferred` 一栏**。以前解析失败重投中的 URL 既不成功也不失败，页面上看不见；现在 `runtime.deferredByType.Parse` 会显示它，`deferredRecent` 里带 `parse exception: <异常类型>`。
+
+锚点：`/api/Monitor/errors/statistics` → `runtime.deferredTotal` / `deferredByType` / `deferredRecent`（字段定义见 7.28）。
+
+**语义保持**：`IErrorHandlingService.HandleParseException` 返回兜底结果时仍算解析成功；解析失败仍不落库，只在 `runtime` 段可见，终局时算 `Parse`、`statusCode` 记 0。
+
+**已知边界**：域名熔断打开时解析失败会直接进死信（既有语义）；存储阶段（`StoreResultAsync`）的失败仍由外层异常兜住，不分类、不进账本。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
