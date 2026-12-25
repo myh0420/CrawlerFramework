@@ -349,7 +349,47 @@ public partial class CrawlerEngine
 
             // 存储阶段
             var storageStartTime = Stopwatch.GetTimestamp();
-            await this.StoreResultAsync(parseResult, request, downloadResult);
+            try
+            {
+                await this.StoreResultAsync(parseResult, request, downloadResult);
+            }
+            catch (Exception storageEx) when (storageEx is not OperationCanceledException)
+            {
+                // 存储失败原来会一路冒到最外层 catch：那里只有一句 ex.Message，
+                // 既没有分类（账本里只会落到 Unknown）、也不进死信/deferred 两栏，
+                // 页面上表现为"处理数不动、失败数不动"。这里给它一条和下载/解析同形的路。
+                var reason = $"storage exception: {storageEx.GetType().Name}";
+                this.logger.LogDebug(
+                    "Storage failure left to scheduler retry policy: {Url} ({Error})",
+                    request.Url,
+                    storageEx.GetType().Name);
+
+                this.metrics?.RecordUrlFailed(request.Url);
+
+                // 存储故障（句柄占用、磁盘瞬时不可写）大多会自己恢复，按可重投上报；
+                // 次数仍由调度器的重试预算兜住，不会无限重排。
+                var storageRequeued = await this.scheduler.FailAsync(request, reason, retryable: true);
+
+                if (storageRequeued)
+                {
+                    this.failureLedger?.RecordDeferred(request.Url, 0, "Storage", reason);
+                }
+                else
+                {
+                    this.failureLedger?.Record(request.Url, 0, "Storage", reason);
+                }
+
+                this.OnCrawlError?.Invoke(this, new CrawlErrorEventArgs
+                {
+                    Url = request.Url,
+                    Depth = request.Depth,
+                    ErrorMessage = reason,
+                    Exception = storageEx,
+                });
+
+                return;
+            }
+
             var storageDurationMs = (double)(Stopwatch.GetTimestamp() - storageStartTime) * 1000 / Stopwatch.Frequency;
 
             var pageTotalMs = (double)(Stopwatch.GetTimestamp() - pageStartTs) * 1000 / Stopwatch.Frequency;

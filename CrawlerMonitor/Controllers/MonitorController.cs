@@ -1056,8 +1056,26 @@ public class MonitorController : ControllerBase
             }
 
             // 真数据：存储层按 IsSuccess 统计并 group by StatusCode
-            var summary = await this.storageProvider.GetErrorSummaryAsync();
-            var byType = summary.Distribution.ToDictionary(b => b.ErrorType, b => b.Count, StringComparer.OrdinalIgnoreCase);
+            // 但存储本身坏掉时（磁盘满、目录被拒写）这里会抛 —— 那会让"存储失败"这件事
+            // 因为存储失败而变得完全不可见（实测：目录不可写时本端点直接 500）。
+            // 所以历史计数降级为零并明确标注，运行期账本照常返回。
+            CrawlErrorSummary? summary = null;
+            var historyAvailable = true;
+            try
+            {
+                summary = await this.storageProvider.GetErrorSummaryAsync();
+            }
+            catch (Exception ex)
+            {
+                historyAvailable = false;
+                this.logger.LogWarning(
+                    ex,
+                    "Error statistics: 存储历史不可读，本响应只含运行期账本（memory 口径）");
+            }
+
+            var byType = summary == null
+                ? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+                : summary.Distribution.ToDictionary(b => b.ErrorType, b => b.Count, StringComparer.OrdinalIgnoreCase);
 
             // 上面那组数只覆盖**落库**的记录。下载失败、解析失败这类终局失败根本不会落库，
             // 所以反爬拦截真的发生了、页面上 antiBotErrors 也可能一直是 0。
@@ -1079,6 +1097,7 @@ public class MonitorController : ControllerBase
                     Timeout = GetCount(runtimeCounts, "Timeout"),
                     Http = GetCount(runtimeCounts, "Http"),
                     Parse = GetCount(runtimeCounts, "Parse"),
+                    Storage = GetCount(runtimeCounts, "Storage"),
                     Unknown = GetCount(runtimeCounts, "Unknown"),
                     Recent = this.failureLedger.GetRecent(10),
                     DeferredTotal = this.failureLedger.DeferredTotal,
@@ -1090,8 +1109,8 @@ public class MonitorController : ControllerBase
 
             var errorStats = new
             {
-                TotalProcessed = summary.TotalProcessed,
-                TotalErrors = summary.TotalErrors,
+                TotalProcessed = summary?.TotalProcessed ?? 0,
+                TotalErrors = summary?.TotalErrors ?? 0,
                 ShellOnlyPages = GetCount(byType, "ContentInsufficient"),
                 NetworkErrors = GetCount(byType, "Network"),
                 AntiBotErrors = GetCount(byType, "AntiBot"),
@@ -1099,7 +1118,11 @@ public class MonitorController : ControllerBase
                 HttpErrors = GetCount(byType, "Http"),
                 ParseErrors = GetCount(byType, "Parse"),
                 OtherErrors = GetCount(byType, "Unknown"),
-                ErrorRate = summary.ErrorRate,
+                ErrorRate = summary?.ErrorRate ?? 0,
+                HistoryAvailable = historyAvailable,
+                HistoryNote = historyAvailable
+                    ? null
+                    : "存储历史不可读（磁盘/权限类故障）：上面的历史计数按 0 返回，本响应只反映运行期账本",
                 Runtime = runtime,
                 Timestamp = DateTime.UtcNow,
             };
