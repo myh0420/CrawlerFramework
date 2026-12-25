@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 967 个测试
+    ├── CrawlerCore.Tests                     # 975 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -1156,3 +1156,14 @@ CrawlerMonitor
    - 定位过程: 修前"API 读不到、python 直读却有 1 行"一度指向"没落库"，打一行临时 `DIAG finalurl` 才看清引擎手里 `final=[]`、`effective` 退回 `/a`，再顺日志找到 `Content looks JS-rendered ... falling back to headless`
    - 边界: **MySQL / MongoDB 只做代码改动 + 编译通过，未做真库验证**（本机无实例）；`FinalUrl` 超 2048 字节截断路径未造样本；headless 回填只覆盖"渲染成功"分支；`ShutdownAsync` 不释放连接后 SQLite 文件句柄持有到进程退出；`GetByUrlAsync` 仍无 `dbLock`
    - 计数: 单测 959 → 967（SQLiteFinalUrlTests +4：新库往返 / 无重定向空串 / 旧库补列后历史行读空 / 补列后新行仍保留；HeadlessRenderPolicyTests +3：继承直连落地地址 / 无跳转不变 / 主下载无结果退回请求地址）
+
+- 功能点 83: 壳页判定阈值按站点覆盖 —— `minVisibleTextLengthByDomain`
+   - 问题（待拍板清单第 1 条）: 判"要不要起浏览器"只有一个全局 `minVisibleTextLength`（默认 60），两类站被同一个数反向误伤 —— 正文靠接口的 SPA 可见文字少但内容完整（阈值偏小就白起浏览器，单页 20~30 秒），静态小页正文本来就短（阈值偏大就每抓一次起一次浏览器）；`ShellPageDiagnostics` 早就在记"哪个站出壳页"，监控页文案也写着"按站点上调阈值"，但没有那个入口
+   - 改动1: `HeadlessRenderPolicy.ResolveMinVisibleTextLength(url, fallback, byDomain)` —— 精确主机优先，其次按**标签边界**的父域后缀匹配（`www.example.com` 命中 `example.com`），多个命中取最长；`notexample.com` 不命中 `example.com`（后缀必须带点边界）；键做 `Trim().TrimStart('.')` 规范化；`0` 是合法值（关掉该站兜底）
+   - 改动2: `HeadlessFallbackDownloader` 判定前按 `request.Url` 解析实际阈值，全局值兜底；`HeadlessOptions` / `AddHeadlessFallback` / Monitor 配置绑定三层接线
+   - 容错: 绑定处逐条 `int.TryParse` + `>= 0`，某条写错只跳过那一条，不连带废掉整表与全局值（否则一处笔误让十站静默回到默认）
+   - 优先级: 精确主机 > 最长父域 > 全局值；没配的站行为与修前完全一致（升级不改变既有部署）
+   - 边界（运行期覆盖）: `sink` 那层 `ApplyHeadlessOptions` 只传 Enabled / WaitForSelectors / TimeoutSeconds，**不含阈值** —— 请求体改不了阈值，阈值只来自配置
+   - 实测（本地假站，页面 137 字节、可见文字 23 字符，判据是日志有无 `falling back to headless`，2×2 对照）: A（全局 10 + 按站 200）→ 进入兜底；B（全局 200 + 按站 10）→ 不进入；C（全局 10 无覆盖）→ 不进入；D（全局 200 无覆盖）→ 进入（日志 `visible text 23 chars`）。A↔C、B↔D 各只差一个变量且方向相反，证明决定性因素是按站点配置而非全局值
+   - 边界: 只按主机名匹配，不看端口与路径（`127.0.0.1:8721` 与 `:9000` 共用一条）；IP 字面量不做网段展开；E2E 用 `enableJavascript=false` 只验证决策点，未验证真浏览器渲染产出；阈值未进 `/config` 可视化入口
+   - 计数: 单测 967 → 975（HeadlessRenderPolicyTests +8：精确优先 / 父域命中子域 / 标签边界不误伤 / 最长父域优先 / 前导点与大小写 / 0 值 / 未命中兜底 / 空表与坏 URL 兜底）
