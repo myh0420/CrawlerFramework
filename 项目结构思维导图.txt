@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 863 个测试
+    ├── CrawlerCore.Tests                     # 871 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -1031,3 +1031,14 @@ CrawlerMonitor
    - E2E 构造坑（记录下来）: 直接把存储目录指到不存在的盘，`FileSystemStorage` 构造时 `EnsureDirectories` 就抛 → Host 启动失败、`/health` 不可达；必须先建出 `content` / `metadata\crawl_states` / `metadata\url_states` 再加 deny-write ACL。另：复用端口前必须确认上一轮 Monitor 已退出，否则新进程 bind 失败、请求打到旧进程（本轮踩过一次，前一组数据作废重跑）
    - 边界: 存储失败统一按可重投上报，未按异常类型区分永久/瞬时（`UnauthorizedAccessException` 也重试）；磁盘满时日志本身可能写不进；`control/start` 不做存储可写性预检
    - 计数: 单测 861 → 863（+2：存储异常只重投一次并记 Storage deferred 1 / 重试耗尽进死信且不落 Unknown 1）
+
+- 功能点 73: 存储失败按异常类型区分「可重试 / 永久」
+   - 问题: 第 72 项把存储失败一律按可重投上报，这对权限/路径类错误过头 —— 同一 ACL 下重试不改变结论，实测一个页面把站点打了 4 次、deferred 塞进 3 条噪声才进死信
+   - 改动1: 新增 `CrawlerCore/Retry/StorageFailurePolicy.cs` —— `UnauthorizedAccessException` / `DirectoryNotFoundException` / `PathTooLongException` / `NotSupportedException` / `IOException`+`HResult=0x80070070`（磁盘满）判永久；普通 `IOException` / `TimeoutException` / 未知异常判瞬时
+   - 改动2: `Describe()` 把判定写进失败原因 —— `storage exception: UnauthorizedAccessException (permanent)`、`IOException (permanent: disk full)`、`IOException (transient)`；`LogDebug` 带 `retryable: {true|false}`
+   - 改动3: `CrawlerEngine.Workers.cs` 存储失败分支改用策略判 `retryable`，不再写死 true
+   - 关键取舍: 未知异常按瞬时处理（宁可多试一次由调度器预算兜住，也不因没预料到的类型丢页）；磁盘满单独标注，因为"要清盘"和"权限错了"处置动作完全不同
+   - 实测（假站单页 + deny-write ACL，16s，maxRetries=1）: 修前 `deferredTotal=3` / `deferredByType={"Storage":3}`、站点 `/` 请求 4 次、原因无判定；修后 `deferredTotal=0` / `{}`、站点 `/` 请求 1 次、原因带 `(permanent)`；两轮 `total=1` / `storage=1` 一致（结论仍是死信，变的只是到死信的路）
+   - 实测（单测）: 权限拒绝必须报 `retryable:false` 且原因带 `permanent`；普通 `IOException`（`sharing violation`）必须仍报 `retryable:true`（防本次收紧误伤保命路径）
+   - 边界: 瞬时分支只有单测覆盖、没有 E2E（本机难稳定造出"可写但文件被独占"的 `IOException`）；未知异常按瞬时是保守取舍；存储不可用时 `GET /api/Monitor/status` 仍返回 `{"error":"<绝对路径> is denied"}` —— 待修暴露面，下一批处理
+   - 计数: 单测 863 → 871（+8：策略 6 例 + 引擎级 2 例）

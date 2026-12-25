@@ -2083,7 +2083,39 @@ A 组修后严格 `1s × 2^n`，日志打「本轮退避：基数 1s、乘数 2�
 
 **判读提示**：看到 `historyAvailable=false` 时不要相信上面的 0，要结合 `runtime` 与 `historyNote` 一起看。
 
-**已知边界**：存储失败统一按可重投上报（重试预算用尽才进死信），没有按异常类型区分永久/瞬时；磁盘满时日志文件本身也可能写不进去。
+**已知边界**：存储失败在本节统一按可重投上报（重试预算用尽才进死信）；按异常类型区分永久/瞬时已由 7.31 处理；磁盘满时日志文件本身也可能写不进去（仍在）。
+
+### 7.31 存储失败按异常类型分「可重试 / 永久」
+
+7.30 把存储失败接进账本时一律按可重投上报，这对权限类错误明显过头：同一个 ACL 下重试一百次也是同样的 `Access denied`，代价是一个页面把目标站点打了 4 次、`deferred` 栏灌进 3 条噪声才进死信。现在按异常类型先判一次。
+
+判定表（`CrawlerCore/Retry/StorageFailurePolicy.cs`）：
+
+| 异常 | 判定 |
+| --- | --- |
+| `UnauthorizedAccessException` / `DirectoryNotFoundException` / `PathTooLongException` / `NotSupportedException` | 永久（直接进死信） |
+| `IOException` 且 `HResult == 0x80070070`（磁盘满） | 永久，原因标注 `permanent: disk full` |
+| `IOException`（其余）/ `TimeoutException` | 瞬时（可重投，次数由调度器预算控制） |
+| 其他未知异常 | 瞬时（宁可多试一次由预算兜住，不丢页） |
+
+失败原因会带上判定标注，账本与日志里能直接看出为什么没重试：
+
+- `storage exception: UnauthorizedAccessException (permanent)`
+- `storage exception: IOException (permanent: disk full)`
+- `storage exception: IOException (transient)`
+
+**实测（假站单页 + 存储目录 deny-write ACL，观测 16s，`maxRetries=1`）**
+
+| 观测点 | 修前 | 修后 |
+| --- | --- | --- |
+| `runtime.deferredTotal` | 3 | 0 |
+| `runtime.deferredByType` | `{"Storage":3}` | `{}` |
+| 站点 `/` 请求次数 | 4 | 1 |
+| 死信原因 | `storage exception: UnauthorizedAccessException` | 同左 + `(permanent)` |
+
+`runtime.total=1`、`runtime.storage=1` 两轮一致：结论仍是死信，变的只是到达死信的路。
+
+**已知边界**：瞬时分支只有单测覆盖，没有 E2E（本机难稳定造出「可写但句柄被占」的 `IOException`）；未知异常按瞬时处理是偏保守的取舍；存储不可用时 `GET /api/Monitor/status` 仍返回 `{"error":"..."}`（首页轮询入口，尚未降级）；磁盘满时日志本身也可能写不进去。
 
 ## 8. Web监控界面
 
