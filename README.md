@@ -2782,6 +2782,41 @@ pwsh -File Tools/smoke-test-installer.ps1 -InstallerPath <setup.exe> -KeepInstal
 
 `release.yml` 在生成校验和之后、上传与发布之前跑这一步：**冒烟不通过就不发布**。
 
+脚本默认启动的是桌面壳（见 7.52），并多断言一条「壳退出后后端必须已经退出」；只验浏览器模式加 `-BrowserMode`。
+
+### 7.52 桌面窗口：双击就用的图形入口
+
+以前打开监控页要三步：双击程序、等控制台打印监听地址、自己开浏览器粘上去。三步错一步，用户看到的就是「点了没反应」。
+`CrawlerDesktop` 把这三步收成一步：WinForms + WebView2 的壳，双击出窗口，监控页直接嵌在里面。
+
+对既有后端零侵入 —— 后端还是原来那个 `CrawlerMonitor.exe`，壳只负责拉起它、等 `/health` 200、把 WebView2 导航到 `http://127.0.0.1:5180`。
+端口上已经有健康后端时不重复拉起（那是用户自己开的浏览器模式，壳退出也不动它）。
+
+四个必须做对的细节：
+
+| 细节 | 不做的后果 | 做法 |
+| --- | --- | --- |
+| 后端跟着壳一起死 | 强杀壳后剩一个没界面的进程占着 5180，下次双击报「address already in use」 | Win32 Job Object + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，壳进程消失时后端被内核连带杀掉 |
+| 单实例 | 反复双击开出一堆窗口，各自抢端口 | `Local\` 命名 Mutex；第二实例 `FindWindow` 找到主窗口、`SW_RESTORE` 拉到前面后直接退出（不弹框挂着等人点） |
+| 关窗语义 | 用户不知道关窗口会不会中断抓取 | 后端是壳拉起的才问一次：是 = 停服务退出，否 = 最小化到托盘继续跑，取消 = 什么都不做 |
+| 日志编码 | 重定向的子进程输出按 ANSI 解码，中文全是问号 | `StandardOutputEncoding` / `StandardErrorEncoding` 显式设 UTF-8 |
+
+安装包里它是默认入口：
+
+    开始菜单\CrawlerFramework               → {app}\desktop\CrawlerDesktop.exe   （桌面窗口，默认）
+    开始菜单\CrawlerFramework（浏览器模式） → {app}\CrawlerMonitor.exe            （只起服务，用浏览器访问）
+
+安装向导会查 WebView2 运行时（注册表三处），缺了就说明「桌面窗口需要它，但浏览器模式照样能用」并给出官方补装链接，不拦安装。
+
+```powershell
+# 启动壳并验「壳退出后后端一并退出」
+pwsh -File Tools/smoke-test-installer.ps1 -AppDir .\deploy\installer\publish
+
+# 只验浏览器模式
+pwsh -File Tools/smoke-test-installer.ps1 -AppDir .\deploy\installer\publish -BrowserMode
+```
+
+顺带修掉的一处页面缺陷：首页 footer 沿用脚手架布局结构，比视口宽出约 20px，页面因此常驻一条横向滚动条。按 `scrollWidth` / 元素 `getBoundingClientRect` 量出来是 `footer` 越界后，用 `html { overflow-x: clip; }` 抑制横向溢出（`clip` 不创建滚动容器、不影响 `position: fixed`），没有改 footer 定位。
 
 ## 8. Web监控界面
 

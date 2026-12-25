@@ -212,10 +212,15 @@
     │   ├── Parser/                           # 接口挂接 / 正文抽取
     │   ├── Services/                         # 限额、退避、延迟
     │   └── Storage/                          # 文件 / SQLite / MySQL / Mongo / 索引 / 清理
+    ├── CrawlerDesktop                        # 桌面窗口：WinForms + WebView2 壳（只做进程管理与宿主）
+    │   ├── Program.cs                        # 单实例 Mutex / 找已有窗口拉前 / 崩溃落盘
+    │   ├── MainForm.cs                       # 窗口：工具条 + 状态栏 + WebView2 + 托盘 + 关闭三分支
+    │   ├── BackendLauncher.cs                # 找后端 → 探活 → 拉起 → 轮询 /health
+    │   └── BackendJob.cs                     # Win32 Job Object（壳死则后端死）
     ├── Tools                                  # 提交前标识扫描 / 安装包冒烟测试
     ├── .github/workflows                      # dotnet.yml（含标识扫描步）/ release.yml（tag 触发，装包+冒烟+发布）
     ├── crawler_data                          # 运行期数据（内容、索引、状态回填）
-    └── CrawlerFramework.sln                  # 注意：不含测试项目
+    └── CrawlerFramework.sln                  # 注意：不含测试项目；含 CrawlerDesktop（net9.0-windows）
 ```
 
 ### 抓取主链路
@@ -1272,3 +1277,18 @@ CrawlerMonitor
    - 发布闸门: `release.yml` 把它放在 Checksums 之后、upload-artifact 与 `gh release` 之前，冒烟失败就不上传、不发布
    - 实测: `-AppDir` 模式（publish 产物 + `deploy/installer` 的生产配置）3 秒 `/health` 200、`storageState=Ready`、退出码 0
    - 未验证: Inno 的安装与卸载两段要真机跑（本机无 Inno Setup、下载带宽约 30 KB/s），这两段在下次 tag 时于 runner 首次执行；升级覆盖安装、卸载后数据是否保留、干净虚拟机上的安装均未验证
+- 功能点 94: 桌面窗口（WebView2 壳）与安装包双入口
+   - 动机: 装完之后"怎么打开监控页"要三步（双击程序、等控制台打印监听地址、自己开浏览器粘地址），错一步就是"点了没反应"
+   - 方案取舍: A. WinForms + WebView2 壳（约 +109 MB，双击即见界面）/ B. 托盘化（约 0，仍走浏览器，没解决开浏览器）/ C. Electron（约 +150 MB，还要带整条 Node 链）；选 A，与既有 ASP.NET 后端零耦合
+   - 进程拓扑: 壳自带 Mutex 单实例 → 探 5180 是否已有健康后端 → 有就直接连（壳退出不动它）/ 无就以 {app} 为工作目录拉起 CrawlerMonitor.exe 并轮询 /health（上限 120 秒）→ WebView2 导航到 127.0.0.1:5180
+   - 孤儿后端兜底: Win32 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `AssignProcessToJobObject`），壳正常退出/崩溃/被强杀都让后端被内核连带杀掉；实测强杀壳后 CrawlerMonitor 残留 0、5180 监听回到 0
+   - 控制台乱码: 重定向子进程输出时默认按系统 ANSI 解码而后端写 UTF-8，中文全问号；显式设 `StandardOutputEncoding` / `StandardErrorEncoding` 为 UTF-8
+   - 单实例语义: 第二实例不再弹"已经打开了"挂在那等人点确定（那是留下一个卡在弹窗上的进程），改 `FindWindow` 找主窗口 → `ShowWindow(SW_RESTORE)` → `SetForegroundWindow` 后直接退出；托盘里藏着的窗口也能被叫回
+   - 关闭语义: 后端是壳拉起的才问三分支（是=停服务退出 / 否=最小化到托盘继续跑 / 取消=什么都不做）；后端不是自己拉起的直接退
+   - 横向滚动条: 三轮猜测全错（放大窗口 / 注入 resize 让 Chart.js 重算 / 按视口宽硬缩网页，日志显示缩四轮不收敛且 `scrollWidth - innerWidth` 恒为 5）→ 改注入只读探针量出根因：布局层 `footer` 从左边距 20px 起、宽 1425、右边顶到 1445，首页自带完整 HTML 文档却仍套 `_Layout`，两套 CSS 叠一起；修法取最小：首页加 `html { overflow-x: clip; }`（clip 不创建滚动容器、不影响 fixed），壳里的自适应缩放随之删掉只留一行宽度日志
+   - 安装包双入口: `{app}\desktop\CrawlerDesktop.exe`（默认，桌面窗口）与 `{app}\CrawlerMonitor.exe`（浏览器模式）；`[Run]` 装完启动壳；向导查注册表三处 `EdgeUpdate\Clients\{F3017226-...}` 的 `pv` 判断 WebView2，缺了说明"浏览器模式照样能用"并给官方补装链接，不拦安装
+   - 打包漏洞（真抓到）: iss 的 `Excludes: "crawler_data\*"` 只排一层，`crawler_data\content\xxx.json` 两层文件照样被打进包；改成 `crawler_data\*,crawler_data\*\*,crawler_data\*\*\*`（Inno 的 `*` 不跨分隔符）
+   - 断言修正: 冒烟脚本原判「目录在不在」，但 `createallsubdirs` 必然给源目录每个子目录建空壳 → 改判「目录里有没有文件」；教训是数据泄漏要断言内容不能断言容器
+   - 发布链: `release.yml` 增加桌面壳 publish（装进 `publish\desktop`，删 pdb，断言 CrawlerDesktop.exe 存在）；冒烟脚本默认启动壳并多断言「壳退出后后端必须已退出」，`-BrowserMode` 可退回只验浏览器模式
+   - 实测: 主程序 publish 约 210 秒 / 壳 publish 109 MB 229 文件 / 启动到 `/health` 200 约 4~8 秒（AppDir 复测 7 秒）/ 单实例第二次启动立即退出退出码 0 / 「否」分支主窗口句柄归 0 且后端存活、此状态再双击窗口恢复、 「是」分支后端先退壳随后退约 6 秒 / 安装包 117.39 MB、冒烟全链通过（`/health` 200 用时 59 秒，卸载后主程序移除）/ 单测 1032 通过 / 脱敏扫描 427 文件 0 命中
+   - 未覆盖: WebView2 缺失分支没在真机验过；Inno 6.7 提示 `x64` 已弃用但为照顾 CI 旧版本没改 `x64compatible`；托盘菜单项未逐项点验；首页套 `_Layout` 的结构问题只用 `overflow-x: clip` 压住症状未根治
