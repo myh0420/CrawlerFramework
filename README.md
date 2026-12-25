@@ -2338,7 +2338,7 @@ Retry-After: 5
 3. **`/errors/statistics` 降级收准**：`catch (Exception)` → `catch (Exception ex) when (StorageReadFailure.IsReadFailure(ex))`，其余冒泡成 500；降级时复用 503 的同一个工厂，200 响应新增 `storageState`、`storageRetryAfterSeconds`。
 4. **面板不显示假 0**：`ErrorStats` 页三个 `fetch` 各自判 `response.ok`，降级时数字区显示 `—` 并给出可区分的提示（可重试=橙+倒计时，不可重试=红+"请先处理存储本身"）；首页 `showStorageHint` 同步区分这两种情况。
 
-**实测（目录 `icacls /deny mayuh:(OI)(CI)(RX)` 拒读，先启动再拒读）**：
+**实测（目录 `icacls /deny <当前用户>:(OI)(CI)(RX)` 拒读，先启动再拒读）**：
 
 | 请求 | 修前 `b108c22` | 修后 |
 | --- | --- | --- |
@@ -2621,6 +2621,64 @@ A 对 C、B 对 D，两个方向都成立：决定性因素是**按站点那条�
 **单测**：1007 → **1015**。新增 `StorageRetryAfterTests`（5 例，用相对关系断言，调参不误报）、`FileSystemStorageDeferredInitTests`（3 例：构造不抛 / 初始化仍抛 `IOException` / 构造后被腾出来则初始化成功）。修前红/修后绿：同一 filter 在改动前工作树 `失败: 3，通过: 0`，修后 `通过: 3`。
 
 **边界**：`/ready` 的 503 不带 `Retry-After`（探活本就按固定间隔轮询）；构造期只捕环境类异常，别的类型仍会冒到宿主（有意）；进 `Failed` 后不周期重试，目录恢复仍需重启进程。
+
+
+
+### 7.45 blobs 目录跟随数据目录；includeRawData 的落盘分支真跑验证
+
+**先验证**：`includeRawData=true` 时，超过 `maxInlineBytes`（默认 1 MB）的文本页把原始字节写进 blobs、记录只留相对路径；不超过的内联成 base64。假站两页实测：
+
+| 页面 | 原始字节 | `ContentFile` | `RawData` | blobs 文件 |
+| --- | --- | --- | --- | --- |
+| 大页 | 1,983,871 | `44/4445e1eb….html` | 空 | 1,983,871 B，路径对得上 |
+| 小页 | 22,961 | 空 | base64 解码 22,961 B | 无 |
+
+**撞出的缺陷**：`content/` 在 `fileSystemPath` 下，`blobs/` 却在用户本地应用数据目录 —— 两者是两条互不相干的配置。只配 `fileSystemPath`（把数据放数据盘，最常见的意图）就会出现「记录在 D 盘、原始字节在 C 盘」：备份漏掉全部原始字节，记录的 `ContentFile` 在还原后变成悬空引用。
+
+第二层根因：下载器工厂从未把容器里的 `ContentBlobStore` 传给 `AdvancedDownloader`，下载器一直自己 `new` 一个默认根实例。原来「写与扫同目录」只是因为两边都取默认根 —— 巧合同路。一旦有人指定 blobs 目录，写在一处、GC 扫另一处，而 GC 扫到空集的结论是「所有块都是孤儿」。
+
+**修法**：
+
+1. 新增 `BlobDirectoryResolver`：显式 `blobDirectory` 优先；没配则跟随**显式配置的** `fileSystemPath`（拼 `blobs` 子目录）；两者都没表态才回默认根。限定「显式」是因为没配 `fileSystemPath` 的部署用相对目录，无条件跟随会让历史块升级后集体失联。
+2. 下载器工厂从容器取 `ContentBlobStore` 再传入，写与扫从此是同一实例。
+3. `BlobGcHostedService` 启动时检测分居：当前根与旧默认根不同、且旧根里确有块时打 warning，写明影响与两种做法（迁移文件 / 配 `blobDirectory` 指回旧目录）。**不自动搬** —— 块可能几十 GB，搬一半比不动更糟。
+
+**实测**（只设 `Storage:fileSystemPath`）：修后 blobs 落在 `<数据目录>\blobs\44\4445e1eb….html`（1,983,871 B），`ContentFile` 在数据目录内可解析；旧根有 3 个历史块时 warning 如期出现。
+
+**单测**：`BlobDirectoryResolverTests` 12 例。全量 1015 → 1032。
+
+**边界**：旧块不自动迁移，只提示；分居检测只在启动时做一次；sqlite/mysql/mongo + 自定义 blobs 根的组合未真跑。
+
+### 7.46 代理巡检周期改完不必等满旧周期
+
+**问题**：`ProxyHealthHostedService` 每轮都重读 `crawlerConfig:Proxy`，配置热重载也一直开着 —— 缺的不是「能不能改」，是「改完多久生效」。一轮结束前 `Task.Delay(interval)` 一觉睡到底，把 30 分钟改成 1 分钟仍要等满 30 分钟，用户看到的是「改了没用」，然后去重启进程，热重载的意义被抵消。
+
+**修法**：新增 `CrawlerCore/Services/ConfigWatchDelay.WaitAsync`，按 30 秒切片等待，每片后重读 `(Enabled, TestIntervalMinutes)`，一变就提前结束等待并打日志。开关与周期任一变化都重新排程 —— 「刚被打开」和「周期被缩短」是同一类意图。
+
+顺带把两处文案改准：`CrawlerEngine.Lifecycle` 与 `RunConfigAudit.Note` 都注明「改 appsettings 可热生效，最迟 30 秒后按新周期排程」。
+
+**实测**：首轮巡检进入 30 分钟等待后改 `testIntervalMinutes` 30→1，30 秒内出现 `代理巡检计划已变更（enabled True→True，间隔 30→1 分钟），不等满旧周期，立即重新排程`。
+
+**单测**：`ConfigWatchDelayTests` 5 例（不变则等满 / 变了提前返回 / 回调收到新旧值 / 取消返回 false / slice=0 不忙等）。
+
+**边界**：提前结束等待不等于立即执行，新一轮仍在切片边界上开始；切片是常量不做配置；只覆盖代理巡检，API 索引保留 / RawData 清理 / blob GC 仍是「睡满一轮」。
+
+### 7.47 仓库公开后的卫生体检
+
+仓库公开（匿名可查 `visibility=public`、231 个提交、约 6 MB），把「文档能不能写真实路径」从风格问题变成发布问题。
+
+**体检结论**：
+
+| 维度 | 结论 |
+| --- | --- |
+| 凭据 | 历史扫 `password=` / `api_key` / `sk-` / 连接串 零命中；三份 `appsettings` 的 `apiKey`/`ApiToken` 皆空，供应商 key 走环境变量 |
+| 本机用户名 | **命中**：README 与思维导图各一处（写实测命令时带上账户名），已替换为 `<当前用户>` |
+| 绝对路径 | 文档为省略形式；测试里的路径字面量是「要脱敏的输入样本」，属正当用途 |
+| `mongodb://` / `Bearer` | 全为无密码 localhost 与代码说明 |
+
+**`.gitignore` 补强**：`appsettings.local.json`、`appsettings.*.local.json`、`*.local.json`、`.env`、`.env.*`、`*.db(-shm/-wal)`、`*.sqlite`、`*.sqlite3`、`crawler.db`、`logs/`、`*.log`、`TestResults/`、`data/`。用 `git ls-files -ci --exclude-standard` 确认不误伤任何已跟踪文件。
+
+**未做**：历史提交里那两处账户名仍在，清掉需重写历史 + 强推，会改变 231 个提交的哈希。泄漏内容是账户名而非凭据，风险中低，交给单独决策。
 
 
 ## 8. Web监控界面

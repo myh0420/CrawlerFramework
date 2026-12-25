@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 1015 个测试
+    ├── CrawlerCore.Tests                     # 1032 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -1100,7 +1100,7 @@ CrawlerMonitor
    - 改动4: `MonitorController.GetErrorStatistics` 的 `catch (Exception)` → `catch when (StorageReadFailure.IsReadFailure(ex))`，复用 `ForReadFailure` 工厂；200 响应新增 `storageState`、`storageRetryAfterSeconds`
    - 改动5: `ErrorStats.cshtml` 三个 fetch 判 `response.ok`，降级时数字区显示 `—` + `showDegradedNotice`（可重试=橙+倒计时，不可重试=红+"请先处理存储本身"）；`index.cshtml` 的 `showStorageHint` 增 `Unreadable && retryable === false` 分支
    - 关键取舍: 正文键恒定（机读契约稳定）与 `Retry-After` 头按语义（HTTP 不撒谎）分两层；写侧保留"未知异常可重投、别丢页"，读侧相反（Defect 必须 500），两边只在"确定性故障"上强制一致；`/errors/statistics` 保留 200 部分降级（改 503 会丢运行期账本）
-   - 实测（拒读 `icacls /deny mayuh:(OI)(CI)(RX)`，先启动再拒读 —— 构造时 `CreateDirectory` 会直接抛，启动即崩）：`/errors/distribution` 修前 `503` + `Retry-After: 5` + `retryAfterSeconds:5` + "过一会儿可能自己好" → 修后 `503` + 无 `Retry-After` + `retryable:false` + `retryAfterSeconds:null` + "需要人工处理"；`/errors/statistics` 修前 `200` + "磁盘/权限类故障…稍后重试" → 修后 `200` + "需要人工处理" + `storageState:"Unreadable"` + `storageRetryAfterSeconds:null`；`/statistics`、`/urls` 两轮均 200（读内存索引）
+   - 实测（拒读 `icacls /deny <当前用户>:(OI)(CI)(RX)`，先启动再拒读 —— 构造时 `CreateDirectory` 会直接抛，启动即崩）：`/errors/distribution` 修前 `503` + `Retry-After: 5` + `retryAfterSeconds:5` + "过一会儿可能自己好" → 修后 `503` + 无 `Retry-After` + `retryable:false` + `retryAfterSeconds:null` + "需要人工处理"；`/errors/statistics` 修前 `200` + "磁盘/权限类故障…稍后重试" → 修后 `200` + "需要人工处理" + `storageState:"Unreadable"` + `storageRetryAfterSeconds:null`；`/statistics`、`/urls` 两轮均 200（读内存索引）
    - 实测（可写回归，端口 8993）：四端点全 200，`storageState:null`、`storageRetryAfterSeconds:null`（键存在但为 null）
    - 实测（前端送达）：`GET /Home/ErrorStats`、`GET /` 均 200，HTML 内可检出 `degradedNotice`、`showDegradedNotice`、`historyAvailable === false`、`state === 'Unreadable' && body?.retryable === false`
    - 边界: `Transient` 分支 503 无真机样本（存储层对单文件读失败已 LogWarning 吞掉，顶层只可能抛整目录不可访问=确定性）；`DbException` 分支需真实数据库；"非 I/O 异常冒泡成 500"同样无法在文件存储下构造；前端提示真实渲染未在浏览器点过
@@ -1205,3 +1205,31 @@ CrawlerMonitor
    - 计数: 单测 1007 → 1015（+5 `StorageRetryAfterTests`（相对关系断言、调参不误报）/ +3 `FileSystemStorageDeferredInitTests`）；修前红绿证明 = 同一 filter 在改动前工作树 `失败: 3，通过: 0`，修后 `通过: 3`
    - 边界: `/ready` 的 503 不带 `Retry-After`（探活本就按固定间隔轮询）；构造期只捕环境类异常，别的类型仍冒到宿主（有意）；进 `Failed` 后不周期重试，目录恢复仍需重启；只测文件系统后端，SQLite / MySQL / MongoDB 构造期是否有同类 IO **未逐个复核**
    - Rust 重写提示: `new()` 返回 `Result` 能把错误推到 `main`，但 `main` 里 `.unwrap()` 进程照样退出——决定成败的不是语言而是那条架构约定：**基础设施可用性检查必须晚于 HTTP 监听，且失败只能降级、不能终止进程**；这条属"语言帮不上忙、靠约定"的部分，不能算进 Rust 的类型安全红利
+- 功能点 87: blobs 目录跟随数据目录 + includeRawData 落盘分支真跑验证
+   - 先验证: `includeRawData=true` 时超过 `maxInlineBytes`（默认 1MB）的文本页写 blobs、记录只留相对路径；不超过的内联 base64 —— 大页 1,983,871 B → `ContentFile=44/4445e1eb….html`、`RawData` 空、blobs 里文件大小一致；小页 22,961 B → `ContentFile` 空、`RawData` base64 解码正好 22,961 B。分支本身正确
+   - 撞出的缺陷: `content/` 在 `Storage:fileSystemPath` 下、`blobs/` 却在用户本地应用数据目录 —— 两条互不相干的配置，只配前者就出现「记录在数据盘、原始字节在系统盘」
+   - 后果（不响）: 备份只拷数据目录会漏掉全部原始字节；记录里的 `ContentFile` 还原后成悬空引用；磁盘规划失效
+   - 第二层根因: `AddAdvancedCrawler` 的工厂从未把容器里的 `ContentBlobStore` 传给 `AdvancedDownloader`，下载器一直自己 `new` 一个默认根实例 —— 原来「写与扫同目录」只是因为两边都取默认根，巧合同路而非设计保证；一旦指定 blobs 目录，写在 A、GC 扫 B，而 GC 扫到空引用集的默认结论是「所有块都是孤儿」
+   - 修法1: 新增 `BlobDirectoryResolver` —— 显式 `blobDirectory` 优先 → 没配则跟随**显式配置的** `fileSystemPath`（拼 `blobs` 子目录）→ 两者都没表态返回 `null` 回默认根。限定「显式」是因为没配 `fileSystemPath` 的部署用相对目录，无条件跟随会让历史块升级后集体失联
+   - 修法2: 下载器工厂改为 `provider.GetService<ContentBlobStore>()` 并传入，写与扫从此同一实例
+   - 修法3: `BlobGcHostedService` 启动时检测分居（当前根 ≠ 旧默认根 且旧根确有块）→ warning 写明影响与两种做法；**不自动搬文件**（块可能几十 GB，搬一半比不动更糟）
+   - 实测: 只设 `Storage:fileSystemPath` → 修后 blobs 落在 `<数据目录>\blobs\44\4445e1eb….html`（1,983,871 B），`ContentFile` 在数据目录内可解析；旧根有 3 个历史块 → warning 如期出现
+   - 计数: 单测 1015 → 1032（+12 `BlobDirectoryResolverTests`：显式优先 / 跟随数据目录 / 空串与空白视为未配 / 都没配返回 null / 数据库后端不借用 fileSystemPath / trim / type 缺省按 FileSystem / 子目录名锁死）
+   - 边界: 旧块不自动迁移只提示；分居检测只在启动时做一次；sqlite/mysql/mongo + 自定义 blobs 根的组合未真跑；只验证文件存储后端
+- 功能点 88: 代理巡检周期改完不必等满旧周期
+   - 问题: `ProxyHealthHostedService` 每轮都重读 `crawlerConfig:Proxy`、配置热重载也一直开着 —— 缺的不是「能不能改」而是「改完多久生效」。一轮结束前 `Task.Delay(interval)` 一觉睡到底，把 30 分钟改成 1 分钟仍要等满 30 分钟，用户看到的是「改了没用」，然后去重启进程，热重载的意义被抵消
+   - 修法: 新增 `CrawlerCore/Services/ConfigWatchDelay.WaitAsync` —— 按 30 秒切片等待，每片后重读 `(Enabled, TestIntervalMinutes)`，一变就提前返回 `true` 让外层重新排程，取消返回 `false`
+   - 为何要二元组: 「刚被打开」与「周期被缩短」是同一类意图，任一变都要重新排程
+   - 代价: 每 30 秒一次内存里的 JSON 读；收益: 最坏生效延迟从「旧周期」降到 30 秒
+   - 文案同步: `CrawlerEngine.Lifecycle` 与 `RunConfigAudit.Note` 都补上「改 appsettings 可热生效，最迟 30 秒后按新周期排程」
+   - 实测: 首轮巡检进入 30 分钟等待后把 `testIntervalMinutes` 30→1，30 秒内出现 `代理巡检计划已变更（enabled True→True，间隔 30→1 分钟），不等满旧周期，立即重新排程`
+   - 计数: +5 `ConfigWatchDelayTests`（不变则等满 / 变了提前返回 / 回调收到新旧值 / 取消返回 false / slice=0 不忙等）
+   - 边界: 提前结束等待 ≠ 立即执行（外层回循环顶部重新读配置再跑一轮，新一轮仍在切片边界开始）；切片是常量不做配置；**只改了代理巡检**，API 索引保留 / RawData 清理 / blob GC 仍是「睡满一轮」，运行期改配置要等满旧周期
+- 功能点 89: 仓库转为公开后的卫生体检
+   - 前提变化: 仓库匿名可查（`visibility=public`、231 个提交、约 6 MB），「文档能不能写真实路径」从风格问题变成发布问题
+   - 凭据体检: 历史扫 `password=` / `api_key` / `sk-` / 连接串 零命中；三份入库 `appsettings` 的 `apiKey` / `ApiToken` 皆空，LLM 与供应商 key 走环境变量
+   - 真实泄漏: 本机 Windows 账户名 **两处**（README 与思维导图的实测命令里），已替换为 `<当前用户>`
+   - 非泄漏（保留）: `C:\Users\<用户名>` 出现在脱敏正则注释里属正当；测试里的路径字面量是「要脱敏的输入样本」；`sk-` 命中全在 bootstrap CSS 的 `mask-image`；`mongodb://` 全为无密码 localhost
+   - `.gitignore` 补强: `appsettings.local.json` / `appsettings.*.local.json` / `*.local.json` / `.env` / `.env.*` / `*.db`(+shm/wal) / `*.sqlite` / `*.sqlite3` / `crawler.db` / `logs/` / `*.log` / `TestResults/` / `data/`；用 `git ls-files -ci --exclude-standard` 确认不误伤任何已跟踪文件（输出为空）
+   - 未做: 历史提交里那两处账户名仍在，清除需重写历史 + 强推、会改变 231 个提交的哈希；判断依据是「泄漏内容是账户名而非凭据、仓库已公开可能已被抓取、重写代价高于残余风险」，交给人单独决定，不擅自 force push
+   - 后续约束: 公开仓库里实测证据采用「保留结构、抹掉标识」写法（`icacls /deny <当前用户>:…` 证明力等价）；建议进 CI 做提交前本机标识扫描，目前尚未实现
