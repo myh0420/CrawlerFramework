@@ -308,6 +308,11 @@ public class MonitorController : ControllerBase
 
             return this.Ok(stats);
         }
+        catch (Exception ex) when (StorageReadFailure.IsReadFailure(ex))
+        {
+            // 读不动不是"服务端有 bug"：503 + Retry-After，面板据此提示而不是报故障（500 会让首页停在上一次的数字）
+            return ErrorResponses.StorageUnavailable(this, this.logger, ex, "Failed to get statistics");
+        }
         catch (Exception ex)
         {
             return ErrorResponses.ServerError(this, this.logger, ex, "Failed to get statistics");
@@ -355,6 +360,10 @@ public class MonitorController : ControllerBase
                 }),
             });
         }
+        catch (Exception ex) when (StorageReadFailure.IsReadFailure(ex))
+        {
+            return ErrorResponses.StorageUnavailable(this, this.logger, ex, "Failed to get URLs");
+        }
         catch (Exception ex)
         {
             return ErrorResponses.ServerError(this, this.logger, ex, "Failed to get URLs");
@@ -384,6 +393,10 @@ public class MonitorController : ControllerBase
             }
 
             return this.Ok(result);
+        }
+        catch (Exception ex) when (StorageReadFailure.IsReadFailure(ex))
+        {
+            return ErrorResponses.StorageUnavailable(this, this.logger, ex, "Failed to get URL details");
         }
         catch (Exception ex)
         {
@@ -996,6 +1009,11 @@ public class MonitorController : ControllerBase
                 },
             });
         }
+        catch (ArgumentException ex)
+        {
+            // 种子 URL 不合法：请求本身有错，400 + level:"user"（以前会 200 "started successfully" 再在队列里烂掉）
+            return ErrorResponses.BadRequest(this, this.logger, ex, "Failed to start crawler");
+        }
         catch (Exception ex)
         {
             return ErrorResponses.ServerError(this, this.logger, ex, "Failed to start crawler");
@@ -1034,6 +1052,10 @@ public class MonitorController : ControllerBase
         {
             await this.crawlerEngine.AddSeedUrlsAsync(urls);
             return this.Ok(new { message = "Seed URLs added successfully" });
+        }
+        catch (ArgumentException ex)
+        {
+            return ErrorResponses.BadRequest(this, this.logger, ex, "Failed to add seed URLs");
         }
         catch (Exception ex)
         {

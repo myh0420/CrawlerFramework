@@ -516,6 +516,12 @@
                 card.style.borderLeftColor = '#ff4d4f';
                 hint.style.color = '#a8071a';
                 hint.textContent = `存储不可用：${body?.error || '初始化失败'}——重启前重试不会恢复，详见 /health 的 storageError。`;
+            } else if (state === 'Unreadable') {
+                // 初始化成功但读不动（权限/磁盘/后端超时）：过一会儿可能自己好，不是"重启前不会恢复"
+                card.style.borderLeftColor = '#faad14';
+                hint.style.color = '#ad6800';
+                hint.textContent = `${body?.error || '存储读取失败：历史数据暂时不可用'}；${wait} 秒后自动重试`
+                    + (body?.traceId ? `（traceId: ${body.traceId}）` : '') + '。';
             } else {
                 card.style.borderLeftColor = '#faad14';
                 hint.style.color = '#ad6800';

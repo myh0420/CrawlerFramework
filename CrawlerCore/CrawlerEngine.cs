@@ -638,8 +638,11 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
     /// </remarks>
     public async Task AddSeedUrlsAsync(IEnumerable<string> urls)
     {
-        var seedUrls = urls ?? [];
-        if (!seedUrls.Any())
+        // 先校验再入队：非法种子以前会被原样塞进队列，下载器解析失败、重投、进死信，
+        // 而 API 早就回了 "started successfully"（谎报成功）。校验器抛 ArgumentException，
+        // 控制器把它译成 400 + level:"user"。
+        var seedUrls = Validation.SeedUrlValidator.Normalize(urls);
+        if (seedUrls.Count == 0)
         {
             return;
         }

@@ -39,6 +39,11 @@ public partial class CrawlerEngine
         ArgumentNullException.ThrowIfNull(config);
         this.currentConfig = config;
 
+        // 种子先校验，再动任何状态：非法种子必须在引擎启动之前拒掉。
+        // 否则 StartAsync(workerCount) 已经跑起来了、控制器却回 400，
+        // 留下一个"报错了但爬虫在跑、且零种子"的半成品状态，比直接拒绝更难收拾。
+        var seedUrls = Validation.SeedUrlValidator.Normalize(config.SeedUrls);
+
         // 新一轮从零开始记：账本是"这一轮有多少条进了死信"，
         // 跨轮累加会让面板上的数字永远比这一轮的实际失败多
         this.failureLedger?.Reset();
@@ -283,8 +288,8 @@ public partial class CrawlerEngine
         // 请求体里的 seedUrls 以前完全没人读：走 API 必须再调一次 control/add-seeds，
         // 只调 start 的调用方（脚本、SDK）会得到"启动成功、零页被抓"。
         // 放在 StartAsync 之后入队：调度器与工作线程就绪后加种子，才有 worker 立刻接活。
-        var seedUrls = config.SeedUrls;
-        if (seedUrls is { Count: > 0 })
+        // seedUrls 已在方法入口校验并规整过（去空白、去重、拒非 http 或相对地址）。
+        if (seedUrls.Count > 0)
         {
             this.logger.LogInformation("本轮随启动入队 {Count} 条种子 URL（来自请求体 seedUrls）", seedUrls.Count);
             await this.AddSeedUrlsAsync(seedUrls).ConfigureAwait(false);
