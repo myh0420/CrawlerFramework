@@ -15,14 +15,14 @@ namespace CrawlerFramework.CrawlerCore.Retry;
 /// 否则一次偶发抖动就会把页面丢进死信。未知异常按可重投处理：宁可多试一次由预算兜住，
 /// 也不要因为一个没预料到的异常类型就把页面丢掉。
 /// </para>
+/// <para>
+/// 第 78 项起分类表移到 <see cref="Diagnostics.StorageFailureClassifier"/>，与读侧的 503 降级同源。
+/// 这里保留写侧的取舍：<b>只有确定性故障才判不重投</b>，其余（含未知/疑似缺陷）一律按可重投兜底，
+/// 由调度器预算收口 —— 宁可多试一次，也不能因为一条没预料到的异常就把页面丢掉。
+/// </para>
 /// </remarks>
 public static class StorageFailurePolicy
 {
-    /// <summary>
-    /// Windows 的 ERROR_DISK_FULL（0x70）。磁盘满不是"等一会儿就好"，但也不该丢掉，直接判永久失败并说明原因.
-    /// </summary>
-    private const int ErrorDiskFull = unchecked((int)0x80070070);
-
     /// <summary>
     /// 判断这条存储异常还值不值得重投.
     /// </summary>
@@ -32,26 +32,8 @@ public static class StorageFailurePolicy
     {
         ArgumentNullException.ThrowIfNull(exception);
 
-        return exception switch
-        {
-            // 确定性失败：权限、路径、平台不支持、参数非法 —— 重试不会改变结论
-            UnauthorizedAccessException => false,
-            DirectoryNotFoundException => false,
-            PathTooLongException => false,
-            NotSupportedException => false,
-
-            // 磁盘满：等一会儿也不会好（要人清理），但要在原因里说清楚
-            IOException io when io.HResult == ErrorDiskFull => false,
-
-            // 瞬时 I/O：句柄被占、网络盘抖动、管道断开
-            IOException => true,
-
-            // 后端超时（SQLite 锁等待、远程库超时）
-            TimeoutException => true,
-
-            // 未知异常先按可重投走，由调度器预算兜住，避免丢页
-            _ => true,
-        };
+        return Diagnostics.StorageFailureClassifier.Classify(exception)
+            != Diagnostics.StorageFailureKind.Deterministic;
     }
 
     /// <summary>
@@ -63,7 +45,7 @@ public static class StorageFailurePolicy
     {
         ArgumentNullException.ThrowIfNull(exception);
 
-        if (exception is IOException io && io.HResult == ErrorDiskFull)
+        if (exception is IOException io && io.HResult == Diagnostics.StorageFailureClassifier.ErrorDiskFull)
         {
             return "permanent: disk full";
         }

@@ -1104,21 +1104,37 @@ public class MonitorController : ControllerBase
             }
 
             // 真数据：存储层按 IsSuccess 统计并 group by StatusCode
-            // 但存储本身坏掉时（磁盘满、目录被拒写）这里会抛 —— 那会让"存储失败"这件事
-            // 因为存储失败而变得完全不可见（实测：目录不可写时本端点直接 500）。
-            // 所以历史计数降级为零并明确标注，运行期账本照常返回。
+            // 但存储本身坏掉时（磁盘满、目录被拒写）这里会抛。若整体 500，
+            // "存储失败"这件事就因存储失败而完全不可见。所以历史计数降级并按 0 返回，
+            // 运行期账本照常返回 —— 但降级只认"存储读不动"这一类。
+            //
+            // 第 78 项之前这里是 catch (Exception)：空引用、参数非法这类代码缺陷
+            // 也会被说成"存储历史不可读（磁盘/权限类故障）"，排障者拿着这句去查磁盘，
+            // 真相却在代码里。现在只降级 StorageReadFailure 认定的异常，其余冒泡 → 500。
             CrawlErrorSummary? summary = null;
             var historyAvailable = true;
+            string? historyNote = null;
+            string? storageState = null;
+            int? storageRetryAfterSeconds = null;
             try
             {
                 summary = await this.storageProvider.GetErrorSummaryAsync();
             }
-            catch (Exception ex)
+            catch (Exception ex) when (StorageReadFailure.IsReadFailure(ex))
             {
+                // 复用 503 的同一个工厂：部分降级与整体降级对同一现场给出同一组字段，
+                // 面板不需要为"200 带降级标记"再写一套判断。
+                var partial = StorageUnavailablePayload.ForReadFailure(
+                    ErrorResponses.ResolveTraceId(this.HttpContext),
+                    ex);
                 historyAvailable = false;
+                historyNote = partial.Error;
+                storageState = partial.StorageState;
+                storageRetryAfterSeconds = partial.RetryAfterSeconds;
                 this.logger.LogWarning(
                     ex,
-                    "Error statistics: 存储历史不可读，本响应只含运行期账本（memory 口径）");
+                    "Error statistics: 存储历史不可读，本响应只含运行期账本（memory 口径）；retryable={Retryable}",
+                    partial.Retryable);
             }
 
             var byType = summary == null
@@ -1187,9 +1203,9 @@ public class MonitorController : ControllerBase
                 OtherErrors = GetCount(byType, "Unknown"),
                 ErrorRate = summary?.ErrorRate ?? 0,
                 HistoryAvailable = historyAvailable,
-                HistoryNote = historyAvailable
-                    ? null
-                    : "存储历史不可读（磁盘/权限类故障）：上面的历史计数按 0 返回，本响应只反映运行期账本",
+                HistoryNote = historyNote,
+                StorageState = storageState,
+                StorageRetryAfterSeconds = storageRetryAfterSeconds,
                 Runtime = runtime,
                 Timestamp = DateTime.UtcNow,
             };

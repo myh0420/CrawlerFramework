@@ -110,6 +110,12 @@
             <button class="btn" onclick="refreshData()">Refresh Data</button>
         </div>
 
+        <!-- 存储降级提示：拿不到历史数据时不能把 0 当成"没有错误" -->
+        <div id="degradedNotice" class="card" style="display:none; border-left: 4px solid #faad14;">
+            <h2 id="degradedTitle" style="margin-bottom:8px;">Storage data unavailable</h2>
+            <div id="degradedBody" style="line-height:1.6;"></div>
+        </div>
+
         <!-- 错误统计概览 -->
         <div class="card">
             <h2>Error Overview</h2>
@@ -235,15 +241,32 @@
             try {
                 // 获取错误统计数据
                 const errorStatsResponse = await fetch('/api/monitor/errors/statistics');
+
+                // 503 的正文是存储不可用说明（error/storageState/retryable…），不是统计数。
+                // 直接 .json() 再交给 updateErrorOverview，会把 undefined 全渲染成 0 ——
+                // 存储坏了却显示"零错误"，比报错更糟。
+                if (!errorStatsResponse.ok) {
+                    const degraded = await errorStatsResponse.json().catch(() => null);
+                    showDegradedNotice(degraded, '存储不可用，历史错误统计读不到');
+                    return;
+                }
+
                 const errorStats = await errorStatsResponse.json();
 
-                // 获取错误分布数据
+                // 200 也可能是部分降级：历史计数按 0 返回，只有运行期账本是真的
+                if (errorStats && (errorStats.historyAvailable === false || errorStats.HistoryAvailable === false)) {
+                    showDegradedNotice(errorStats, '历史错误计数读不到（本页数字不代表 0 错误）', true);
+                } else {
+                    clearDegradedNotice();
+                }
+
+                // 获取错误分布数据（同样不能把 503 当分布读）
                 const errorDistResponse = await fetch('/api/monitor/errors/distribution');
-                const errorDist = await errorDistResponse.json();
+                const errorDist = errorDistResponse.ok ? await errorDistResponse.json() : null;
 
                 // 获取最近错误数据
                 const recentErrorsResponse = await fetch('/api/monitor/errors/recent');
-                const recentErrors = await recentErrorsResponse.json();
+                const recentErrors = recentErrorsResponse.ok ? await recentErrorsResponse.json() : null;
 
                 // 更新错误概览
                 updateErrorOverview(errorStats);
@@ -257,7 +280,52 @@
                 console.log('Error statistics updated successfully');
             } catch (error) {
                 console.error('Failed to update error statistics:', error);
+                showDegradedNotice(null, '请求失败：' + error.message);
             }
+        }
+
+        // 降级提示：把"读不到"和"是 0"分开，别让页面替存储撒谎
+        function showDegradedNotice(body, fallbackText, partial) {
+            const card = document.getElementById('degradedNotice');
+            const title = document.getElementById('degradedTitle');
+            const text = document.getElementById('degradedBody');
+            if (!card || !text) return;
+
+            const retryable = body?.retryable !== false;   // 缺字段时按可重试处理
+            const wait = body?.retryAfterSeconds;
+            const state = body?.storageState;
+
+            // 确定性故障（权限/路径/容量）重试不会恢复：红条 + 明确说"要人处理"
+            card.style.borderLeftColor = retryable ? '#faad14' : '#ff4d4f';
+            title.textContent = retryable ? 'Storage data temporarily unavailable' : 'Storage data unavailable — action required';
+            title.style.color = retryable ? '#ad6800' : '#a8071a';
+
+            const parts = [body?.error || body?.historyNote || fallbackText || '存储数据读不到'];
+            if (partial) {
+                parts.push('本页的历史计数按 0 占位，不代表真的 0 错误；运行期账本（进程内死信）仍然有效。');
+            }
+            if (retryable && wait) {
+                parts.push(`${wait} 秒后自动重试。`);
+            } else if (!retryable) {
+                parts.push('同一配置下重试不会恢复，请先处理存储本身（目录权限、磁盘空间、路径长度）再刷新。');
+            }
+            if (state) parts.push(`storageState: ${state}`);
+            if (body?.traceId) parts.push(`traceId: ${body.traceId}`);
+
+            text.textContent = parts.join(' ');
+            card.style.display = 'block';
+
+            // 数字区不能留 0：那是假数据
+            ['totalErrors', 'networkErrors', 'parseErrors', 'antiBotErrors', 'timeoutErrors', 'shellOnlyPages', 'errorRate']
+                .forEach(id => {
+                    const el = document.getElementById(id);
+                    if (el) el.textContent = '—';
+                });
+        }
+
+        function clearDegradedNotice() {
+            const card = document.getElementById('degradedNotice');
+            if (card) card.style.display = 'none';
         }
 
         // 同一个后端可能给出两种命名：匿名对象走 MVC 默认 camelCase（totalErrors），

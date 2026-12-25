@@ -516,8 +516,15 @@
                 card.style.borderLeftColor = '#ff4d4f';
                 hint.style.color = '#a8071a';
                 hint.textContent = `存储不可用：${body?.error || '初始化失败'}——重启前重试不会恢复，详见 /health 的 storageError。`;
+            } else if (state === 'Unreadable' && body?.retryable === false) {
+                // 第 78 项：权限/路径/容量这类确定性故障，重试永远好不了。
+                // 以前统一写"5 秒后自动重试"，等于让面板一直空转等一个不会来的结果。
+                card.style.borderLeftColor = '#ff4d4f';
+                hint.style.color = '#a8071a';
+                hint.textContent = `${body?.error || '存储读取失败'}——同一配置下重试不会恢复，请先处理存储本身（目录权限、磁盘空间、路径长度），再刷新。`
+                    + (body?.traceId ? `（traceId: ${body.traceId}）` : '');
             } else if (state === 'Unreadable') {
-                // 初始化成功但读不动（权限/磁盘/后端超时）：过一会儿可能自己好，不是"重启前不会恢复"
+                // 初始化成功但读不动（后端超时/连接中断）：过一会儿可能自己好，不是"重启前不会恢复"
                 card.style.borderLeftColor = '#faad14';
                 hint.style.color = '#ad6800';
                 hint.textContent = `${body?.error || '存储读取失败：历史数据暂时不可用'}；${wait} 秒后自动重试`

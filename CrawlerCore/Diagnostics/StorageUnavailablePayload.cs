@@ -17,6 +17,12 @@ namespace CrawlerFramework.CrawlerCore.Diagnostics;
 /// 放在 Core 里是为了能单测 —— 它是纯数据，不碰 HttpContext。
 /// </para>
 /// <para>
+/// 第 78 项加 <see cref="Retryable"/>：权限被拒、路径过长、磁盘满这类确定性故障<b>不会自己好</b>，
+/// 若照旧答 503 + <c>Retry-After: 5</c>，面板会每 5 秒重试一次、永远等不到。
+/// 现在这类故障 <see cref="Retryable"/> 为 false，<see cref="RetryAfterSeconds"/> 为 null，
+/// 响应头也不带 <c>Retry-After</c> —— 不提"多久之后再来"，因为再来也没用。
+/// </para>
+/// <para>
 /// 用普通类而不是 record：本项目的 StyleCop 版本对 record 会抛 SA1201 分析器异常（AD0001），
 /// 与 <c>StorageGateDecision</c> 的取舍一致。
 /// </para>
@@ -26,7 +32,7 @@ public sealed class StorageUnavailablePayload
     /// <summary>读取失败时的状态名.</summary>
     public const string UnreadableState = "Unreadable";
 
-    /// <summary>读取失败时的建议重试间隔（秒）.</summary>
+    /// <summary>读取失败且可重试时的建议重试间隔（秒）.</summary>
     public const int ReadFailureRetryAfterSeconds = StorageReadFailure.RetryAfterSeconds;
 
     /// <summary>
@@ -39,7 +45,8 @@ public sealed class StorageUnavailablePayload
     /// <param name="storageAvailable">存储当前是否读得动.</param>
     /// <param name="storageState">状态名：<c>Initializing</c> / <c>Failed</c> / <c>Unreadable</c>.</param>
     /// <param name="storageInitSeconds">初始化已耗时（秒）；读取失败时为 null.</param>
-    /// <param name="retryAfterSeconds">建议重试间隔（秒），与响应头 <c>Retry-After</c> 同值.</param>
+    /// <param name="retryable">再等一会儿是否可能自己恢复；false 表示要人处理.</param>
+    /// <param name="retryAfterSeconds">建议重试间隔（秒）；不可重试时为 null.</param>
     /// <param name="hint">给排障者的一句说明.</param>
     public StorageUnavailablePayload(
         string error,
@@ -49,7 +56,8 @@ public sealed class StorageUnavailablePayload
         bool storageAvailable,
         string storageState,
         double? storageInitSeconds,
-        int retryAfterSeconds,
+        bool retryable,
+        int? retryAfterSeconds,
         string hint)
     {
         this.Error = error;
@@ -59,6 +67,7 @@ public sealed class StorageUnavailablePayload
         this.StorageAvailable = storageAvailable;
         this.StorageState = storageState;
         this.StorageInitSeconds = storageInitSeconds;
+        this.Retryable = retryable;
         this.RetryAfterSeconds = retryAfterSeconds;
         this.Hint = hint;
     }
@@ -84,8 +93,11 @@ public sealed class StorageUnavailablePayload
     /// <summary>初始化已耗时（秒）；读取失败时为 null.</summary>
     public double? StorageInitSeconds { get; }
 
-    /// <summary>建议重试间隔（秒），与响应头 <c>Retry-After</c> 同值.</summary>
-    public int RetryAfterSeconds { get; }
+    /// <summary>再等一会儿是否可能自己恢复；false 表示要人处理（改权限、腾空间、修路径）.</summary>
+    public bool Retryable { get; }
+
+    /// <summary>建议重试间隔（秒）；不可重试时为 null，响应头也不带 <c>Retry-After</c>.</summary>
+    public int? RetryAfterSeconds { get; }
 
     /// <summary>给排障者的一句说明.</summary>
     public string Hint { get; }
@@ -99,6 +111,9 @@ public sealed class StorageUnavailablePayload
     /// <param name="message">门控给出的说明文案.</param>
     /// <param name="traceId">追踪 id；空串表示取不到（字段仍存在，值为空串）.</param>
     /// <returns>正文.</returns>
+    /// <remarks>
+    /// 初始化会走完，所以这里恒为可重试 —— 与"读失败"不同，等下去确实会好。
+    /// </remarks>
     public static StorageUnavailablePayload ForInitializing(
         string state,
         double? initSeconds,
@@ -113,23 +128,35 @@ public sealed class StorageUnavailablePayload
             storageAvailable: false,
             storageState: state,
             storageInitSeconds: initSeconds,
+            retryable: true,
             retryAfterSeconds: retryAfterSeconds,
             hint: "读端点在存储初始化期间直接答 503，不再排队等初始化锁；/status、/health、/ready 随时可答。");
 
     /// <summary>
-    /// 初始化完成但读取失败的正文.
+    /// 初始化完成但读取失败的正文；可重试性由 <see cref="StorageFailureClassifier"/> 判定.
     /// </summary>
     /// <param name="traceId">追踪 id；空串表示取不到.</param>
+    /// <param name="exception">触发降级的异常；为 null 时按可重试处理（保守：宁可让调用方多试一次）.</param>
     /// <returns>正文.</returns>
-    public static StorageUnavailablePayload ForReadFailure(string? traceId)
-        => new(
-            error: StorageReadFailure.Note,
+    public static StorageUnavailablePayload ForReadFailure(string? traceId, Exception? exception = null)
+    {
+        var retryable = exception == null || StorageFailureClassifier.IsRetryable(exception);
+        var error = exception == null
+            ? StorageReadFailure.Note
+            : StorageFailureClassifier.Describe(exception);
+
+        return new(
+            error: error,
             level: "log",
             traceId: string.IsNullOrWhiteSpace(traceId) ? string.Empty : traceId.Trim(),
             storageReady: true,
             storageAvailable: false,
             storageState: UnreadableState,
             storageInitSeconds: null,
-            retryAfterSeconds: ReadFailureRetryAfterSeconds,
-            hint: "初始化已完成但读不动（权限/磁盘/后端超时）：过一会儿可能自己好，面板按 Retry-After 重试即可；持续失败请看 traceId 对应的日志。");
+            retryable: retryable,
+            retryAfterSeconds: retryable ? ReadFailureRetryAfterSeconds : (int?)null,
+            hint: retryable
+                ? "初始化已完成但读不动（后端超时/连接中断）：过一会儿可能自己好，面板按 Retry-After 重试即可；持续失败请看 traceId 对应的日志。"
+                : "初始化已完成但读不动（权限/路径/容量）：同一配置下重试不会恢复，请先处理存储本身（目录权限、磁盘空间、路径长度），再回来看；traceId 对应的日志里有原始异常。");
+    }
 }

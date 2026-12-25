@@ -11,17 +11,22 @@ namespace CrawlerFramework.CrawlerCore.Diagnostics;
 /// 而这里的真相是"数据源暂时读不到、过一会儿再来"，面板与调用方应该据此重试而不是报故障。
 /// </para>
 /// <para>
-/// 只认 I/O 与超时这一类：<see cref="ArgumentException"/>、<see cref="NullReferenceException"/>
-/// 这种是代码缺陷，仍然走 500，不能被降级掩盖。
+/// 第 78 项起本类不再自带白名单，判定统一交给 <see cref="StorageFailureClassifier"/> ——
+/// 之前这里只认 <see cref="System.IO.IOException"/> 一族，而写侧的 <c>StorageFailurePolicy</c>
+/// 是另一套结论，两边对"权限被拒"给出相反答案。现在两边同源。
 /// </para>
 /// </remarks>
 public static class StorageReadFailure
 {
-    /// <summary>降级时给调用方看的固定说明（不含路径、不含后端名）.</summary>
-    public const string Note = "存储读取失败（磁盘/权限/后端超时）：历史数据暂时不可用，稍后重试";
-
-    /// <summary>建议的重试间隔（秒），写进 <c>Retry-After</c>.</summary>
+    /// <summary>建议的重试间隔（秒），仅对可重试的瞬时故障写进 <c>Retry-After</c>.</summary>
+    /// <remarks>
+    /// 确定性故障（权限/路径/容量）不写 <c>Retry-After</c>：承诺"5 秒后再来"而实际永远好不了，
+    /// 就是把面板按在地上反复重试。
+    /// </remarks>
     public const int RetryAfterSeconds = 5;
+
+    /// <summary>给调用方看的固定说明（不含路径、不含后端名）.</summary>
+    public const string Note = "存储读取失败（磁盘/权限/后端超时）：历史数据暂时不可用，稍后重试";
 
     /// <summary>
     /// 这条异常是否属于"存储读不动".
@@ -29,17 +34,13 @@ public static class StorageReadFailure
     /// <param name="exception">读端点抛出的异常.</param>
     /// <returns>true 表示可以降级成 503 让调用方重试.</returns>
     public static bool IsReadFailure(Exception exception)
-    {
-        ArgumentNullException.ThrowIfNull(exception);
+        => StorageFailureClassifier.IsStorageFault(exception);
 
-        return exception switch
-        {
-            UnauthorizedAccessException => true,
-            DirectoryNotFoundException => true,
-            PathTooLongException => true,
-            IOException => true,
-            TimeoutException => true,
-            _ => false,
-        };
-    }
+    /// <summary>
+    /// 这条读故障是否值得重试；false 表示要人处理（改权限、腾空间、修路径）.
+    /// </summary>
+    /// <param name="exception">读端点抛出的异常.</param>
+    /// <returns>true 表示瞬时故障.</returns>
+    public static bool IsRetryable(Exception exception)
+        => StorageFailureClassifier.IsRetryable(exception);
 }

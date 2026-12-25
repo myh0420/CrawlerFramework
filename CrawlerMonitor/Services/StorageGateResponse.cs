@@ -88,13 +88,18 @@ public static class StorageGateResponse
             operation,
             traceId);
 
-        return Write(controller, StorageUnavailablePayload.ForReadFailure(traceId));
+        return Write(controller, StorageUnavailablePayload.ForReadFailure(traceId, exception));
     }
 
     private static IActionResult Write(ControllerBase controller, StorageUnavailablePayload payload)
     {
-        // 让"多久之后再来"变成协议层可机读的信息，而不是只写在正文里等人去解析
-        controller.Response.Headers.RetryAfter = payload.RetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+        // 让"多久之后再来"变成协议层可机读的信息，而不是只写在正文里等人去解析。
+        // 只在真能重试时写：确定性故障（权限/路径/容量）写 Retry-After 等于骗调用方反复来试。
+        if (payload.Retryable && payload.RetryAfterSeconds.HasValue)
+        {
+            controller.Response.Headers.RetryAfter =
+                payload.RetryAfterSeconds.Value.ToString(CultureInfo.InvariantCulture);
+        }
 
         return new ObjectResult(payload)
         {
