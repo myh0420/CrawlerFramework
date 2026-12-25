@@ -39,6 +39,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# 一律用绝对路径：pwsh 在 Linux 上对 "./.文件" 这种以点开头的相对路径，
+# Test-Path 说存在、Get-Item 却说找不到（GitHub Actions 上就是这样炸的）。
+# 后面所有存在性/大小判断改用 .NET IO API，绕开这层解析。
+$Root = (Resolve-Path -LiteralPath $Root).ProviderPath
+
 # 参与扫描的文本扩展名：只扫会被人读、也可能被人贴证据的文件
 $textExtensions = @(
     '.cs', '.csproj', '.sln', '.props', '.targets', '.json', '.jsonc',
@@ -67,9 +72,10 @@ $rules = [ordered]@{
 }
 
 # 当前脚本自己会命中（规则文本里就写着这些模式），明确跳过
+# 允许清单同理：它逐字写着 "C:\Users\..." 与 "API_KEY = ..." 这些样例
 $selfName = 'scan-local-identifiers.ps1'
 
-if (-not (Test-Path -LiteralPath (Join-Path $Root '.git'))) {
+if (-not [System.IO.Directory]::Exists([System.IO.Path]::Combine($Root, '.git'))) {
     Write-Error "不是 git 仓库根目录：$Root"
     exit 2
 }
@@ -80,7 +86,7 @@ if (-not $AllowlistPath) {
 
 # 解析允许清单：glob + 规则名（* 表示该文件全部规则放行）
 $allowlist = @()
-if (Test-Path -LiteralPath $AllowlistPath) {
+if ([System.IO.File]::Exists($AllowlistPath)) {
     foreach ($raw in [System.IO.File]::ReadAllLines($AllowlistPath)) {
         $line = $raw.Trim()
         if (-not $line -or $line.StartsWith('#')) { continue }
@@ -125,12 +131,15 @@ function Test-Allowlisted {
 }
 
 # 只扫已跟踪文件：未跟踪的临时产物不该影响判定
-$tracked = & git -C $Root ls-files 2>$null
+# core.quotePath=false：git 默认把非 ASCII 路径转义成八进制并加引号，
+# Windows 上看不出来，Linux 上 4 个中文名文件会因此全部「不存在」而被静默漏扫
+$tracked = & git -C $Root -c core.quotePath=false ls-files 2>$null
 if ($LASTEXITCODE -ne 0) {
     Write-Error "git ls-files 失败：$Root"
     exit 2
 }
 
+$allowlistLeaf = [System.IO.Path]::GetFileName($AllowlistPath)
 $findings = [System.Collections.Generic.List[object]]::new()
 $scanned = 0
 
@@ -143,13 +152,13 @@ foreach ($relative in $tracked) {
     $isText = $textExtensions -contains $extension -or $textFileNames -contains $leaf
     if (-not $isText) { continue }
     if ($leaf -eq $selfName) { continue }
+    if ($leaf -eq $allowlistLeaf) { continue }
 
-    $full = Join-Path $Root $relative
-    if (-not (Test-Path -LiteralPath $full)) { continue }
+    $full = [System.IO.Path]::Combine($Root, $relative)
+    if (-not [System.IO.File]::Exists($full)) { continue }
 
     # 单文件超过 2MB 的文本（压缩过的 JS、巨型清单）跳过：它们不是人写的证据
-    $info = Get-Item -LiteralPath $full
-    if ($info.Length -gt 2MB) { continue }
+    if ([System.IO.FileInfo]::new($full).Length -gt 2MB) { continue }
 
     $scanned++
     $lineNumber = 0
