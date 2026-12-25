@@ -227,7 +227,8 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                     robotsTxtParser: sp.GetService<RobotsTxtParser>(),
                     metrics: sp.GetService<ICrawlerMetrics>(),
                     pluginLoader: sp.GetService<IPluginLoader>(),
-                    failureLedger: sp.GetService<CrawlerFramework.CrawlerCore.Metrics.RunFailureLedger>());
+                    failureLedger: sp.GetService<CrawlerFramework.CrawlerCore.Metrics.RunFailureLedger>(),
+                    rateLimitWaits: sp.GetService<CrawlerFramework.CrawlerCore.Metrics.RateLimitWaitRegistry>());
             });
 
             return services;
@@ -273,6 +274,9 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
             // 运行期失败账本：终局失败（进死信）不落库，只能记在内存里，
             // /api/Monitor/errors/statistics 用它把"日志里有、数字里没有"的失败补上
             services.TryAddSingleton<CrawlerFramework.CrawlerCore.Metrics.RunFailureLedger>();
+
+            // 429 后的整域退避在调度器内部，面板看不到在等谁、还要等多久；这份登记把它变成可查状态
+            services.TryAddSingleton<CrawlerFramework.CrawlerCore.Metrics.RateLimitWaitRegistry>();
             services.TryAddSingleton<RobotsTxtParser>();
             
             // 默认仍是本地规则实现；启用 LLM 时由 AddLlmAIHelper 覆盖为装饰器实现

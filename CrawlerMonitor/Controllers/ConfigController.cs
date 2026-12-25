@@ -11,6 +11,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
     using CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration;
     using CrawlerFramework.CrawlerMonitor.Filters;
     using CrawlerFramework.CrawlerMonitor.Models;
+    using CrawlerFramework.CrawlerMonitor.Services;
     using Microsoft.AspNetCore.Mvc;
 
     // [ApiController]
@@ -143,7 +144,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             }
             catch (Exception ex)
             {
-                return this.StatusCode(500, new { success = false, error = SafeErrorText.Sanitize(ex.Message) });
+                return ErrorResponses.ServerError(this, ex, includeSuccess: true);
             }
         }
 
@@ -164,7 +165,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             }
             catch (Exception ex)
             {
-                return this.StatusCode(500, new { success = false, error = SafeErrorText.Sanitize(ex.Message) });
+                return ErrorResponses.ServerError(this, ex, includeSuccess: true);
             }
         }
 
@@ -217,7 +218,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             }
             catch (Exception ex)
             {
-                return this.StatusCode(500, new { success = false, error = SafeErrorText.Sanitize(ex.Message) });
+                return ErrorResponses.ServerError(this, ex, includeSuccess: true);
             }
         }
     }

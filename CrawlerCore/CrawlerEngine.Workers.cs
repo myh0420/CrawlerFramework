@@ -250,6 +250,14 @@ public partial class CrawlerEngine
                         request.Url,
                         $"HTTP {downloadResult.StatusCode} {downloadResult.ErrorMessage}".Trim(),
                         downloadResult.RetryAfterSeconds);
+
+                    // 429 单独记一条"在等这个域名冷却多久"：调度器内部退避对面板是黑箱，
+                    // 请求数不动时运维最想知道的就是"在等谁、还要等几秒"。
+                    // 反爬拦截（AntiBot）走的是同一条冷却，但语义不是限速，只记 429。
+                    if (downloadResult.StatusCode == 429)
+                    {
+                        this.rateLimitWaits?.Register(request.Url, downloadResult.RetryAfterSeconds);
+                    }
                 }
 
                 this.logger.LogWarning(

@@ -104,6 +104,11 @@ public class MonitorController : ControllerBase
     private readonly CrawlerFramework.CrawlerCore.Metrics.RunFailureLedger? failureLedger;
 
     /// <summary>
+    /// 限速冷却登记（未注册时为 null，此时 runtime 段不带 rateLimitedWaiting）
+    /// </summary>
+    private readonly CrawlerFramework.CrawlerCore.Metrics.RateLimitWaitRegistry? rateLimitWaitRegistry;
+
+    /// <summary>
     /// 当前生效的正文最小长度阈值（0 = 不判），只用于把"诊断为什么是空的"说清楚.
     /// </summary>
     private readonly int minContentLength;
@@ -144,6 +149,7 @@ public class MonitorController : ControllerBase
     /// <param name="proxyPoolRefresher">代理供应商续期器.</param>
     /// <param name="thinContentDiagnostics">薄正文按域名诊断.</param>
     /// <param name="failureLedger">运行期失败账本（未注册时为 null，此时 /errors/statistics 不带 runtime 段）.</param>
+    /// <param name="rateLimitWaitRegistry">限速冷却登记（未注册时为 null，此时 runtime 段不带 rateLimitedWaiting）.</param>
     public MonitorController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider,
         IMetadataStore metadataStore, CapabilityProbe capabilityProbe, ILogger<MonitorController> logger,
         IConfiguration? configuration = null, BlobGarbageCollector? blobGarbageCollector = null,
@@ -157,7 +163,8 @@ public class MonitorController : ControllerBase
         CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitDiagnostics? selectorDiagnostics = null,
         CrawlerFramework.CrawlerDownloader.Services.ProxyPoolRefresher? proxyPoolRefresher = null,
         ThinContentDiagnostics? thinContentDiagnostics = null,
-        CrawlerFramework.CrawlerCore.Metrics.RunFailureLedger? failureLedger = null)
+        CrawlerFramework.CrawlerCore.Metrics.RunFailureLedger? failureLedger = null,
+        CrawlerFramework.CrawlerCore.Metrics.RateLimitWaitRegistry? rateLimitWaitRegistry = null)
     {
         this.crawlerEngine = crawlerEngine ?? throw new ArgumentNullException(nameof(crawlerEngine), "爬虫引擎参数不能为空");
         this.storageProvider = storageProvider ?? throw new ArgumentNullException(nameof(storageProvider), "存储提供程序参数不能为空");
@@ -177,6 +184,7 @@ public class MonitorController : ControllerBase
         this.proxyPoolRefresher = proxyPoolRefresher;
         this.thinContentDiagnostics = thinContentDiagnostics;
         this.failureLedger = failureLedger;
+        this.rateLimitWaitRegistry = rateLimitWaitRegistry;
         this.minContentLength = ReadMinContentLength(configuration);
     }
 
@@ -260,8 +268,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to get crawler status");
-            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
+            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to get crawler status");
         }
     }
 
@@ -303,8 +310,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to get statistics");
-            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
+            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to get statistics");
         }
     }
 
@@ -351,8 +357,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to get URLs");
-            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
+            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to get URLs");
         }
     }
 
@@ -382,8 +387,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to get URL details for {Url}", url);
-            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
+            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to get URL details");
         }
     }
 
@@ -411,8 +415,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to probe capabilities");
-            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
+            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to probe capabilities");
         }
     }
 
@@ -458,8 +461,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to search captured API responses");
-            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
+            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to search captured API responses");
         }
     }
 
@@ -519,8 +521,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to rebuild API response index");
-            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
+            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to rebuild API response index");
         }
     }
 
@@ -606,8 +607,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to prune API response index");
-            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
+            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to prune API response index");
         }
     }
 
@@ -697,8 +697,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to clean up historical raw data");
-            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
+            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to clean up historical raw data");
         }
     }
 
@@ -999,8 +998,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to start crawler");
-            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
+            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to start crawler");
         }
     }
 
@@ -1019,8 +1017,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to stop crawler");
-            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
+            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to stop crawler");
         }
     }
 
@@ -1040,8 +1037,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to add seed URLs");
-            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
+            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to add seed URLs");
         }
     }
 
@@ -1066,8 +1062,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to delete URL {Url}", url);
-            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
+            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to delete URL");
         }
     }
 
@@ -1114,6 +1109,9 @@ public class MonitorController : ControllerBase
             // 两者口径不同（已落库记录 vs 本进程死信），混成一个数等于新的假数据。
             var runtimeCounts = this.failureLedger?.GetCounts();
             var deferredCounts = this.failureLedger?.GetDeferredCounts();
+            var deferredAge = this.failureLedger?.CountDeferredByAge() ?? (Live: 0, Stale: 0);
+            var rateLimitWaits = this.rateLimitWaitRegistry?.Snapshot();
+
             var runtime = runtimeCounts == null
                 ? null
                 : new
@@ -1134,8 +1132,24 @@ public class MonitorController : ControllerBase
                     DeferredTotal = this.failureLedger.DeferredTotal,
                     DeferredByType = deferredCounts,
                     DeferredRecent = this.failureLedger.GetDeferredRecent(10),
+
+                    // 重投是件有时限的事：超过 TTL 的样本不再算"当前在重投"，只留在累计里。
+                    // 没有这两个数，一条重投成功了的 URL 会永远挂在 deferredRecent 里假装还在等。
+                    DeferredTtlSeconds = (int)this.failureLedger.DeferredTtl.TotalSeconds,
+                    DeferredLive = deferredAge.Live,
+                    DeferredStale = deferredAge.Stale,
+
+                    // 队列只留最近 20 条，被挤掉的必须单独报，否则"最近 20 条"看起来像"总共 20 次"
+                    DeferredDropped = this.failureLedger.DeferredDroppedTotal,
+
+                    // 429 后的整域冷却：在等哪个域名、还要等几秒
+                    RateLimitedWaiting = rateLimitWaits,
+                    RateLimitedWaitingCount = rateLimitWaits?.Count ?? 0,
+
                     Note = "本进程本轮进了死信的终局失败（不落库，故不在上面的历史计数里）；"
-                        + "deferred 是已重投、尚未终局的那部分，它们既不算成功也不算失败",
+                        + "deferred 是已重投、尚未终局的那部分，它们既不算成功也不算失败；"
+                        + $"deferredLive/deferredStale 按 TTL（{this.failureLedger.DeferredTtl.TotalSeconds:0}s）切分，"
+                        + "rateLimitedWaiting 是还在冷却中的域名与剩余秒数",
                 };
 
             var errorStats = new
@@ -1162,8 +1176,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to get error statistics");
-            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
+            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to get error statistics");
         }
     }
 
@@ -1707,8 +1720,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to get error distribution");
-            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
+            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to get error distribution");
         }
     }
 
@@ -1757,8 +1769,7 @@ public class MonitorController : ControllerBase
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to get recent errors");
-            return this.StatusCode(500, new { error = SafeErrorText.Sanitize(ex.Message) });
+            return ErrorResponses.ServerError(this, this.logger, ex, "Failed to get recent errors");
         }
     }
 

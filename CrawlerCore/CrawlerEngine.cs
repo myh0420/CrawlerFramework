@@ -205,6 +205,9 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
     /// </summary>
     private readonly Metrics.RunFailureLedger? failureLedger;
 
+    /// <summary>限速冷却登记（哪个域名在等、还要等多久；未注册时为 null，不登记）.</summary>
+    private readonly Metrics.RateLimitWaitRegistry? rateLimitWaits;
+
     /// <summary>
     /// 插件加载器.
     /// </summary>
@@ -355,6 +358,7 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
     /// <param name="enableAutoStop">是否启用自动停止功能，当任务队列为空时自动停止（默认：true）.</param>
     /// <param name="autoStopTimeout">自动停止超时时间，当任务队列为空超过此时间时自动停止（默认：30秒）.</param>
     /// <param name="failureLedger">运行期失败账本（记进了死信的终局失败；未注册时为 null，不记账）.</param>
+    /// <param name="rateLimitWaits">限速冷却登记（429 后整域退避的可见化；未注册时为 null，不登记）.</param>
     public CrawlerEngine(
         IScheduler scheduler,
         IDownloader downloader,
@@ -370,7 +374,8 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
         IPluginLoader? pluginLoader = null,
         bool enableAutoStop = true,
         TimeSpan? autoStopTimeout = null,
-        Metrics.RunFailureLedger? failureLedger = null)
+        Metrics.RunFailureLedger? failureLedger = null,
+        Metrics.RateLimitWaitRegistry? rateLimitWaits = null)
     {
         this.scheduler = scheduler ?? throw new ArgumentNullException(nameof(scheduler), "任务调度器参数不能为空");
         this.downloader = downloader ?? throw new ArgumentNullException(nameof(downloader), "下载器参数不能为空");
@@ -385,6 +390,7 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
         this.metrics = metrics;
         this.pluginLoader = pluginLoader;
         this.failureLedger = failureLedger;
+        this.rateLimitWaits = rateLimitWaits;
         this.enableAutoStop = enableAutoStop;
         this.autoStopTimeout = autoStopTimeout ?? TimeSpan.FromSeconds(30);
     }

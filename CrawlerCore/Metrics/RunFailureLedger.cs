@@ -48,6 +48,14 @@ public sealed class RunFailureLedger
     /// <summary>最近"重投中"样本的保留条数.</summary>
     public const int MaxDeferredSamples = 20;
 
+    /// <summary>"重投中"样本的默认存活时间.</summary>
+    /// <remarks>
+    /// 重投是一次有时限的动作：调度器退避几十秒后就会重来。一条 URL 被重投、随后成功了，
+    /// 它留在 <c>deferredRecent</c> 里不会自己消失 —— 面板上就变成"这一页还在重投中"的假象。
+    /// 超过这个时长的样本不再进"当前重投中"的计数，只在"历史累计"里留下痕迹。
+    /// </remarks>
+    public static readonly TimeSpan DefaultDeferredTtl = TimeSpan.FromMinutes(10);
+
     private static readonly string[] KnownTypes = ErrorClassifier.AllTypes;
 
     private readonly ConcurrentDictionary<string, int> counts = new(StringComparer.OrdinalIgnoreCase);
@@ -56,7 +64,20 @@ public sealed class RunFailureLedger
     private readonly ConcurrentQueue<RunFailureSample> deferredRecent = new();
     private long total;
     private long deferredTotal;
+    private long deferredDropped;
     private DateTimeOffset sinceUtc = DateTimeOffset.UtcNow;
+
+    /// <summary>
+    /// 初始化 <see cref="RunFailureLedger"/> 类的新实例.
+    /// </summary>
+    /// <param name="deferredTtl">"重投中"样本的存活时间；为空时用 <see cref="DefaultDeferredTtl"/>.</param>
+    public RunFailureLedger(TimeSpan? deferredTtl = null)
+    {
+        this.DeferredTtl = deferredTtl ?? DefaultDeferredTtl;
+    }
+
+    /// <summary>Gets "重投中"样本的存活时间.</summary>
+    public TimeSpan DeferredTtl { get; }
 
     /// <summary>Gets 本进程（本轮）累计的终局失败总数.</summary>
     public long Total => Interlocked.Read(ref this.total);
@@ -67,6 +88,13 @@ public sealed class RunFailureLedger
     /// "处理数不动、失败数不动"的悬空条目。重投中的失败单独列出来，悬空就有了名字。
     /// </remarks>
     public long DeferredTotal => Interlocked.Read(ref this.deferredTotal);
+
+    /// <summary>Gets 因样本队列满而被丢弃的"重投中"样本条数.</summary>
+    /// <remarks>
+    /// 队列只留最近 20 条，多出来的会被挤掉。挤掉多少必须单独记 ——
+    /// 否则"最近重投中"只有 20 条，看起来就像总共只有 20 次重投。
+    /// </remarks>
+    public long DeferredDroppedTotal => Interlocked.Read(ref this.deferredDropped);
 
     /// <summary>Gets 计数起点（最近一次 <see cref="Reset"/> 的时间）.</summary>
     public DateTimeOffset SinceUtc => this.sinceUtc;
@@ -95,7 +123,8 @@ public sealed class RunFailureLedger
         });
         while (this.deferredRecent.Count > MaxDeferredSamples && this.deferredRecent.TryDequeue(out _))
         {
-            // 队列超上限：丢最旧的一条
+            // 队列超上限：丢最旧的一条，但把"被丢掉了"这件事记下来
+            Interlocked.Increment(ref this.deferredDropped);
         }
     }
 
@@ -150,12 +179,49 @@ public sealed class RunFailureLedger
         => new Dictionary<string, int>(this.deferredCounts, StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// 取最近"重投中"样本（新的在后）.
+    /// 取最近"重投中"样本（新的在后；只回存活时间内的）.
     /// </summary>
     /// <param name="take">最多取多少条.</param>
+    /// <param name="now">当前时间（测试用；为空取 UTC 现在）.</param>
     /// <returns>样本列表.</returns>
-    public IReadOnlyList<RunFailureSample> GetDeferredRecent(int take = 10)
-        => this.deferredRecent.Reverse().Take(Math.Max(0, take)).ToList();
+    public IReadOnlyList<RunFailureSample> GetDeferredRecent(int take = 10, DateTimeOffset? now = null)
+        => this.GetDeferredLive(now).Take(Math.Max(0, take)).ToList();
+
+    /// <summary>
+    /// 取仍然"算在重投中"的样本（未超过 <see cref="DeferredTtl"/> 的，新的在后）.
+    /// </summary>
+    /// <param name="now">当前时间（测试用；为空取 UTC 现在）.</param>
+    /// <returns>样本列表.</returns>
+    public IReadOnlyList<RunFailureSample> GetDeferredLive(DateTimeOffset? now = null)
+    {
+        var cutoff = (now ?? DateTimeOffset.UtcNow) - this.DeferredTtl;
+        return this.deferredRecent.Reverse().Where(s => s.AtUtc >= cutoff).ToList();
+    }
+
+    /// <summary>
+    /// 按存活时间把保留的样本分成"还在重投中"与"已超时"两组.
+    /// </summary>
+    /// <param name="now">当前时间（测试用；为空取 UTC 现在）.</param>
+    /// <returns>(live, stale)：live 为存活时间内的条数，stale 为已超时的条数.</returns>
+    public (int Live, int Stale) CountDeferredByAge(DateTimeOffset? now = null)
+    {
+        var cutoff = (now ?? DateTimeOffset.UtcNow) - this.DeferredTtl;
+        var live = 0;
+        var stale = 0;
+        foreach (var sample in this.deferredRecent)
+        {
+            if (sample.AtUtc >= cutoff)
+            {
+                live++;
+            }
+            else
+            {
+                stale++;
+            }
+        }
+
+        return (live, stale);
+    }
 
     /// <summary>清空计数（新的抓取轮次开始时调用）.</summary>
     public void Reset()
@@ -165,6 +231,7 @@ public sealed class RunFailureLedger
         this.recent.Clear();
         this.deferredCounts.Clear();
         Interlocked.Exchange(ref this.deferredTotal, 0);
+        Interlocked.Exchange(ref this.deferredDropped, 0);
         this.deferredRecent.Clear();
         this.sinceUtc = DateTimeOffset.UtcNow;
     }

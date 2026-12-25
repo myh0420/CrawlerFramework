@@ -43,6 +43,10 @@ public partial class CrawlerEngine
         // 跨轮累加会让面板上的数字永远比这一轮的实际失败多
         this.failureLedger?.Reset();
 
+        // 限速冷却登记同样按轮清零：上一轮的"还要等 N 秒"对新一轮毫无意义，
+        // 留着只会让面板显示一个根本不存在的等待
+        this.rateLimitWaits?.Reset();
+
         // 下载器手里是 DI 自建的那份配置（类型默认值），和这里的请求体不是同一个对象：
         // 不同步的话，请求体里 respectRobotsTxt=false 只关掉了引擎这层，下载器仍会去抓 robots.txt
         if (this.downloader is IRobotsPolicySink robotsSink)
