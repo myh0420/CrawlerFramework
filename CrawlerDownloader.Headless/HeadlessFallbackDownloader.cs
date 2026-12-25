@@ -456,6 +456,15 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IReque
         {
             // 保留原始状态码便于排障：渲染成功时以浏览器返回的状态码为准
             rendered.Url = request.Url;
+
+            // 浏览器自己会跟随跳转，渲染出来的就是"最终页面"，但它不知道直连那一轮解析出的落地地址。
+            // 不回填的话，凡是走 headless 兜底的页 FinalUrl 都是空 —— 解析层只好退回原始地址，
+            // 302 之后的相对链接又会错。直连那轮已经算出来了，直接继承；主下载没结果时退回请求地址。
+            if (string.IsNullOrEmpty(rendered.FinalUrl))
+            {
+                rendered.FinalUrl = HeadlessRenderPolicy.ResolveFinalUrl(httpResult?.FinalUrl, request.Url);
+            }
+
             return rendered;
         }
 

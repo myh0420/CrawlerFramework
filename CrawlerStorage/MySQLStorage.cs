@@ -256,8 +256,8 @@ using Microsoft.Extensions.Logging.Abstractions;
                 // 批量插入CrawlResults
                 var crawlResultsCommand = new MySqlCommand(
                     @"INSERT INTO CrawlResults 
-                      (Url, Content, RawData, ContentType, StatusCode, DownloadTimeMs, ProcessedAt, Depth, Referrer, Title, TextContent, ErrorMessage, IsSuccess, ContentFile, ContentSha256, ContentLength, IsTruncated)
-                      VALUES (@Url, @Content, @RawData, @ContentType, @StatusCode, @DownloadTimeMs, @ProcessedAt, @Depth, @Referrer, @Title, @TextContent, @ErrorMessage, @IsSuccess, @ContentFile, @ContentSha256, @ContentLength, @IsTruncated)
+                      (Url, Content, RawData, ContentType, StatusCode, DownloadTimeMs, ProcessedAt, Depth, Referrer, Title, TextContent, ErrorMessage, IsSuccess, ContentFile, ContentSha256, ContentLength, IsTruncated, FinalUrl)
+                      VALUES (@Url, @Content, @RawData, @ContentType, @StatusCode, @DownloadTimeMs, @ProcessedAt, @Depth, @Referrer, @Title, @TextContent, @ErrorMessage, @IsSuccess, @ContentFile, @ContentSha256, @ContentLength, @IsTruncated, @FinalUrl)
                       ON DUPLICATE KEY UPDATE
                       Content = VALUES(Content),
                       RawData = VALUES(RawData),
@@ -274,7 +274,8 @@ using Microsoft.Extensions.Logging.Abstractions;
                       ContentFile = VALUES(ContentFile),
                       ContentSha256 = VALUES(ContentSha256),
                       ContentLength = VALUES(ContentLength),
-                      IsTruncated = VALUES(IsTruncated)",
+                      IsTruncated = VALUES(IsTruncated),
+                      FinalUrl = VALUES(FinalUrl)",
                     this.connection,
                     transaction as MySqlTransaction);
 
@@ -354,6 +355,9 @@ using Microsoft.Extensions.Logging.Abstractions;
                     crawlResultsCommand.Parameters.AddWithValue("@ContentSha256", string.IsNullOrEmpty(result.DownloadResult.ContentSha256) ? DBNull.Value : result.DownloadResult.ContentSha256);
                     crawlResultsCommand.Parameters.AddWithValue("@ContentLength", result.DownloadResult.ContentLength);
                     crawlResultsCommand.Parameters.AddWithValue("@IsTruncated", result.DownloadResult.IsTruncated);
+
+                    // 列宽 2048：超长地址按列截断而不是让插入失败（与 Referrer 的处理一致）。
+                    crawlResultsCommand.Parameters.AddWithValue("@FinalUrl", Truncate(result.DownloadResult.FinalUrl, 2048) is { } finalUrl ? (object)finalUrl : DBNull.Value);
                     await crawlResultsCommand.ExecuteNonQueryAsync();
 
                     // 插入ExtractedData
@@ -1657,12 +1661,18 @@ using Microsoft.Extensions.Logging.Abstractions;
                 },
                 DownloadResult = new DownloadResult
                 {
+                    // 原来这里漏填 Url：读接口返回的 downloadResult.url 恒为空串，
+                    // 而它是 EffectiveUrl 的兜底来源，缺了就等于"没有基准"。
+                    Url = reader.GetString("Url"),
                     Content = reader.IsDBNull("Content") ? string.Empty : reader.GetString("Content"),
                     RawData = reader.IsDBNull("RawData") ? [] : (byte[])reader["RawData"],
                     ContentFile = reader.IsDBNull("ContentFile") ? string.Empty : reader.GetString("ContentFile"),
                     ContentSha256 = reader.IsDBNull("ContentSha256") ? string.Empty : reader.GetString("ContentSha256"),
                     ContentLength = reader.IsDBNull("ContentLength") ? 0 : reader.GetInt64("ContentLength"),
                     IsTruncated = !reader.IsDBNull("IsTruncated") && reader.GetBoolean("IsTruncated"),
+
+                    // 补列前写入的历史行这一列为 NULL，按空串处理（消费方走 EffectiveUrl 退回 Url）。
+                    FinalUrl = reader.IsDBNull("FinalUrl") ? string.Empty : reader.GetString("FinalUrl"),
                     ContentType = reader.IsDBNull("ContentType") ? string.Empty : reader.GetString("ContentType"),
                     StatusCode = reader.IsDBNull("StatusCode") ? 0 : reader.GetInt32("StatusCode"),
                     DownloadTimeMs = reader.IsDBNull("DownloadTimeMs") ? 0 : reader.GetInt64("DownloadTimeMs"),
@@ -1708,7 +1718,8 @@ using Microsoft.Extensions.Logging.Abstractions;
                     ContentFile VARCHAR(1024),
                     ContentSha256 VARCHAR(64),
                     ContentLength BIGINT DEFAULT 0,
-                    IsTruncated BOOLEAN DEFAULT FALSE
+                    IsTruncated BOOLEAN DEFAULT FALSE,
+                    FinalUrl VARCHAR(2048) NULL
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
 
                 // CrawlStates 表 - 存储爬虫状态
@@ -1832,6 +1843,11 @@ using Microsoft.Extensions.Logging.Abstractions;
                 ("ContentSha256", "ALTER TABLE CrawlResults ADD COLUMN ContentSha256 VARCHAR(64) NULL"),
                 ("ContentLength", "ALTER TABLE CrawlResults ADD COLUMN ContentLength BIGINT NOT NULL DEFAULT 0"),
                 ("IsTruncated", "ALTER TABLE CrawlResults ADD COLUMN IsTruncated BOOLEAN NOT NULL DEFAULT FALSE"),
+
+                // 旧库补这一列后，历史行 FinalUrl 为 NULL —— 读侧按空串处理，
+                // 消费方走 EffectiveUrl（空则退回 Url），行为与补列前一致。
+                // VARCHAR(2048)：与 Referrer 同宽，足够放下常见跳转链的最终地址。
+                ("FinalUrl", "ALTER TABLE CrawlResults ADD COLUMN FinalUrl VARCHAR(2048) NULL"),
             };
 
             foreach (var (name, ddl) in additions)

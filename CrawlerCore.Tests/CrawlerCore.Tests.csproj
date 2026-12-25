@@ -15,6 +15,9 @@
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
     <PackageReference Include="Moq" Version="4.20.70" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="9.0.10" />
+
+    <!-- 与 CrawlerStorage 同版本：旧库补列这类用例需要手工建"补列之前"的表结构 -->
+    <PackageReference Include="System.Data.SQLite" Version="2.0.2" />
   </ItemGroup>
 
   <ItemGroup>

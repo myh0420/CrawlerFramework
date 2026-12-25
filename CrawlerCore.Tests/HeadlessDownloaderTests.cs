@@ -16,6 +16,36 @@ public class HeadlessRenderPolicyTests
     }
 
     [Fact]
+    public void ResolveFinalUrl_RendersAfterRedirect_UsesHttpFinalUrl()
+    {
+        // 直连那轮跟随 302 后落在 /b/，渲染成功时这条落地地址要继承下来：
+        // 否则 FinalUrl 为空，解析层退回 /a，/b/ 下的相对链接就会拼错前缀
+        var finalUrl = HeadlessRenderPolicy.ResolveFinalUrl("http://127.0.0.1/b/", "http://127.0.0.1/a");
+
+        Assert.Equal("http://127.0.0.1/b/", finalUrl);
+    }
+
+    [Fact]
+    public void ResolveFinalUrl_NoRedirect_KeepsRequestUrl()
+    {
+        // 直连没有跳转时 FinalUrl 与请求地址相同，继承结果不变
+        var finalUrl = HeadlessRenderPolicy.ResolveFinalUrl("http://127.0.0.1/a", "http://127.0.0.1/a");
+
+        Assert.Equal("http://127.0.0.1/a", finalUrl);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void ResolveFinalUrl_NoHttpResult_FallsBackToRequestUrl(string? httpFinalUrl)
+    {
+        // 主下载没拿到结果（直接起浏览器）时，请求地址是唯一已知的地址
+        var finalUrl = HeadlessRenderPolicy.ResolveFinalUrl(httpFinalUrl, "http://127.0.0.1/a");
+
+        Assert.Equal("http://127.0.0.1/a", finalUrl);
+    }
+
+    [Fact]
     public void ShouldRender_FailedResult_ReturnsTrue()
     {
         var result = new DownloadResult { IsSuccess = false, Content = string.Empty };

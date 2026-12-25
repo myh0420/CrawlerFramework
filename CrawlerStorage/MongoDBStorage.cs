@@ -723,9 +723,20 @@ using Microsoft.Extensions.Logging.Abstractions;
                 });
             }
 
-            if (!BsonClassMap.IsClassMapRegistered(typeof(CrawlState)))
+            // EffectiveUrl 是由 FinalUrl/Url 算出来的只读属性。AutoMap 会把可读属性一并映射，
+            // 于是每条文档里都会多一个 effectiveUrl 字段（纯冗余），读回时又没有 setter。
+            // 在它自己的类映射里排除掉，比让实体项目去依赖 MongoDB.Bson 干净。
+            if (!BsonClassMap.IsClassMapRegistered(typeof(DownloadResult)))
             {
-                BsonClassMap.RegisterClassMap<CrawlState>(cm =>
+                BsonClassMap.RegisterClassMap<DownloadResult>(cm =>
+                {
+                    cm.AutoMap();
+                    cm.UnmapMember(d => d.EffectiveUrl);
+                });
+            }
+
+            if (!BsonClassMap.IsClassMapRegistered(typeof(CrawlState)))
+            {                BsonClassMap.RegisterClassMap<CrawlState>(cm =>
                 {
                     cm.AutoMap();
                     cm.MapIdMember(cs => cs.JobId);

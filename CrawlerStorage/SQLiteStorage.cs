@@ -134,8 +134,8 @@ using Microsoft.Extensions.Logging.Abstractions;
                 // 批量插入CrawlResults
                 var crawlResultsCommand = new SQLiteCommand(
                     @"INSERT OR REPLACE INTO CrawlResults 
-                      (Url, Content, RawData, ContentType, StatusCode, DownloadTimeMs, ProcessedAt, Depth, Referrer, Title, TextContent, ErrorMessage, IsSuccess, ContentFile, ContentSha256, ContentLength, IsTruncated)
-                      VALUES (@Url, @Content, @RawData, @ContentType, @StatusCode, @DownloadTimeMs, @ProcessedAt, @Depth, @Referrer, @Title, @TextContent, @ErrorMessage, @IsSuccess, @ContentFile, @ContentSha256, @ContentLength, @IsTruncated)",
+                      (Url, Content, RawData, ContentType, StatusCode, DownloadTimeMs, ProcessedAt, Depth, Referrer, Title, TextContent, ErrorMessage, IsSuccess, ContentFile, ContentSha256, ContentLength, IsTruncated, FinalUrl)
+                      VALUES (@Url, @Content, @RawData, @ContentType, @StatusCode, @DownloadTimeMs, @ProcessedAt, @Depth, @Referrer, @Title, @TextContent, @ErrorMessage, @IsSuccess, @ContentFile, @ContentSha256, @ContentLength, @IsTruncated, @FinalUrl)",
                     this.connection,
                     transaction);
 
@@ -186,6 +186,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                 crawlResultsCommand.Parameters.Add("@ContentSha256", DbType.String);
                 crawlResultsCommand.Parameters.Add("@ContentLength", DbType.Int64);
                 crawlResultsCommand.Parameters.Add("@IsTruncated", DbType.Int32);
+                crawlResultsCommand.Parameters.Add("@FinalUrl", DbType.String);
 
                 extractedDataCommand.Parameters.Add("@Url", DbType.String);
                 extractedDataCommand.Parameters.Add("@Key", DbType.String);
@@ -262,6 +263,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                     crawlResultsParams["@ContentSha256"].Value = string.IsNullOrEmpty(result.DownloadResult.ContentSha256) ? DBNull.Value : result.DownloadResult.ContentSha256;
                     crawlResultsParams["@ContentLength"].Value = result.DownloadResult.ContentLength;
                     crawlResultsParams["@IsTruncated"].Value = result.DownloadResult.IsTruncated ? 1 : 0;
+                    crawlResultsParams["@FinalUrl"].Value = string.IsNullOrEmpty(result.DownloadResult.FinalUrl) ? DBNull.Value : result.DownloadResult.FinalUrl;
                     await crawlResultsCommand.ExecuteNonQueryAsync();
 
                     // 插入ExtractedData
@@ -1262,10 +1264,16 @@ using Microsoft.Extensions.Logging.Abstractions;
         /// 异步关闭存储.
         /// </summary>
         /// <returns>任务.</returns>
+        /// <remarks>
+        /// 这里不释放连接：引擎每停一轮爬取都会调用一次，而监控端（/health、/status、
+        /// 历史查询、后台维护任务）用的是同一个实例。释放掉之后长驻进程就再也读不到历史
+        /// （实测 /statistics 报 "Cannot access a disposed object"、/status 长期停在
+        /// storageState=Unreadable，只能重启进程）。连接随实例走，由容器在进程退出时
+        /// 通过 Dispose 释放。
+        /// </remarks>
         public Task ShutdownAsync()
         {
-            this.Dispose();
-            this.logger.LogInformation("SQLite storage shutdown");
+            this.logger.LogInformation("SQLite storage shutdown (connection retained for live readers)");
             return Task.CompletedTask;
         }
 
@@ -1349,7 +1357,8 @@ using Microsoft.Extensions.Logging.Abstractions;
                     ContentFile TEXT,
                     ContentSha256 TEXT,
                     ContentLength INTEGER DEFAULT 0,
-                    IsTruncated INTEGER DEFAULT 0
+                    IsTruncated INTEGER DEFAULT 0,
+                    FinalUrl TEXT
                 )",
 
                 // CrawlStates 表 - 存储爬虫状态
@@ -1581,6 +1590,10 @@ using Microsoft.Extensions.Logging.Abstractions;
                 ("ContentSha256", "ALTER TABLE CrawlResults ADD COLUMN ContentSha256 TEXT"),
                 ("ContentLength", "ALTER TABLE CrawlResults ADD COLUMN ContentLength INTEGER DEFAULT 0"),
                 ("IsTruncated", "ALTER TABLE CrawlResults ADD COLUMN IsTruncated INTEGER DEFAULT 0"),
+
+                // 旧库补这一列后，历史行的 FinalUrl 是 NULL —— 读侧按空串处理，
+                // 消费方走 EffectiveUrl（空则退回 Url），行为与补列前一致。
+                ("FinalUrl", "ALTER TABLE CrawlResults ADD COLUMN FinalUrl TEXT"),
             };
 
             foreach (var (name, ddl) in additions)
@@ -1777,6 +1790,10 @@ using Microsoft.Extensions.Logging.Abstractions;
                         ContentSha256 = reader["ContentSha256"]?.ToString() ?? string.Empty,
                         ContentLength = reader["ContentLength"] == DBNull.Value ? 0 : Convert.ToInt64(reader["ContentLength"]),
                         IsTruncated = reader["IsTruncated"] != DBNull.Value && Convert.ToInt32(reader["IsTruncated"]) == 1,
+
+                        // 补列前写入的历史行这一列为 NULL，按空串处理，
+                        // 消费方走 EffectiveUrl（空则退回 Url），与补列前行为一致。
+                        FinalUrl = reader["FinalUrl"]?.ToString() ?? string.Empty,
                         ContentType = reader["ContentType"]?.ToString() ?? string.Empty,
                         StatusCode = Convert.ToInt32(reader["StatusCode"]),
                         DownloadTimeMs = Convert.ToInt64(reader["DownloadTimeMs"]),

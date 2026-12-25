@@ -163,6 +163,20 @@ public static class HeadlessRenderPolicy
     }
 
     /// <summary>
+    /// 决定渲染结果该记哪个"最终落地地址"。
+    /// </summary>
+    /// <param name="httpFinalUrl">直连那一轮解析出的最终地址（可能是空）。</param>
+    /// <param name="requestUrl">发起请求时的地址。</param>
+    /// <returns>最终落地地址。</returns>
+    /// <remarks>
+    /// 浏览器自己会跟随跳转，渲染出来的就是"最终页面"，但它只知道渲染这一跳的地址，
+    /// 不知道直连那轮解析出的落地地址。不继承的话，凡是走 headless 兜底的页面
+    /// FinalUrl 都是空，解析层只好退回原始地址，302 之后的相对链接就会拼错前缀。
+    /// </remarks>
+    public static string ResolveFinalUrl(string? httpFinalUrl, string requestUrl)
+        => httpFinalUrl is { Length: > 0 } ? httpFinalUrl : requestUrl;
+
+    /// <summary>
     /// 判断文本是否命中任一标记（忽略大小写）。
     /// </summary>
     /// <param name="content">待检查文本。</param>
