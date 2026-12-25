@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 880 个测试
+    ├── CrawlerCore.Tests                     # 899 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -1053,3 +1053,16 @@ CrawlerMonitor
    - 踩坑: `dotnet test` 只重建 CrawlerCore 自己的 bin，**不会**把新 `CrawlerCore.dll` 拷进 `CrawlerMonitor\bin`；改完核心库必须 `dotnet build CrawlerFramework.sln` 再起 Monitor，否则 E2E 测的是旧二进制（本轮因此拿到一组"is denied 被吃掉"的废数据）
    - 边界: 正则不保证覆盖所有自造路径形态；响应无 `traceId`；错误文本未分级；`/statistics` / `/urls` 存储坏时仍 500（只是不再泄露路径）
    - 计数: 单测 871 → 880（+9：盘符/UNC/Unix 路径、URL 不误伤、多行压平、超长截断、空输入、From 保留类型名、真实 IO 异常）
+
+- 功能点 75: 错误响应 traceId + 分级、deferred 生命周期、429「限速等待中」
+   - 问题: 500 响应只有 `{ error }`，"用户报错→日志里找不到是哪条"；I/O/数据库类消息抹了路径仍带内部结构；`deferredTotal` 是累计量，跑完一轮后长期挂着"欠账"；`rateLimited` 是累计量，分不清"在守 Retry-After"还是"卡死"
+   - 改动1: 新增 `CrawlerCore/Diagnostics/ErrorTextPolicy.cs` —— `ErrorExposure{User,Log}`、`Classify` 按异常类型分档（ArgumentException 家族/InvalidOperation/NotSupported/Format → User，其余 → Log，默认 Log 即 fail-closed）、`Describe` 在 Log 档只回 `服务端内部错误，详情见服务端日志（traceId: …）`
+   - 改动2: 新增 `CrawlerMonitor/Services/ErrorResponses.cs` —— traceId 取 `Activity.Current.TraceId`（退回 `HttpContext.TraceIdentifier`），同一变量同时写 `LogError`（`{Operation} failed (traceId: {TraceId}, exposure: {Exposure})`）与响应体 `{ error, level, traceId }`；`MonitorController` 16 处、`ConfigController` 3 处、`ExportController` 2 处 catch 全部收敛
+   - 改动3: `RunFailureLedger` 加 `DefaultDeferredTtl=10min`、`DeferredTtl`、`DeferredDroppedTotal`、`GetDeferredLive`、`CountDeferredByAge`；累计 `deferredTotal` 语义不变
+   - 改动4: 新增 `CrawlerCore/Metrics/RateLimitWaitRegistry.cs` —— 只在 `StatusCode==429` 时 `Register(url, RetryAfterSeconds)`，`Snapshot` 过滤到期、按剩余秒数降序、`RemainingSeconds` 实时算；AntiBot 冷却刻意不登记（时长由 `MaxCooldownSeconds` 定，混入会让"剩余秒数"失真）
+   - 改动5: `runtime` 段新增 `deferredTtlSeconds` / `deferredLive` / `deferredStale` / `deferredDropped` / `rateLimitedWaiting` / `rateLimitedWaitingCount`，`Note` 扩写说明
+   - 关键取舍: 分级按异常类型不按文案（类型稳定、文案易漂）；`UntrustedReferenceSetException` 继承 `InvalidOperationException`，单独写 arm 会 CS8510，已在注释标注由前一 arm 覆盖
+   - 实测（假站 `/rate` → 429 + `Retry-After: 5`，seed 1 条，观测 8s）: 修前 runtime keys 17 个、`deferredTotal=1` / `{"RateLimited":1}` / `rateLimited=0` / 站点 2 条；修后 keys 23 个、`deferredLive=1` / `deferredStale=0` / `deferredTtlSeconds=600` / `deferredDropped=0` / `rateLimitedWaitingCount=1`（`127.0.0.1:8993`，`retryAfterSeconds:5`，3s 后 `remainingSeconds:2.1`）、站点 4 条（`/robots.txt`×2 + `/rate`×2）
+   - 实测（deny-write ACL，`/statistics`）: 修前 `500 {"error":"Access to the path '<path> is denied."}`；修后 `500 {"error":"服务端内部错误，详情见服务端日志（traceId: f8af…）","level":"log","traceId":"f8af…"}`，日志搜 `f8af49d0` 命中 1 条；`/status` 仍 200 且 `storageAvailable=false`（第 74 项降级未被破坏）
+   - 边界: `level:"user"` 无 E2E 样本（控制器里没有可被外部请求触发的参数类抛出点，只有 6 条单测）；`deferredDropped` 单 seed 未构造溢出；分级只看异常类型、没有端点级定级；429 仍可重试未判死信；AntiBot 冷却无可见位；`EnforceDestructiveConfirmation` 的 500 不进新入口（不是异常分支）
+   - 计数: 单测 880 → 899（+19：ErrorTextPolicy 6 + DeferredLifecycle 4 + RateLimitWaitRegistry 7 + RateLimitWaitEngine 2）

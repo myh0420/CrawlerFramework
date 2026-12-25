@@ -2146,6 +2146,67 @@ A 组修后严格 `1s × 2^n`，日志打「本轮退避：基数 1s、乘数 2�
 
 **E2E 注意**：`dotnet test` 不会把新的 `CrawlerCore.dll` 拷进 `CrawlerMonitor\bin`，改完核心库必须 `dotnet build CrawlerFramework.sln` 再起 Monitor，否则测的是旧二进制。
 
+
+### 7.33 错误响应 traceId + 分级、deferred 生命周期、429「限速等待中」
+
+7.32 把本机路径从错误响应里抹掉了，但抹完还是"一句话"：调用方报"报错了"，运维在日志里按时间戳猜是哪一条；I/O 类消息抹掉路径后仍可能带出目录层级、表名片段。另外两个数字一直缺口径——`deferredTotal` 是累计量，跑完一轮后长期挂在某个数上，看着像"还欠着 N 个"；`rateLimited` 也是累计量，压测时看到一个非零值分不清"在守 Retry-After"还是"卡死了"。
+
+**500 响应现在长这样**（三个控制器 21 处 `catch` 统一收敛到 `ErrorResponses.ServerError`）：
+
+```json
+{
+  "error": "服务端内部错误，详情见服务端日志（traceId: f8af49d06a14bc294e5e8f1bb63b4a7e）",
+  "level": "log",
+  "traceId": "f8af49d06a14bc294e5e8f1bb63b4a7e"
+}
+```
+
+- `level = "user"`：参数/状态类异常（`ArgumentException` 家族、`InvalidOperationException`、`NotSupportedException`、`FormatException`），`error` 是脱敏后的原文，调用方能照着改请求。
+- `level = "log"`：其余一律（I/O、权限、超时、数据库、空引用），`error` 换成固定文案，原文只进服务端日志。
+- 分级按**异常类型**判定，不按文案关键词；`switch` 的默认分支落 `log`，新异常类型默认不回原文。
+- `traceId` 取 `Activity.Current.TraceId`（与请求日志同口径），没有 Activity 时退回 `HttpContext.TraceIdentifier`。日志模板同步带上它：`{Operation} failed (traceId: {TraceId}, exposure: {Exposure})`，所以在面板上看到 id 就能在日志里搜到同一条。
+- `ConfigController` / `ExportController` 原有的 `success` 字段照旧返回（`success: false` 在最前）。
+
+**`/api/Monitor/errors/statistics` 的 `runtime` 段新增 6 个字段**：
+
+| 字段 | 含义 |
+| --- | --- |
+| `deferredTtlSeconds` | TTL 口径，默认 600 秒（`RunFailureLedger.DefaultDeferredTtl`） |
+| `deferredLive` | TTL 内、仍在重投窗口里的条数 |
+| `deferredStale` | 超过 TTL、视为沉寂的条数 |
+| `deferredDropped` | 因内部只留 20 条样本而被挤掉的累计条数 |
+| `rateLimitedWaiting` | 冷却中的域名列表，按剩余秒数降序 |
+| `rateLimitedWaitingCount` | 上表条数 |
+
+`rateLimitedWaiting` 单条形如：
+
+```json
+{
+  "domain": "127.0.0.1:8993",
+  "url": "http://127.0.0.1:8993/rate",
+  "retryAfterSeconds": 5,
+  "waitSeconds": 5,
+  "untilUtc": "2026-12-25T11:20:36.1415301+08:00",
+  "remainingSeconds": 2.1
+}
+```
+
+`remainingSeconds` 是实时算的（`untilUtc - now`），不是把 `Retry-After` 原样回显。只有 429 会登记；AntiBot 触发的同段冷却不登记，因为它的时长由 `MaxCooldownSeconds` 决定、与 `Retry-After` 无关，混进同一个列表会让"剩余秒数"失去含义。
+
+**`deferredTotal` 的语义没变**：它仍然是"本轮确实发生过多少次推迟重投"，TTL 不会把它抹掉；`deferredLive` / `deferredStale` 回答的是另一个问题"现在还有多少在重投中"。看板判"还欠不欠活"请看 `deferredLive`。
+
+实测（假站 `/rate` 返回 `429 + Retry-After: 5`，seed 一个 URL，观测 8s）：
+
+| 观测项 | 修前 | 修后 |
+| --- | --- | --- |
+| `runtime` 段 keys | 17 个，无 `deferredTtlSeconds` / `deferredLive` / `deferredStale` / `deferredDropped` / `rateLimitedWaiting` / `rateLimitedWaitingCount` | 23 个，上述 6 个齐全 |
+| `deferredTotal` / `deferredByType` | 1 / `{"RateLimited":1}` | 1 / `{"RateLimited":1}` |
+| `deferredLive` / `deferredStale` / `deferredDropped` | — | 1 / 0 / 0 |
+| `rateLimitedWaitingCount` | — | 1（`127.0.0.1:8993`，`retryAfterSeconds:5`，`remainingSeconds:2.1`） |
+| deny-write 下 `/statistics` | `500 {"error":"Access to the path '<path> is denied."}` | `500 {"error":"服务端内部错误，详情见服务端日志（traceId: f8af…）","level":"log","traceId":"f8af…"}` |
+
+已知留白：`level:"user"` 没有 E2E 样本（控制器里没有可被外部请求触发的参数类抛出点），只有 6 条单测覆盖；`deferredDropped` 只在 21 条以上不同 URL 的 429 才会非零，本轮单 seed 只确认了字段存在。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
