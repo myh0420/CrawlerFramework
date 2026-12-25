@@ -126,15 +126,18 @@ jobs:
           $setup = Get-ChildItem deploy/installer/output -Filter *.exe | Select-Object -First 1
           if (-not $setup) { throw 'output 里没有安装包' }
 
-          # 输出同时落盘：失败时把它塞进 ::error:: 注解，公开仓库上不用登录也能读到原因
-          & ./Tools/smoke-test-installer.ps1 -InstallerPath $setup.FullName -StartupTimeoutSeconds 240 *>&1 |
+          # 必须用子进程跑：脚本里的 exit 会把这个 step 的 pwsh 整个结束掉，
+          # 那样后面的 ::error:: 注解根本没机会执行（上一轮就是这么丢掉日志的）
+          pwsh -NoProfile -File ./Tools/smoke-test-installer.ps1 `
+            -InstallerPath $setup.FullName -StartupTimeoutSeconds 240 *>&1 |
             Tee-Object -FilePath smoke.log
           $code = $LASTEXITCODE
 
           if ($code -ne 0) {
-            $tail = (Get-Content smoke.log -Tail 40) -join '%0A'
+            # 输出同时落盘并塞进注解：公开仓库上不用登录也能读到失败原因
+            $tail = (Get-Content smoke.log -Tail 60) -join '%0A'
             Write-Host "::error::冒烟测试失败（退出码 $code）%0A$tail"
-            throw "冒烟测试退出码 $code"
+            exit 1
           }
 
       - name: Upload build artifact

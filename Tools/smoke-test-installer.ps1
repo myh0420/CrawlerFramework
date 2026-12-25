@@ -216,6 +216,15 @@ try {
         $app.WaitForExit(15000) | Out-Null
     }
 
+    # 壳可能已经把后端拉起来了：端口不清干净，浏览器模式一定起不来，降级就变成假降级
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 500
+    }
+
+    Get-Process -Name 'CrawlerMonitor' -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill() }
+    Start-Sleep -Seconds 2
+
     Write-Host '    降级：改用浏览器模式验后端与端口；桌面窗口这一段本轮未通过'
     $useShell = $false
     $script:shellFailedHere = $true
