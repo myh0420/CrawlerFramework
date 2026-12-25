@@ -2320,6 +2320,38 @@ Retry-After: 5
 
 单测 **916 → 921**（+5：503 正文的两种工厂、空 traceId、level、常量同源）。**初始化阶段的 503 没有 E2E**：文件存储初始化是毫秒级，本机造不出「初始化中」窗口，该形态只有 2 条单测覆盖。
 
+### 7.36 读写两侧的存储故障判定合并、503 增 `retryable`、错误统计页不再显示假 0
+
+**问题**：同一个"存储坏掉"的现场，项目里有两套判定表，结论相反。
+
+| 异常 | 写侧 `StorageFailurePolicy` | 读侧 `StorageReadFailure` |
+| --- | --- | --- |
+| 权限被拒 / 目录不存在 / 路径过长 | 永久失败，重试无用 | 503 + `Retry-After: 5`，文案"稍后重试" |
+| `DbException`（MySQL/Mongo 断连） | 可重试 | 不在白名单 → **500** |
+
+权限问题永远不会自己好，读侧却让面板每 5 秒重试一次；数据库断连答 500，把排障方向指向"代码有 bug"。另外 `/errors/statistics` 用 `catch (Exception)` 兜住一切异常、统一说成"磁盘/权限类故障稍后重试"，连空引用这种代码缺陷也被伪装成磁盘问题；面板 `ErrorStats` 页则直接 `await .json()` 把 503 正文当统计数读，全部渲染成 `0`——**存储坏了却显示"零错误"**。
+
+**改动**：
+
+1. **一张表**：新增 `CrawlerCore\Diagnostics\StorageFailureClassifier`，三档 —— `Transient`（I/O、超时、`DbException`）、`Deterministic`（权限、路径、磁盘满）、`Defect`（代码缺陷）。`StorageReadFailure.IsReadFailure` 与 `StorageFailurePolicy.IsRetryable` 都改为委托它；写侧对未知异常仍按可重投兜底，行为零变化。
+2. **503 增 `retryable`**：正文从 9 键到 10 键；`RetryAfterSeconds` 改可空；`Retry-After` 头**只在可重试时**写。确定性故障不再承诺"5 秒后再来"。
+3. **`/errors/statistics` 降级收准**：`catch (Exception)` → `catch (Exception ex) when (StorageReadFailure.IsReadFailure(ex))`，其余冒泡成 500；降级时复用 503 的同一个工厂，200 响应新增 `storageState`、`storageRetryAfterSeconds`。
+4. **面板不显示假 0**：`ErrorStats` 页三个 `fetch` 各自判 `response.ok`，降级时数字区显示 `—` 并给出可区分的提示（可重试=橙+倒计时，不可重试=红+"请先处理存储本身"）；首页 `showStorageHint` 同步区分这两种情况。
+
+**实测（目录 `icacls /deny mayuh:(OI)(CI)(RX)` 拒读，先启动再拒读）**：
+
+| 请求 | 修前 `b108c22` | 修后 |
+| --- | --- | --- |
+| `/api/Monitor/errors/distribution` | `503` + `Retry-After: 5`，`retryAfterSeconds:5`，hint"过一会儿可能自己好" | `503` + **无 `Retry-After`**，`retryable:false`，`retryAfterSeconds:null`，"同一配置下重试不会恢复，需要人工处理" |
+| `/api/Monitor/errors/statistics` | `200`，`historyAvailable:false`，"磁盘/权限类故障…" | `200`，`historyAvailable:false`，"需要人工处理后再试" + `storageState:"Unreadable"` + `storageRetryAfterSeconds:null` |
+| `/statistics`、`/urls` | `200`（读内存索引，不碰磁盘） | `200` |
+
+可写存储回归：四端点全 `200`，`storageState:null`、`storageRetryAfterSeconds:null`（新增键存在但为 null，不是缺键）。
+
+**单测**：新增 `StorageFailureClassifierTests`（18 例），`StorageUnavailablePayloadTests` 5 → 9 例；全量 **921 → 943**，`已通过! - 失败: 0`。
+
+**边界**：`Transient` 分支与"非 I/O 异常冒泡成 500"两条**没有真机样本**（文件存储对单文件读失败已容错，能抛到顶层的只有整目录不可访问 = 确定性故障；`DbException` 需真实数据库）。前端提示的真实渲染未在浏览器里点过，证据是 HTML 内逻辑串可检出 + 后端响应形态。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。

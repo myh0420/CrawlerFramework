@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 921 个测试
+    ├── CrawlerCore.Tests                     # 943 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -1091,3 +1091,17 @@ CrawlerMonitor
    - 实测（可写存储回归）: 四端点全 200（export 返回 2 字节 `[]`）；`POST /control/start ["notaurl"]` 仍 400 `{"level":"user"}`
    - 边界: 初始化阶段 503 无真机样本（文件存储毫秒级初始化，造不出窗口，只有 2 条单测）；`/export` 的 IO 失败分支未构造；`/errors/statistics` 仍是 200 + `historyAvailable:false` 的部分降级口径；"逐字一致"仅就本轮 4 次响应
    - 计数: 单测 916 → 921（+5：两工厂、空 traceId、level、常量同源）
+
+- 功能点 78: 读写两侧存储故障判定合并成一张表、503 增 `retryable`、部分降级不显示假 0
+   - 问题: 同一现场两套表结论相反 —— 权限被拒写侧判"永久失败"、读侧答 503 + `Retry-After: 5` 承诺"稍后重试"；`DbException`（MySQL/Mongo 断连）写侧可重试、读侧不在白名单直接 500；`/errors/statistics` 的 `catch (Exception)` 把空引用也说成"磁盘/权限类故障"；面板 `ErrorStats` 直接 `await .json()` 把 503 正文当统计数读，全部渲染成 0
+   - 改动1: 新增 `CrawlerCore/Diagnostics/StorageFailureClassifier.cs` —— 三档 `Transient`（IOException/TimeoutException/DbException）/ `Deterministic`（权限、目录不存在、路径过长、NotSupported、磁盘满 HResult 0x80070070）/ `Defect`（其余），提供 `Classify` / `IsStorageFault` / `IsRetryable` / `Describe`
+   - 改动2: `StorageReadFailure.IsReadFailure` = `Classify != Defect`（新增认 DbException）、`StorageFailurePolicy.IsRetryable` = `Classify != Deterministic`（与原 switch 完全等价，写侧零行为变化）
+   - 改动3: `StorageUnavailablePayload` 9 键 → 10 键（加 `retryable`），`RetryAfterSeconds` 改 `int?`；`StorageGateResponse.Write` 只在 `retryable` 时写 `Retry-After` 头
+   - 改动4: `MonitorController.GetErrorStatistics` 的 `catch (Exception)` → `catch when (StorageReadFailure.IsReadFailure(ex))`，复用 `ForReadFailure` 工厂；200 响应新增 `storageState`、`storageRetryAfterSeconds`
+   - 改动5: `ErrorStats.cshtml` 三个 fetch 判 `response.ok`，降级时数字区显示 `—` + `showDegradedNotice`（可重试=橙+倒计时，不可重试=红+"请先处理存储本身"）；`index.cshtml` 的 `showStorageHint` 增 `Unreadable && retryable === false` 分支
+   - 关键取舍: 正文键恒定（机读契约稳定）与 `Retry-After` 头按语义（HTTP 不撒谎）分两层；写侧保留"未知异常可重投、别丢页"，读侧相反（Defect 必须 500），两边只在"确定性故障"上强制一致；`/errors/statistics` 保留 200 部分降级（改 503 会丢运行期账本）
+   - 实测（拒读 `icacls /deny mayuh:(OI)(CI)(RX)`，先启动再拒读 —— 构造时 `CreateDirectory` 会直接抛，启动即崩）：`/errors/distribution` 修前 `503` + `Retry-After: 5` + `retryAfterSeconds:5` + "过一会儿可能自己好" → 修后 `503` + 无 `Retry-After` + `retryable:false` + `retryAfterSeconds:null` + "需要人工处理"；`/errors/statistics` 修前 `200` + "磁盘/权限类故障…稍后重试" → 修后 `200` + "需要人工处理" + `storageState:"Unreadable"` + `storageRetryAfterSeconds:null`；`/statistics`、`/urls` 两轮均 200（读内存索引）
+   - 实测（可写回归，端口 8993）：四端点全 200，`storageState:null`、`storageRetryAfterSeconds:null`（键存在但为 null）
+   - 实测（前端送达）：`GET /Home/ErrorStats`、`GET /` 均 200，HTML 内可检出 `degradedNotice`、`showDegradedNotice`、`historyAvailable === false`、`state === 'Unreadable' && body?.retryable === false`
+   - 边界: `Transient` 分支 503 无真机样本（存储层对单文件读失败已 LogWarning 吞掉，顶层只可能抛整目录不可访问=确定性）；`DbException` 分支需真实数据库；"非 I/O 异常冒泡成 500"同样无法在文件存储下构造；前端提示真实渲染未在浏览器点过
+   - 计数: 单测 921 → 943（+22：StorageFailureClassifierTests 18、StorageUnavailablePayloadTests 5→9）
