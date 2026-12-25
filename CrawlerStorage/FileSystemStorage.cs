@@ -212,6 +212,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
         // 文件名的 host 段是 example_com 形式；索引里存的是原始 URL，这里按同样规则匹配
         var needle = domain.Replace('*', ' ').Replace('?', ' ').Trim();
         var results = new List<CrawlResult>();
+        var failures = new List<Exception>();
         var slice = this.urlIndex.Values
             .Where(s => !string.IsNullOrEmpty(s.Url) && s.Url.Contains(needle, StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(s => s.ProcessedAt ?? s.DiscoveredAt)
@@ -220,11 +221,31 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
 
         foreach (var state in slice)
         {
-            var result = await this.ReadResultByUrlAsync(state.Url).ConfigureAwait(false);
+            var (result, error) = await this.TryReadResultByUrlAsync(state.Url).ConfigureAwait(false);
             if (result != null)
             {
                 results.Add(result);
             }
+            else if (error != null)
+            {
+                failures.Add(error);
+            }
+        }
+
+        // 与最近列表同一口径：一条都读不到是故障（抛给上层），部分读不到返回部分并留痕
+        if (failures.Count > 0 && results.Count == 0)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
+        }
+
+        if (failures.Count > 0)
+        {
+            this.logger.LogWarning(
+                "Domain query {Domain}: 索引命中 {Hit} 条，实得 {Returned} 条 —— {Missing} 条内容文件读不动",
+                needle,
+                slice.Count,
+                results.Count,
+                failures.Count);
         }
 
         return results;
@@ -257,13 +278,34 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
             .ToList();
 
         var results = new List<CrawlResult>(slice.Count);
+        var failures = new List<Exception>();
         foreach (var state in slice)
         {
-            var result = await this.ReadResultByUrlAsync(state.Url).ConfigureAwait(false);
+            var (result, error) = await this.TryReadResultByUrlAsync(state.Url).ConfigureAwait(false);
             if (result != null)
             {
                 results.Add(result);
             }
+            else if (error != null)
+            {
+                failures.Add(error);
+            }
+        }
+
+        // 一条都读不到 ≠ 没有数据：这是存储故障，抛给上层答 503。
+        // 否则 /urls 会给出"total:1、urls:[]"这种自相矛盾的响应 —— 索引说有，列表说没有。
+        if (failures.Count > 0 && results.Count == 0)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
+        }
+
+        if (failures.Count > 0)
+        {
+            // 部分读不到：不整页失败（否则少数坏文件会让整页不可用），但必须留下痕迹
+            this.logger.LogWarning(
+                "Recent query: 取到 {Returned} 条，另有 {Failed} 条内容读不动（索引在、内容缺）",
+                results.Count,
+                failures.Count);
         }
 
         return results;
@@ -715,10 +757,15 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
             }
 
             var statesDirectory = Path.Combine(this.metadataDirectory, "url_states");
-            if (Directory.Exists(statesDirectory))
-            {
-                var stateFiles = Directory.GetFiles(statesDirectory, "*.json");
 
+            // 不能用 Directory.Exists 当守卫：目录被拒读时它也返回 false，
+            // 于是"读不到"被当成"真的没有数据"，索引停在空、随后又被标记成已构建 ——
+            // 结果是面板显示 0 条，改好权限也不恢复（第 79 项）。
+            // 这里直接列举，只把 DirectoryNotFoundException（真的还没建目录）当成空集合，
+            // 其余的 UnauthorizedAccessException / IOException 一律抛给调用方去降级成 503。
+            var stateFiles = GetFilesOrEmpty(statesDirectory, "*.json");
+            if (stateFiles.Length > 0)
+            {
                 // 小文件逐个 await 会被 open/close 的延迟拖住：限并发后 2000 条从 ~1.5s 降到几百毫秒
                 await Parallel.ForEachAsync(
                     stateFiles,
@@ -745,9 +792,14 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
             }
 
             // 历史版本只写过内容文件：索引为空但目录里有数据时，做一次性重建
-            if (this.urlIndex.IsEmpty && Directory.Exists(this.contentDirectory))
+            // 与上面同理：目录不存在才是空，不可读必须抛出来（否则索引会停在空并被标记已构建）
+            var contentFiles = this.urlIndex.IsEmpty
+                ? GetFilesOrEmpty(this.contentDirectory, "*.json", SearchOption.AllDirectories)
+                : Array.Empty<string>();
+
+            if (contentFiles.Length > 0)
             {
-                foreach (var file in Directory.EnumerateFiles(this.contentDirectory, "*.json", SearchOption.AllDirectories))
+                foreach (var file in contentFiles)
                 {
                     try
                     {
@@ -788,26 +840,75 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
     }
 
     /// <summary>
+    /// 列举目录下的文件；目录不存在按"空集合"处理，其余失败（权限、I/O）照实抛出.
+    /// </summary>
+    /// <param name="directory">目录路径.</param>
+    /// <param name="pattern">文件名模式.</param>
+    /// <param name="option">是否递归.</param>
+    /// <returns>文件路径数组；目录不存在时为空数组.</returns>
+    /// <remarks>
+    /// 存在的意义：<see cref="Directory.Exists"/> 在"目录不存在"和"目录不可访问"两种情况下都返回 false，
+    /// 用它做守卫会把"读不到"静默降级成"没有数据"、再把空索引标记成已构建，面板于是一直显示 0 条。
+    /// 这里只把前者当空，后者抛给上层去答 503。
+    /// </remarks>
+    private static string[] GetFilesOrEmpty(string directory, string pattern, SearchOption option = SearchOption.TopDirectoryOnly)
+    {
+        try
+        {
+            return Directory.GetFiles(directory, pattern, option);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            // 首次运行、或还没写过任何记录：目录确实不存在，这是正常的"没有"
+            return Array.Empty<string>();
+        }
+    }
+
+    /// <summary>
     /// 按 URL 读取一条完整结果；文件缺失时返回 null（索引可能比磁盘新）.
     /// </summary>
     /// <param name="url">目标 URL.</param>
     /// <returns>爬取结果.</returns>
     private async Task<CrawlResult?> ReadResultByUrlAsync(string url)
     {
+        var (result, error) = await this.TryReadResultByUrlAsync(url).ConfigureAwait(false);
+        if (error != null)
+        {
+            this.logger.LogWarning(error, "Failed to read content for {Url}", url);
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// 按 URL 读取一条完整结果，把"真的没有"和"读不动"区分开.
+    /// </summary>
+    /// <param name="url">目标 URL.</param>
+    /// <returns>结果与异常：<c>(null, null)</c> 表示文件确实不存在，<c>(null, ex)</c> 表示读取失败.</returns>
+    /// <remarks>
+    /// <para>
+    /// 第 79 项：不能用 <see cref="File.Exists"/> 当守卫 —— 目录被拒读时它也返回 false，
+    /// 于是"读不动"被当成"真的没有"，调用方跳过这一条，响应就变成"索引里有 N 条、列表里 0 条"。
+    /// 这里直接读文件，只把 <see cref="FileNotFoundException"/> / <see cref="DirectoryNotFoundException"/>
+    /// （索引比磁盘新、内容被清理）当成"没有"，其余失败交给调用方决定整体降级还是部分返回。
+    /// </para>
+    /// </remarks>
+    private async Task<(CrawlResult? Result, Exception? Error)> TryReadResultByUrlAsync(string url)
+    {
         try
         {
             var path = this.GetContentFilePath(url);
-            if (!File.Exists(path))
-            {
-                return null;
-            }
-
-            return this.DeserializeCrawlResult(await File.ReadAllTextAsync(path).ConfigureAwait(false));
+            var text = await File.ReadAllTextAsync(path).ConfigureAwait(false);
+            return (this.DeserializeCrawlResult(text), null);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            // 索引里有、磁盘上没有：不是故障，只是索引比磁盘新
+            return (null, null);
         }
         catch (Exception ex)
         {
-            this.logger.LogWarning(ex, "Failed to read content for {Url}", url);
-            return null;
+            return (null, ex);
         }
     }
 

@@ -406,6 +406,71 @@ public sealed class FileSystemStorageTests : IAsyncLifetime
         Assert.Equal(string.Empty, state.ETag);
     }
 
+    [Fact]
+    public async Task GetTotalCount_ThrowsWhenIndexDirectoryUnreadable()
+    {
+        // 第 79 项：url_states 不可访问时不能把"读不到"当成"0 条"。
+        // 用"同名文件占位"造一个必然失败、且与平台权限无关的读故障：
+        // Directory.GetFiles 对"路径是文件"抛 IOException，而修复前 Directory.Exists 会返回 false，
+        // 直接跳过并把空索引标记成已构建 —— 面板于是永远显示 0。
+        var statesDir = Path.Combine(this.root, "metadata", "url_states");
+        Directory.Delete(statesDir, recursive: true);
+        await File.WriteAllTextAsync(statesDir, "not a directory");
+
+        await Assert.ThrowsAnyAsync<IOException>(() => this.storage.GetTotalCountAsync());
+    }
+
+    [Fact]
+    public async Task GetTotalCount_ReturnsZeroWhenIndexDirectoryMissing()
+    {
+        // 反向：目录真的不存在（首次运行）要当成"没有数据"，不能抛
+        var statesDir = Path.Combine(this.root, "metadata", "url_states");
+        Directory.Delete(statesDir, recursive: true);
+        Directory.Delete(Path.Combine(this.root, "content"), recursive: true);
+
+        Assert.Equal(0, await this.storage.GetTotalCountAsync());
+    }
+
+    [Fact]
+    public async Task GetRecent_ThrowsWhenAllContentUnreadable()
+    {
+        // 第 79 项：索引里有、内容一条都读不到时必须抛（上层答 503），
+        // 不能返回空列表 —— 那会让 /urls 出现 "total:1、urls:[]" 的自相矛盾。
+        // 用"同名目录占位"造读取失败：File.ReadAllTextAsync 对目录路径抛
+        // UnauthorizedAccessException/IOException，且与平台权限设置无关。
+        await this.storage.SaveAsync(BuildResult("https://example.com/x"));
+        var contentFile = GetSingleContentFile();
+        File.Delete(contentFile);
+        Directory.CreateDirectory(contentFile);
+
+        await Assert.ThrowsAnyAsync<Exception>(() => this.storage.GetRecentAsync(0, 10));
+    }
+
+    [Fact]
+    public async Task GetRecent_ReturnsRemainingWhenOnlySomeContentUnreadable()
+    {
+        // 反向：部分读不到不能整页失败（少数坏文件不该让整页不可用），要返回能读的那部分
+        await this.storage.SaveAsync(BuildResult("https://example.com/a"));
+        await this.storage.SaveAsync(BuildResult("https://example.com/b"));
+
+        var contents = Directory.GetFiles(Path.Combine(this.root, "content"), "*.json", SearchOption.AllDirectories);
+        Assert.Equal(2, contents.Length);
+
+        File.Delete(contents[0]);
+        Directory.CreateDirectory(contents[0]);
+
+        var recent = await this.storage.GetRecentAsync(0, 10);
+
+        Assert.Single(recent);
+    }
+
+    private string GetSingleContentFile()
+    {
+        var files = Directory.GetFiles(Path.Combine(this.root, "content"), "*.json", SearchOption.AllDirectories);
+        Assert.Single(files);
+        return files[0];
+    }
+
     private List<string> FindTempFiles()
     {
         if (!Directory.Exists(this.root))

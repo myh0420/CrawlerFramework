@@ -210,6 +210,7 @@ public class MonitorController : ControllerBase
             // 内存口径（运行状态/去重/维护任务/代理池）照常返回。
             long? totalProcessed = null;
             var storageAvailable = false;
+            var storageUnreadable = false;
             string? storageNote = null;
 
             if (storageReady)
@@ -223,6 +224,7 @@ public class MonitorController : ControllerBase
                 {
                     // 完整异常进日志（含路径，本地排障需要），响应里只给固定说明
                     this.logger.LogError(countEx, "Failed to read stored url count for status endpoint");
+                    storageUnreadable = true;
                     storageNote = "存储读取失败：历史计数不可用，内存口径（运行状态/去重/维护/代理）仍然有效；详情见服务端日志";
                 }
             }
@@ -240,7 +242,10 @@ public class MonitorController : ControllerBase
                 // 与 StorageReady 分开：Ready 说的是"初始化完了"，Available 说的是"现在读得动"
                 StorageAvailable = storageAvailable,
                 StorageNote = storageNote,
-                StorageState = startup?.Phase.ToString(),
+
+                // 第 79 项：读不动时这个字段也报 Unreadable，与 503 响应体的 storageState 同一套取值
+                // （此前只回 gate 阶段，出现过 storageState:"Ready" + storageAvailable:false 并列自相矛盾）
+                StorageState = storageUnreadable ? "Unreadable" : startup?.Phase.ToString(),
                 StorageInitSeconds = startup?.ElapsedSeconds,
                 MemoryUsage = GC.GetTotalMemory(false) / 1024 / 1024,
                 ThreadCount = Process.GetCurrentProcess().Threads.Count,
@@ -290,14 +295,36 @@ public class MonitorController : ControllerBase
                 return notReady;
             }
 
+            // totalUrls 只读内存索引，recentUrls 要读内容文件 —— 后者读不动不该拖垮前者。
+            // 第 79 项之前这里整体 503 或整体 200：前者丢掉真实的总数，后者给出
+            // "totalUrls:1 + recentUrls:[]" 却不说明为什么。现在分开给：
+            // 总数照实返回，最近列表读不到就标 recentUrlsAvailable:false。
+            var total = await this.storageProvider.GetTotalCountAsync();
+
+            IEnumerable<CrawlResult> recentUrls;
+            var recentUrlsAvailable = true;
+            try
+            {
+                // 以前 domain 为空就返回空数组；默认给最近 10 条，别再让首页拿不到东西
+                recentUrls = domain != null
+                    ? await this.storageProvider.GetByDomainAsync(domain, 10)
+                    : await this.storageProvider.GetRecentAsync(0, 10);
+            }
+            catch (Exception ex) when (StorageReadFailure.IsReadFailure(ex))
+            {
+                recentUrlsAvailable = false;
+                recentUrls = Array.Empty<CrawlResult>();
+                this.logger.LogWarning(
+                    ex,
+                    "Statistics: 最近列表读不动，仅返回总数（total={Total}）；recentUrlsAvailable=false",
+                    total);
+            }
+
             var stats = new
             {
-                TotalUrls = await this.storageProvider.GetTotalCountAsync(),
-
-                // 以前 domain 为空就返回空数组；默认给最近 10 条，别再让首页拿不到东西
-                RecentUrls = domain != null
-                    ? await this.storageProvider.GetByDomainAsync(domain, 10)
-                    : await this.storageProvider.GetRecentAsync(0, 10),
+                TotalUrls = total,
+                RecentUrls = recentUrls,
+                RecentUrlsAvailable = recentUrlsAvailable,
                 Memory = new
                 {
                     Used = GC.GetTotalMemory(false) / 1024 / 1024,
@@ -471,6 +498,11 @@ public class MonitorController : ControllerBase
                 total = items.Count,
                 items,
             });
+        }
+        catch (Exception ex) when (StorageReadFailure.IsReadFailure(ex))
+        {
+            // 第 79 项补齐：本端点是最后一个漏网的读存储端点，权限/磁盘故障时原本答 500
+            return StorageGateResponse.FromReadFailure(this, this.logger, ex, "Failed to search captured API responses");
         }
         catch (Exception ex)
         {
