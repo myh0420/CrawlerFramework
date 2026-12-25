@@ -7,3 +7,26 @@ crawler_data/
 *.dgml
 *.csproj.user
 .vs/
+
+# 本机覆盖配置：可能带真实密钥、连接串、内网地址，公开仓库一律不进
+appsettings.local.json
+appsettings.*.local.json
+*.local.json
+.env
+.env.*
+!.env.example
+
+# 运行时数据库与日志（含抓取结果与访问记录）
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+crawler.db
+logs/
+*.log
+TestResults/
+
+# 抓取产物与本地数据
+crawler_data/
+data/

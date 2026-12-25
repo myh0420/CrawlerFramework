@@ -4,6 +4,7 @@
 
 namespace CrawlerFramework.CrawlerMonitor.Services;
 
+using CrawlerFramework.CrawlerCore.Services;
 using CrawlerFramework.CrawlerDownloader.Services;
 using CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection;
 using Microsoft.Extensions.Configuration;
@@ -37,6 +38,16 @@ public sealed class ProxyHealthHostedService : BackgroundService
     /// 巡检关闭时的兜底等待：不忙等，但也别让循环退出（配置可能在运行期被改开）.
     /// </summary>
     private static readonly TimeSpan DisabledPollInterval = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// 等待下一轮期间重读配置的粒度.
+    /// </summary>
+    /// <remarks>
+    /// 原来这里是 <c>Task.Delay(interval)</c> 一觉睡到底：把 <c>testIntervalMinutes</c> 从 30 改成 1，
+    /// 仍要等满 30 分钟才用上新值 —— 配置热重载生效了，观察到的却是"改了没用"。
+    /// 按 30 秒切片重读，最坏延迟 30 秒，代价是一次内存里的 JSON 读。
+    /// </remarks>
+    private static readonly TimeSpan ConfigWatchSlice = TimeSpan.FromSeconds(30);
 
     private readonly ProxyManager proxyManager;
     private readonly ProxyHealthMonitor healthMonitor;
@@ -103,14 +114,43 @@ public sealed class ProxyHealthHostedService : BackgroundService
                 delay = DisabledPollInterval;
             }
 
-            try
-            {
-                await Task.Delay(delay, stoppingToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
+            if (!await this.WaitForNextRoundAsync(delay, stoppingToken).ConfigureAwait(false))
             {
                 break;
             }
         }
+    }
+
+    /// <summary>
+    /// 等下一轮，期间盯着巡检计划有没有被改.
+    /// </summary>
+    /// <param name="delay">本轮应等待的时长（来自当前配置的巡检周期）.</param>
+    /// <param name="stoppingToken">停止令牌.</param>
+    /// <returns>应继续循环为 <c>true</c>；收到停止信号为 <c>false</c>.</returns>
+    private Task<bool> WaitForNextRoundAsync(TimeSpan delay, CancellationToken stoppingToken)
+    {
+        var watched = this.ReadSchedule();
+        return ConfigWatchDelay.WaitAsync(
+            delay,
+            watched,
+            this.ReadSchedule,
+            ConfigWatchSlice,
+            stoppingToken,
+            (old, current) => this.logger.LogInformation(
+                "代理巡检计划已变更（enabled {OldEnabled}→{NewEnabled}，间隔 {OldMinutes}→{NewMinutes} 分钟），不等满旧周期，立即重新排程",
+                old.Enabled,
+                current.Enabled,
+                old.Minutes,
+                current.Minutes));
+    }
+
+    /// <summary>
+    /// 读当前巡检开关与周期（只看 appsettings，请求体不影响这里）.
+    /// </summary>
+    /// <returns>开关与分钟数.</returns>
+    private (bool Enabled, int Minutes) ReadSchedule()
+    {
+        var options = ProxyOptionsBinder.Read(this.configuration.GetSection(ConfigSectionPath));
+        return (options?.Enabled ?? false, options?.TestIntervalMinutes ?? 0);
     }
 }

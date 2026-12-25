@@ -205,7 +205,8 @@ public partial class CrawlerEngine
             if (proxySettings is { ProxyTestIntervalMinutes: > 0 and not 30 })
             {
                 this.logger.LogInformation(
-                    "proxySettings.proxyTestIntervalMinutes={Minutes} 本轮不生效：代理巡检间隔只从 appsettings 的 crawlerConfig:Proxy:testIntervalMinutes 读取",
+                    "proxySettings.proxyTestIntervalMinutes={Minutes} 本轮不生效：代理巡检间隔只从 appsettings 的 crawlerConfig:Proxy:testIntervalMinutes 读取。"
+                    + "该值改在 appsettings 里可热生效，最迟 30 秒后按新周期排程（不必重启进程）",
                     proxySettings.ProxyTestIntervalMinutes);
             }
         }

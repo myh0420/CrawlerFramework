@@ -4,6 +4,7 @@
 
 namespace CrawlerFramework.CrawlerMonitor.Services;
 
+using System.IO;
 using CrawlerFramework.CrawlerCore;
 using CrawlerFramework.CrawlerCore.Configuration;
 using CrawlerFramework.CrawlerCore.Exceptions;
@@ -69,12 +70,69 @@ public sealed class BlobGcHostedService : BackgroundService
     }
 
     /// <summary>
+    /// blobs 目录与旧默认根分居时提示一次迁移.
+    /// </summary>
+    /// <remarks>
+    /// 分居本身不是运行期故障：写入与回收用的是同一个 <see cref="ContentBlobStore"/> 实例，
+    /// 块也照常读写。但它破坏「数据目录自包含」—— 只备份数据目录会漏掉全部原始字节，
+    /// 记录里的 <c>ContentFile</c> 在还原后变成悬空引用。这时候最该做的是让人知道，而不是静默。
+    /// 只提示、不搬文件：块可能有几十 GB，自动移动失败会留下半套数据，比不搬更糟。
+    /// </remarks>
+    private void WarnIfSplitFromDefaultRoot()
+    {
+        string legacy;
+        string current;
+        try
+        {
+            legacy = Path.GetFullPath(ContentBlobStore.DefaultRootDirectory);
+            current = Path.GetFullPath(this.blobStore.RootDirectory);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return;
+        }
+
+        if (string.Equals(current, legacy, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(legacy))
+        {
+            return;
+        }
+
+        int count;
+        try
+        {
+            count = Directory.EnumerateFiles(legacy, "*", SearchOption.AllDirectories).Count();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
+
+        if (count == 0)
+        {
+            // 默认根是空的：这只是一次从没在旧路径上跑过的部署，没有历史块要迁
+            return;
+        }
+
+        this.logger.LogWarning(
+            "内容块目录与数据目录分居：当前写 {Current}，但旧默认根 {Legacy} 里还有 {Count} 个历史块。"
+            + "这些块由旧路径写入，新路径下读不到 —— 备份数据目录会漏掉它们，记录的 ContentFile 在还原后会变成悬空引用。"
+            + "若要保留历史内容，把 {Legacy} 下的文件迁移到 {Current}；若要继续用旧目录，显式配置 crawlerConfig:Storage:blobDirectory 指回去",
+            current,
+            legacy,
+            count,
+            legacy,
+            current);
+    }
+
+    /// <summary>
     /// 后台循环.
     /// </summary>
     /// <param name="stoppingToken">停止令牌.</param>
     /// <returns>任务.</returns>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        this.WarnIfSplitFromDefaultRoot();
+
         var options = this.ReadOptions();
         if (!options.Enabled)
         {
@@ -97,7 +155,6 @@ public sealed class BlobGcHostedService : BackgroundService
             MaintenanceStatusRegistry.BlobGc,
             enabled: true,
             note: MaintenanceNotes.Describe(options, DateTimeOffset.UtcNow));
-
         this.logger.LogInformation(
             "内容块自动回收已启用：间隔 {Hours}h，首轮延迟 {Delay}min，dryRun={DryRun}，blobs 目录：{Dir}",
             options.IntervalHours,

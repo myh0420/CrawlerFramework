@@ -276,9 +276,15 @@ internal class Program
             // 大模型抽取：crawlerConfig:AI 里 enabled=true 时才接管 IAIHelper，否则仍是本地规则
             services.AddLlmAIHelper(configuration);
 
-            // 内容块仓库：下载器落盘与定时回收必须用同一个目录，否则 GC 扫的是另一个空目录
-            var blobDirectory = storage["blobDirectory"];
-            services.AddSingleton(new ContentBlobStore(string.IsNullOrWhiteSpace(blobDirectory) ? null : blobDirectory));
+            // 内容块仓库：下载器落盘与定时回收必须用同一个目录，否则 GC 扫的是另一个空目录。
+            // 目录本身由 BlobDirectoryResolver 决定：显式 blobDirectory 优先，其次跟随显式配置的
+            // fileSystemPath（否则 content 在数据盘、blobs 在 %LOCALAPPDATA%，备份漏一整块），
+            // 两者都没配才用默认根。
+            var blobDirectory = BlobDirectoryResolver.Resolve(
+                storage["blobDirectory"],
+                fileSystemPath,
+                storageType);
+            services.AddSingleton(new ContentBlobStore(blobDirectory));
 
             // 定时回收（默认关闭，见 crawlerConfig:Storage:BlobGc）
             services.AddSingleton(sp => new BlobGarbageCollector(

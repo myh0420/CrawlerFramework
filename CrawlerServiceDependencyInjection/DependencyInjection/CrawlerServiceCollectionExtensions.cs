@@ -610,6 +610,12 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                     };
                 }
 
+                // 内容块仓库必须和 BlobGarbageCollector 用同一个实例：以前这里不传，下载器就自己
+                // new 一个默认根的 ContentBlobStore()，与容器里那份只是"碰巧"同路径（都取默认根）。
+                // 一旦宿主显式指定了 blobs 目录，两边立刻分家 —— 下载器写 A、GC 扫 B，且扫描为空时
+                // 会认为所有块都是孤儿。
+                var blobStore = provider.GetService<CrawlerFramework.CrawlerEntity.Storage.ContentBlobStore>();
+
                 var downloader = new AdvancedDownloader(
                     logger: logger,
                     config: config,
@@ -623,7 +629,8 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                     robotsTxtParser: robotsTxtParser,
                     metrics: metrics,
                     dataExporter: dataExporter,
-                    httpClientManagerFactory: httpClientManagerFactory);
+                    httpClientManagerFactory: httpClientManagerFactory,
+                    blobStore: blobStore);
 
                 // 体积上限与 RawData 策略：配置缺失时不覆盖库内默认值
                 var downloadsSection = provider.GetService<IConfiguration>()
