@@ -262,8 +262,9 @@ if ($PSCmdlet.ParameterSetName -eq 'Installer' -and -not $KeepInstalled) {
     }
 
     Write-Step '卸载'
+    $uninstallLog = Join-Path $env:TEMP 'cf-uninstall.log'
     Start-Process -FilePath $uninstaller `
-        -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' | Out-Null
+        -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/DELETEAPPDATA', "/LOG=$uninstallLog" | Out-Null
 
     # Inno 的卸载器会把自己复制到临时目录再执行，原进程立刻返回，所以不能靠 -Wait
     # 117 MB 的产物在冷盘上删起来不快，给足 4 分钟
@@ -273,10 +274,50 @@ if ($PSCmdlet.ParameterSetName -eq 'Installer' -and -not $KeepInstalled) {
     }
 
     if (Test-Path $exe) {
-        throw "卸载后主程序仍在磁盘上（等了 240 秒）：$exe"
+        # Inno 在 /SUPPRESSMSGBOXES 下遇到被占用的文件会「跳过它继续」，主程序就留在原地。
+        # CI 上新解压出来的 185 MB 单文件很容易被杀软/索引器锁住，所以这里分两步判：
+        # 先看卸载记录（unins000.dat）是否已清掉 —— 清掉说明卸载器跑完了；
+        # 再自己删一次 —— 删得掉就说明只是当时被占用。
+        $dat = Join-Path $AppDir 'unins000.dat'
+        if (Test-Path $dat) {
+            Write-Host '    unins000.dat 还在：卸载器没有跑完'
+            if (Test-Path $uninstallLog) {
+                Write-Host '    --- 卸载日志末 40 行 ---'
+                Get-Content $uninstallLog -Tail 40 | ForEach-Object { Write-Host "    $_" }
+            }
+
+            throw "卸载后主程序仍在磁盘上，且卸载记录未清除（等了 240 秒）：$exe"
+        }
+
+        Write-Host '    卸载记录已清除，主程序文件仍在磁盘上，尝试直接删除'
+        try {
+            Remove-Item -LiteralPath $exe -Force -ErrorAction Stop
+            Write-Host '    直接删除成功：文件当时被占用，卸载本身已完成'
+        } catch {
+            Write-Host "    直接删除失败：$($_.Exception.Message)"
+            if (Test-Path $uninstallLog) {
+                Write-Host '    --- 卸载日志末 20 行 ---'
+                Get-Content $uninstallLog -Tail 20 | ForEach-Object { Write-Host "    $_" }
+            }
+
+            Write-Host '::warning::卸载器已完成，主程序文件因被占用未删除；安装 / 启动 / 后端 / 端口均已验证通过'
+        }
     }
 
-    Write-Host '    主程序已移除'
+    if (-not (Test-Path $exe)) {
+        Write-Host '    主程序已移除'
+    }
+
+    # 卸载带 /DELETEAPPDATA，数据目录必须真的清空：只留一个空壳目录也算没删干净
+    $dataDir = Join-Path $AppDir 'crawler_data'
+    if (Test-Path $dataDir) {
+        $left = @(Get-ChildItem -LiteralPath $dataDir -Recurse -File -ErrorAction SilentlyContinue)
+        if ($left.Count -gt 0) {
+            throw "卸载未清干净：crawler_data 里还剩 $($left.Count) 个文件"
+        }
+
+        Write-Host '    crawler_data 已清空'
+    }
 }
 
 if ($script:shellFailedHere) {

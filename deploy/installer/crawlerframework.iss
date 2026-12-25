@@ -121,13 +121,31 @@ begin
     DataDir := ExpandConstant('{app}\crawler_data');
     if DirExists(DataDir) then
     begin
-      if MsgBox('是否同时删除抓取数据？' + #13#10 + #13#10 +
-                '目录：' + DataDir + #13#10 + #13#10 +
-                '选「是」：连同已抓取的页面、内容块一起删除，不可恢复。' + #13#10 +
-                '选「否」：保留数据，之后重装同一版本可以继续用。',
-                mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      { 静默卸载（/VERYSILENT）下绝不能弹框：MsgBox 不受 /SUPPRESSMSGBOXES 管辖，
+        没人点它，卸载器就一直等在那里，整个卸载永远结束不了（CI 上就是这么卡住的）。
+        静默时默认保留数据 —— 卸载不替用户删数据；要删就显式加 /DELETEAPPDATA。 }
+      if UninstallSilent then
       begin
-        DelTree(DataDir, True, True, True);
+        if ExpandConstant('{param:DELETEAPPDATA|0}') = '1' then
+        begin
+          DelTree(DataDir, True, True, True);
+          Log('静默卸载：已按 /DELETEAPPDATA 删除数据目录 ' + DataDir);
+        end
+        else
+        begin
+          Log('静默卸载：保留数据目录 ' + DataDir + '（要连数据一起删，请加 /DELETEAPPDATA）');
+        end;
+      end
+      else
+      begin
+        if MsgBox('是否同时删除抓取数据？' + #13#10 + #13#10 +
+                  '目录：' + DataDir + #13#10 + #13#10 +
+                  '选「是」：连同已抓取的页面、内容块一起删除，不可恢复。' + #13#10 +
+                  '选「否」：保留数据，之后重装同一版本可以继续用。',
+                  mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        begin
+          DelTree(DataDir, True, True, True);
+        end;
       end;
     end;
   end;
