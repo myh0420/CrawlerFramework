@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 871 个测试
+    ├── CrawlerCore.Tests                     # 880 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -1042,3 +1042,14 @@ CrawlerMonitor
    - 实测（单测）: 权限拒绝必须报 `retryable:false` 且原因带 `permanent`；普通 `IOException`（`sharing violation`）必须仍报 `retryable:true`（防本次收紧误伤保命路径）
    - 边界: 瞬时分支只有单测覆盖、没有 E2E（本机难稳定造出"可写但文件被独占"的 `IOException`）；未知异常按瞬时是保守取舍；存储不可用时 `GET /api/Monitor/status` 仍返回 `{"error":"<绝对路径> is denied"}` —— 待修暴露面，下一批处理
    - 计数: 单测 863 → 871（+8：策略 6 例 + 引擎级 2 例）
+
+- 功能点 74: `/status` 的存储降级 + 错误响应不再回显本机路径
+   - 问题: 三个控制器 catch 里统一回 `{"error": ex.Message}`，异常消息带 `D:\Work\...`、UNC、`/var/lib/...` 甚至 `C:\Users\<用户名>`；同一处 `/status` 把"读历史计数"和"答运行状态"写在一个 try 里，存储一读不动就整体 500，首页轮询入口直接空白
+   - 改动1: 新增 `CrawlerCore/Diagnostics/SafeErrorText` —— `Sanitize` 抹盘符路径 / UNC / Unix 绝对路径（URL 不误伤）、压成一行、限长 300；`From(ex)` 额外保留异常类型名
+   - 改动2: `MonitorController` 19 处、`ConfigController` 3 处、`ExportController` 2 处 `error = ex.Message` 全部改走脱敏（含 `rawDataSection` / `blobsSection` 嵌套字段）
+   - 改动3: `/status` 拆出 `storageAvailable`（现在读得动没）与既有 `storageReady`（初始化完了没）；读失败时 `totalProcessed=null`、`storageNote` 固定说明，内存口径字段（运行状态/去重/维护/代理）照常返回
+   - 关键取舍: 做**脱敏**不做**泛化** —— 异常消息是排障信息密度最高的一句，全换成"内部错误"会把价值一起丢掉；要挡的是本机布局而不是语义
+   - 实测（deny-write ACL，Monitor 独立启动不跑爬虫）: 修前 `/status` 500 且 body 含 `D:\Work\...`；修后 200、`storageAvailable=false`、`totalProcessed=null`、body 无任何 `D:\` 片段；`/statistics` 仍 500 但文本变成 `Access to the path '<path> is denied.`
+   - 踩坑: `dotnet test` 只重建 CrawlerCore 自己的 bin，**不会**把新 `CrawlerCore.dll` 拷进 `CrawlerMonitor\bin`；改完核心库必须 `dotnet build CrawlerFramework.sln` 再起 Monitor，否则 E2E 测的是旧二进制（本轮因此拿到一组"is denied 被吃掉"的废数据）
+   - 边界: 正则不保证覆盖所有自造路径形态；响应无 `traceId`；错误文本未分级；`/statistics` / `/urls` 存储坏时仍 500（只是不再泄露路径）
+   - 计数: 单测 871 → 880（+9：盘符/UNC/Unix 路径、URL 不误伤、多行压平、超长截断、空输入、From 保留类型名、真实 IO 异常）

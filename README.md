@@ -2115,7 +2115,36 @@ A 组修后严格 `1s × 2^n`，日志打「本轮退避：基数 1s、乘数 2�
 
 `runtime.total=1`、`runtime.storage=1` 两轮一致：结论仍是死信，变的只是到达死信的路。
 
-**已知边界**：瞬时分支只有单测覆盖，没有 E2E（本机难稳定造出「可写但句柄被占」的 `IOException`）；未知异常按瞬时处理是偏保守的取舍；存储不可用时 `GET /api/Monitor/status` 仍返回 `{"error":"..."}`（首页轮询入口，尚未降级）；磁盘满时日志本身也可能写不进去。
+**已知边界**：瞬时分支只有单测覆盖，没有 E2E（本机难稳定造出「可写但句柄被占」的 `IOException`）；未知异常按瞬时处理是偏保守的取舍；存储不可用时 `GET /api/Monitor/status` 仍返回 500 + `{"error":"..."}`（首页轮询入口），已由 7.32 处理；磁盘满时日志本身也可能写不进去。
+
+### 7.32 `/status` 的存储降级 + 错误响应不再回显本机路径
+
+存储"初始化时建目录成功"不等于"运行时可读"：目录被改权限、磁盘被摘、句柄耗尽都会让 `COUNT` 抛。原来这一抛就把整个 `/status` 打成 500，body 还是 `{"error":"Access to the path 'D:\...\metadata\url_states' is denied."}` —— 首页轮询入口既拿不到数字，又把本机绝对路径回给了调用方。
+
+现在拆成两件事：
+
+| 字段 | 含义 |
+| --- | --- |
+| `storageReady` | 存储**初始化**完成没（既有字段，语义不变） |
+| `storageAvailable` | 存储**现在读得动**没（新增；和 Ready 是两个问题） |
+| `storageNote` | 降级原因，固定说明文案，不含路径与异常原文 |
+| `totalProcessed` | 读不出来时为 `null`（不是 0：0 表示"真的没有记录"） |
+
+读失败时 `isRunning` / `dedup` / `maintenance` / `proxy` 照常返回 —— 它们都在内存里，存储坏了也不该跟着消失。
+
+**错误响应脱敏**：三个控制器共 24 处 `error = ex.Message` 改为 `SafeErrorText.Sanitize(ex.Message)`（`CrawlerCore/Diagnostics`）。抹掉 Windows 盘符路径、UNC 路径、Unix 绝对路径（URL 不误伤），压成一行，限长 300。**语义保留**：仍是原始消息文本，只是路径变 `<path>`，业务中文提示不动。
+
+**实测（store 目录 deny-write ACL，Monitor 独立启动、不跑爬虫）**
+
+| 观测点 | 修前 | 修后 |
+| --- | --- | --- |
+| `GET /status` | **500** | **200**，`storageAvailable=false`、`totalProcessed=null` |
+| `GET /status` body 含绝对路径 | 是 | 否 |
+| `GET /statistics` | 500 + `... 'D:\...\url_states' is denied.` | 500 + `... '<path> is denied.` |
+
+**已知边界**：只抹路径、不做分级（所有端点同一句话）；正则不保证覆盖所有自造路径形态；响应里没有 `traceId`；`/statistics`、`/urls` 存储坏时仍是 500（只是不再泄露路径），未做降级。
+
+**E2E 注意**：`dotnet test` 不会把新的 `CrawlerCore.dll` 拷进 `CrawlerMonitor\bin`，改完核心库必须 `dotnet build CrawlerFramework.sln` 再起 Monitor，否则测的是旧二进制。
 
 ## 8. Web监控界面
 
