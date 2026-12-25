@@ -1291,4 +1291,6 @@ CrawlerMonitor
    - 断言修正: 冒烟脚本原判「目录在不在」，但 `createallsubdirs` 必然给源目录每个子目录建空壳 → 改判「目录里有没有文件」；教训是数据泄漏要断言内容不能断言容器
    - 发布链: `release.yml` 增加桌面壳 publish（装进 `publish\desktop`，删 pdb，断言 CrawlerDesktop.exe 存在）；冒烟脚本默认启动壳并多断言「壳退出后后端必须已退出」，`-BrowserMode` 可退回只验浏览器模式
    - 实测: 主程序 publish 约 210 秒 / 壳 publish 109 MB 229 文件 / 启动到 `/health` 200 约 4~8 秒（AppDir 复测 7 秒）/ 单实例第二次启动立即退出退出码 0 / 「否」分支主窗口句柄归 0 且后端存活、此状态再双击窗口恢复、 「是」分支后端先退壳随后退约 6 秒 / 安装包 117.39 MB、冒烟全链通过（`/health` 200 用时 59 秒，卸载后主程序移除）/ 单测 1032 通过 / 脱敏扫描 427 文件 0 命中
-   - 未覆盖: WebView2 缺失分支没在真机验过；Inno 6.7 提示 `x64` 已弃用但为照顾 CI 旧版本没改 `x64compatible`；托盘菜单项未逐项点验；首页套 `_Layout` 的结构问题只用 `overflow-x: clip` 压住症状未根治
+   - 未覆盖: WebView2 缺失分支没在真机验过；Inno 6.7 提示 `x64` 已弃用但为照顾 CI 旧版本没改 `x64compatible`；托盘菜单项未逐项点验；首页套 `_Layout` 的结构问题只用 `overflow-x: clip` 压住症状未根治   - 静默卸载（补）: `UninstallSilent` 下 `[Code]` 里的 `MsgBox` 照样弹（`/SUPPRESSMSGBOXES` 只管标准对话框），无人可点则卸载永久挂起——CI 冒烟四连失败的真因；改静默不弹框、默认保留数据，删数据要显式 `/DELETEAPPDATA`，日志写明走了哪支
+   - 卸载判定（补）: 先看 `unins000.dat` 是否已清除（=卸载器跑完），清了但主程序还在则自行强删验证「只是被占用」，记 warning 而不是判死；冒烟带 `/DELETEAPPDATA` 并断言 `crawler_data` 0 文件
+   - CI 可观测性（补）: 同进程 `& script.ps1` 时脚本内的 `exit` 会把 step 的 pwsh 一起结束，后面的 `::error::` 注解根本不执行 → 改 `pwsh -NoProfile -File` 子进程 + `$LASTEXITCODE`，注解带末 60 行才拿到根因

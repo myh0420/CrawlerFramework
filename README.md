@@ -2731,7 +2731,15 @@ A 对 C、B 对 D，两个方向都成立：决定性因素是**按站点那条�
 .\.playwright\node\win32_x64\node.exe .\.playwright\package\cli.js install chromium
 ```
 
-**卸载**：设置 → 应用 → CrawlerFramework，或安装目录的 `unins000.exe`。卸载时会单独询问**是否删除抓取数据**，默认「否」——抓来的数据不会被默默清掉，也不会被默默留下。
+**卸载**：设置 → 应用 → CrawlerFramework，或安装目录的 `unins000.exe`。图形卸载时会单独询问**是否删除抓取数据**，默认「否」——抓来的数据不会被默默清掉，也不会被默默留下。
+
+**静默卸载不弹框**：`unins000.exe /VERYSILENT /SUPPRESSMSGBOXES` 默认**保留**数据，不询问。要连数据一起删，加 `/DELETEAPPDATA`：
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\CrawlerFramework\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DELETEAPPDATA
+```
+
+原因值得记一笔：`/SUPPRESSMSGBOXES` 只管安装器自己的标准对话框，管不到 `[Code]` 里手写的 `MsgBox`。曾经那个询问框在静默卸载时照样弹出，没人点就一直挂着，整个卸载永远不结束 —— CI 的冒烟测试就是这么连续四次失败的。
 
 **未签名**：首次运行 SmartScreen 会提示「未知发布者」。`安装前必读.txt` 里写了处理办法，以及用 `Get-FileHash` 核对 `SHA256SUMS.txt` 的命令。
 
@@ -2780,6 +2788,8 @@ pwsh -File Tools/smoke-test-installer.ps1 -InstallerPath <setup.exe> -KeepInstal
 
 它会顺带断言**安装目录里没有 `crawler_data`** —— 有就说明打包把开发机的抓取数据带进去了。端口被占用时直接以退出码 2 失败，不会把别人的进程当成本次成果。
 
+卸载这一步带 `/DELETEAPPDATA`，所以还会断言**卸载后 `crawler_data` 里 0 个文件**（只留一个空壳目录也算没删干净）。
+
 `release.yml` 在生成校验和之后、上传与发布之前跑这一步：**冒烟不通过就不发布**。
 
 脚本默认启动的是桌面壳（见 7.52），并多断言一条「壳退出后后端必须已经退出」；只验浏览器模式加 `-BrowserMode`。
@@ -2817,6 +2827,27 @@ pwsh -File Tools/smoke-test-installer.ps1 -AppDir .\deploy\installer\publish -Br
 ```
 
 顺带修掉的一处页面缺陷：首页 footer 沿用脚手架布局结构，比视口宽出约 20px，页面因此常驻一条横向滚动条。按 `scrollWidth` / 元素 `getBoundingClientRect` 量出来是 `footer` 越界后，用 `html { overflow-x: clip; }` 抑制横向溢出（`clip` 不创建滚动容器、不影响 `position: fixed`），没有改 footer 定位。
+
+### 7.53 一次让发布连续失败四次的 MsgBox
+
+`v1.1.0` 的 Release 连续四次停在 `Smoke test the installer`，前九步全绿。这段值得记下来，因为它暴露的不是一个 bug，而是三层问题叠在一起。
+
+**第一层：拿不到日志。** 公开仓库匿名取 job log 返回 403，网页 job 页取不到内容，本机没有 `gh`。所以前两轮只能改「让失败自己说出来」：拉起失败、`/health` 超时都把 `logs\desktop-crash.log` 与 `logs\desktop-backend.log` 末 40 行打出来，壳起不来时降级为浏览器模式验完其余部分并打 `::warning::`。
+
+**第二层：注解写了却没出来。** 加了 `::error::` 之后，CI 上仍然只有裸的 `exit code 1`。原因是那段 step 用 `& ./Tools/smoke-test-installer.ps1` 在同一进程内调用，脚本自己写的 `exit 0/1` 会把整个 step 的 pwsh 结束掉 —— 后面的注解代码根本没机会执行。改成 `pwsh -NoProfile -File` 子进程调用、退出码走 `$LASTEXITCODE`，注解才落地。
+
+**第三层才是真 bug。** 日志一出来就很清楚：桌面壳在 runner 上完全正常（`/health` 200，22 秒），壳退出后后端一并退出，失败在最后一步 —— 240 秒后 `CrawlerMonitor.exe` 仍在磁盘上。真正的原因是卸载器弹了个 `MsgBox`「是否同时删除抓取数据？」，而它走的是 `[Code]` 里手写的 `MsgBox`，**`/SUPPRESSMSGBOXES` 管不到**。`/VERYSILENT` 下没人点它，卸载器就一直挂着。
+
+本地三次能过，是因为那几次安装目录里的 `crawler_data` 还是空的、不弹框；CI 上先跑过一次 `/health`，存储初始化过，目录里有文件，必弹。
+
+| 排查动作 | 结果 | 是否推进 |
+| --- | --- | --- |
+| 加大启动超时 90 → 180 / 240 秒 | 仍失败 | 否 |
+| 加 WebView2 运行时安装 step | 仍失败 | 否（但安装包确实需要它） |
+| 壳失败降级为浏览器模式 | 仍失败 | 否（失败点在卸载，不在启动） |
+| 卸载前后加日志 + `/LOG=` | 一眼看到停在 MsgBox | 是 |
+
+最后修法：静默卸载一律不弹框，默认**保留**数据；要连数据一起删显式传 `/DELETEAPPDATA`，并把这个参数用在冒烟脚本里，顺带加回「卸载后 `crawler_data` 必须 0 文件」的断言。教训是「静默」这个词必须覆盖到自己写的每一处交互，而不是只信命令行开关。
 
 ## 8. Web监控界面
 
