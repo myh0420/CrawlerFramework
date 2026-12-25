@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 943 个测试
+    ├── CrawlerCore.Tests                     # 947 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -1105,3 +1105,18 @@ CrawlerMonitor
    - 实测（前端送达）：`GET /Home/ErrorStats`、`GET /` 均 200，HTML 内可检出 `degradedNotice`、`showDegradedNotice`、`historyAvailable === false`、`state === 'Unreadable' && body?.retryable === false`
    - 边界: `Transient` 分支 503 无真机样本（存储层对单文件读失败已 LogWarning 吞掉，顶层只可能抛整目录不可访问=确定性）；`DbException` 分支需真实数据库；"非 I/O 异常冒泡成 500"同样无法在文件存储下构造；前端提示真实渲染未在浏览器点过
    - 计数: 单测 921 → 943（+22：StorageFailureClassifierTests 18、StorageUnavailablePayloadTests 5→9）
+   - 功能点 79: 「读不到」与「没有」分开 —— 存储读路径的可用性撒谎
+   - 问题: `EnsureIndexAsync` 用 `Directory.Exists` 当守卫，目录不存在与目录读不了返回同一 false → 空索引被标成已构建（`indexReady=1`）；`/statistics` 报 `totalUrls:0`、权限修复后仍报 0 必须重启；`ReadResultByUrlAsync` 用 `File.Exists` + `catch(Exception) return null`，把「内容已清理」与「权限拒读」压成同一个 null；`/api-responses` 是最后一个 `catch(Exception)`→500 的读存储端点；`/statistics` 的 totalUrls 与 recentUrls 同一个 try，后者抛则整页 503、丢掉真实总数；`/status` 的 storageState 取 gate 阶段，与 503 的 storageState 不是一套取值
+   - 改动1: 新增 `FileSystemStorage.GetFilesOrEmpty`，只吞 `DirectoryNotFoundException` 返空数组，`UnauthorizedAccessException`/`IOException` 照实抛出；`EnsureIndexAsync` 两处守卫改为先取文件列表再判断，异常抛在 `Volatile.Write` 之前 → 失败时 `indexReady` 不置位、下次可重试
+   - 改动2: 拆出 `TryReadResultByUrlAsync` 返回 `(CrawlResult?, Exception?)`，直接 `File.ReadAllTextAsync`，只有 `FileNotFoundException`/`DirectoryNotFoundException` 算孤儿索引返 `(null,null)`；`ReadResultByUrlAsync` 保留为薄包装
+   - 改动3: `GetRecentAsync`/`GetByDomainAsync` 收 `failures`，全失败 `ExceptionDispatchInfo.Capture(failures[0]).Throw()`（一条都读不到是故障），部分失败返部分 + `LogWarning`（命中 N / 实得 M / K 条读不动）
+   - 改动4: `/api-responses` 补 `catch when (StorageReadFailure.IsReadFailure(ex))` → `StorageGateResponse.FromReadFailure`
+   - 改动5: `/statistics` 拆开 —— `totalUrls` 照实返回，`recentUrls` 单独 try/catch 降级为 `recentUrlsAvailable:false`
+   - 改动6: `/status` 读失败时 `storageState` 报 `Unreadable`，与 503 响应体统一到 `Initializing`/`Failed`/`Unreadable` 一套取值
+   - 关键取舍: `/urls` 读不到直接 503（纯列表、无别的真数据可给）；`/statistics` 部分降级（总数是真的，不能因最近列表读不动就整页失败）；不改 `IStorageProvider` 接口（加计数会波及 4 个存储实现）
+   - 实测（修前 `17cb2f0`，本地假站真爬 1 条，索引 401 B + 内容 2815 B 都存在，`icacls /deny` 拒读 content）: `/urls` 修前 `200 {"total":1,"totalPages":1,"urls":[]}` ← 同一响应自相矛盾 → 修后 `503 retryable:false storageState:"Unreadable"`；`/statistics` 修前 `200 {"totalUrls":1,"recentUrls":[]}` → 修后 `200 {"totalUrls":1,"recentUrls":[],"recentUrlsAvailable":false}`
+   - 实测（索引目录拒读端到端）: 预置 `metadata\url_states\a.json`、目录预建好、启动前拒读 → `/statistics` `503`、`/urls` `503`、`/status` `200` + `totalProcessed:null` + `storageState:"Unreadable"`，日志 `EnsureIndexAsync() in FileSystemStorage.cs:line 766`
+   - 实测（自愈）: 撤销拒读不重启 → `/status` 回 `totalProcessed:1 state:"Ready"`、`/statistics` 回 `totalUrls:1 recentUrlsAvailable:true`、`/urls` 回 `200`
+   - 实测（可写回归）: 爬 2 条 → `totalUrls:2`、`urls` 2 条、`content` 2 个文件、全 `200`
+   - 边界: `/api-responses` 与 `/errors/recent` 的 503 分支未端到端触发（前者不读 content；后者无失败记录时不进内容读取循环），属防御性代码；前端提示真实渲染未在浏览器点过；`Transient` 分支的 503（带 `Retry-After`）无真机样本，`UnauthorizedAccessException` 走 `Deterministic` 故现场 `retryable:false` 且无头
+   - 计数: 单测 943 → 947（+4：FileSystemStorageTests 索引目录不可读抛 / 索引目录缺失返 0 / 全部内容不可读抛 / 部分不可读返剩余）

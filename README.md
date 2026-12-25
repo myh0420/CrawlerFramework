@@ -2352,6 +2352,53 @@ Retry-After: 5
 
 **边界**：`Transient` 分支与"非 I/O 异常冒泡成 500"两条**没有真机样本**（文件存储对单文件读失败已容错，能抛到顶层的只有整目录不可访问 = 确定性故障；`DbException` 需真实数据库）。前端提示的真实渲染未在浏览器里点过，证据是 HTML 内逻辑串可检出 + 后端响应形态。
 
+### 7.37 「读不到」与「没有」分开、读路径不再谎报空列表
+
+**问题**：`FileSystemStorage.EnsureIndexAsync` 用 `Directory.Exists` 当守卫 —— 它对「目录不存在」和「目录存在但账户读不了」返回同一个 `false`。于是「读不到」被当成「真的没有数据」，空索引随后被 `Volatile.Write(ref this.indexReady, 1)` 标记成已构建。三层后果：
+
+1. `/statistics` 报 `totalUrls: 0`。在这个系统里 `0` 的意思是「库里确实没有记录」，不是「我不知道」。
+2. 权限修好后仍返回 `0`，**必须重启进程**才自愈（`indexReady` 已是 1，`EnsureIndexAsync` 直接返回）。
+3. 同一份数据，`/status` 第 74 项已改成读不出来给 `totalProcessed: null`，`/statistics` 却给 `0` —— 一个诚实一个撒谎。
+
+同样的错在单条读上也有一份：`ReadResultByUrlAsync` 用 `File.Exists` 预判 + `catch (Exception) return null`，把「索引比磁盘新、内容已清理」（正常）与「权限拒读」（故障）压成同一个 `null`。
+
+**改动**：
+
+1. **索引构建**：新增 `GetFilesOrEmpty` —— 只吞 `DirectoryNotFoundException` 返空数组，`UnauthorizedAccessException`/`IOException` 照实抛出。两处守卫改成先取文件列表再判断。关键：异常抛在 `Volatile.Write` **之前**，失败时 `indexReady` 不置位，下次请求会重试。
+2. **单条读取**：拆出 `TryReadResultByUrlAsync`，直接 `File.ReadAllTextAsync`，只有 `FileNotFoundException`/`DirectoryNotFoundException` 算「孤儿索引」（返 `(null, null)`），其余失败返 `(null, ex)`。`ReadResultByUrlAsync` 保留为薄包装，不波及既有调用点。
+3. **列表读取**：`GetRecentAsync`/`GetByDomainAsync` 收 `failures`；**一条都读不到就抛**（`ExceptionDispatchInfo.Capture(...).Throw()` 保留原始堆栈），部分失败返部分 + `LogWarning` 记「命中 N、实得 M、K 条读不动」。
+4. **`/api-responses`** 补 503 分支（此前是 `catch (Exception)` → 500）。
+5. **`/statistics` 分开给**：`totalUrls` 照实返回，`recentUrls` 单独降级为 `recentUrlsAvailable: false` —— 不再因为最近列表读不动而整体 503、把真实总数一起丢掉。
+6. **`/status` 的 `storageState`** 读失败时报 `Unreadable`，与 503 响应体同一套取值（此前回 gate 阶段，出现过 `storageState:"Ready"` + `storageAvailable:false` 并列自相矛盾）。
+
+**实测（本地假站真爬 1 条，索引 401 B + 内容 2815 B 都真实存在，`icacls /deny` 拒读 `content` 目录）**：
+
+| 请求 | 修前 `17cb2f0` | 修后 |
+| --- | --- | --- |
+| `/urls` | `200` `{"total":1,"totalPages":1,"urls":[]}` | **`503`** `retryable:false` `storageState:"Unreadable"` |
+| `/statistics` | `200` `{"totalUrls":1,"recentUrls":[]}` | `200` `{"totalUrls":1,"recentUrls":[],"recentUrlsAvailable":false}` |
+| `/api-responses` | `200` `total:0` | `200` `total:0`（读接口索引，不碰 content） |
+| `/errors/recent` | `200` `total:0` | `200` `total:0`（无失败记录时不进内容读取） |
+
+修前 `/urls` 那一行是本批最硬的证据：**同一个响应里 `total:1` 而 `urls:[]`**，没有任何字段说明原因。
+
+**索引目录拒读（A 项端到端）**：预置 `metadata\url_states\a.json`、启动前对该目录拒读（目录预先建好，`CreateDirectory` 对已存在目录不抛，进程能起）：
+
+- `/statistics` → `503`（修前是 `200` + `totalUrls:0`）、`/urls` → `503`
+- `/status` → `200` `totalProcessed:null` `storageState:"Unreadable"` `storageAvailable:false`（三处一致）
+- 日志：`EnsureIndexAsync() in FileSystemStorage.cs:line 766` 抛原始异常
+
+**自愈验证**：撤销拒读、**不重启进程** → `/status` 回 `totalProcessed:1` `state:"Ready"`，`/statistics` 回 `totalUrls:1` `recentUrlsAvailable:true`，`/urls` 回 `200`。
+
+两种 `total:1 + urls:[]` 现在被区分开了：修前「内容读不到」也这么说（撒谎），修后只有「内容真的不存在」（孤儿索引）才这么说（诚实）。
+
+**可写回归**：修后爬 2 条 → `totalUrls:2`、`urls` 返回 2 条、`content` 2 个文件，全 `200`。
+
+**单测**：`FileSystemStorageTests` +4 例（索引目录不可读抛、索引目录缺失返 0、全部内容不可读抛、部分不可读返剩余）；全量 **943 → 947**，`已通过! - 失败: 0`。
+
+**边界**：`/api-responses` 与 `/errors/recent` 的 503 分支**本次未端到端触发**（前者不读 content；后者无失败记录时不进内容读取循环；要触发需「有失败记录且其内容文件存在却读不动」，现实难自然出现），属防御性代码；前端提示的真实渲染未在浏览器点过；`Transient` 分支的 503（带 `Retry-After`）本批无真机样本，`UnauthorizedAccessException` 走 `Deterministic` 所以现场是 `retryable:false` 无头。**未改 `IStorageProvider` 接口**（加计数会波及 4 个存储实现）。
+
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。
