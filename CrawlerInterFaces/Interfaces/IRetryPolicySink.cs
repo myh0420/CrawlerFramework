@@ -5,6 +5,7 @@
 namespace CrawlerFramework.CrawlerInterFaces.Interfaces
 {
     using System;
+    using System.Collections.Generic;
 
     /// <summary>
     /// 这一轮该等多久再重试.
@@ -49,13 +50,22 @@ namespace CrawlerFramework.CrawlerInterFaces.Interfaces
     /// 最大重试次数（0 = 只打一次，不再重试）；<c>null</c> 表示请求体没表态，沿用当前值.
     /// </param>
     /// <param name="Backoff">本轮的退避参数；<c>null</c> 等同全都没表态.</param>
+    /// <param name="RetryableStatusCodes">
+    /// 本轮的可重试状态码白名单；<c>null</c> 表示请求体没表态（沿用配置里的那份）。
+    /// 空白名单数组是<b>有表态</b>：它的含义是「退回黑名单判据」，与「没表态」同效，
+    /// 见 <c>HttpStatusPolicy.IsRetryable</c> 的说明.
+    /// </param>
     /// <remarks>
-    /// <c>RetryPolicy</c> 里还剩一个 <c>RetryableStatusCodes</c> 没接：现在的判据是
-    /// <c>HttpStatusPolicy</c> 的黑名单（400/404/405/410/413/422 不重试），而配置给的是白名单语义
-    /// （<c>["5xx","429","408"]</c>）。两者在 403、451 这类码上结论相反，改语义要同时动
-    /// 下载器、headless 兜底与引擎 worker 三处调用点，单独一批做，不混在这里。
+    /// 第 85 项把 <c>RetryableStatusCodes</c> 接进来了。之前它是 <c>RetryPolicy</c> 里最后一个
+    /// 「写了不生效」的字段：判据一直是 <c>HttpStatusPolicy</c> 的黑名单
+    /// （400/404/405/410/413/422 不重试），而配置给的是白名单语义，两者在 403、451 上结论相反，
+    /// 所以没有直接接 —— 接了就会让「什么都不改」的部署在升级后把 403 的重试能力丢掉。
+    /// 现在两端一起改：配置默认值改成空数组（没表态 = 黑名单），显式写了才按白名单。
     /// </remarks>
-    public sealed record RunRetryOptions(int? MaxRetries, RetryBackoff? Backoff = null);
+    public sealed record RunRetryOptions(
+        int? MaxRetries,
+        RetryBackoff? Backoff = null,
+        IReadOnlyList<string>? RetryableStatusCodes = null);
 
     /// <summary>
     /// 接收本轮重试设置的接口.

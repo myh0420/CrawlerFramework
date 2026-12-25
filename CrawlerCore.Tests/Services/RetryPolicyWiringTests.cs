@@ -123,7 +123,59 @@ public class RetryPolicyWiringTests : IDisposable
         Assert.Equal(1, fallback.LastOptions!.MaxRetries);
     }
 
-    private AdvancedDownloader CreateDownloader(int maxRetriesInConfig)
+    /// <summary>
+    /// 请求体给了白名单就按它判；请求体没写过则用配置那份（默认空 = 黑名单）.
+    /// </summary>
+    /// <remarks>
+    /// 三段回落要分开测：<c>null</c> 与「空数组」不是一回事 —— null 是「本轮没表态」，
+    /// 沿用当前值（与 maxRetries 的既有语义一致）；空数组是「明确要求退回黑名单」。
+    /// 若把 null 也当成清空，上一次 start 写的白名单会在下一轮被悄悄抹掉，而 appsettings 里
+    /// 配的那份永远不会被发现「其实从没生效」.
+    /// </remarks>
+    [Fact]
+    public void ApplyRetryPolicy_RetryableStatusCodes_ThreeStates()
+    {
+        // 从没被请求体覆盖过：用配置那份
+        var fresh = this.CreateDownloader(maxRetriesInConfig: 3, retryableStatusCodesInConfig: ["403"]);
+        fresh.ApplyRetryPolicy(new RunRetryOptions(3));
+        Assert.Equal(["403"], fresh.RunRetryableStatusCodesForTest);
+
+        var downloader = this.CreateDownloader(maxRetriesInConfig: 3, retryableStatusCodesInConfig: ["403"]);
+
+        // 1. 请求体给了：用请求体
+        downloader.ApplyRetryPolicy(new RunRetryOptions(3, null, ["429"]));
+        Assert.Equal(["429"], downloader.RunRetryableStatusCodesForTest);
+
+        // 2. 请求体没给（null）：沿用当前值，不回落、也不清空
+        downloader.ApplyRetryPolicy(new RunRetryOptions(3));
+        Assert.Equal(["429"], downloader.RunRetryableStatusCodesForTest);
+
+        // 3. 请求体给空数组：明确表态「退回黑名单」
+        downloader.ApplyRetryPolicy(new RunRetryOptions(3, null, []));
+        Assert.Empty(downloader.RunRetryableStatusCodesForTest!);
+    }
+
+    /// <summary>
+    /// 白名单也要穿过 headless 装饰器，否则兜底路径仍按黑名单判.
+    /// </summary>
+    [Fact]
+    public void HeadlessFallbackDownloader_ForwardsRetryableStatusCodes()
+    {
+        var primary = this.CreateDownloader(maxRetriesInConfig: 3);
+        var fallback = new RecordingDownloader();
+
+        var shell = new CrawlerFramework.CrawlerDownloader.Headless.HeadlessFallbackDownloader(
+            primary,
+            fallback,
+            NullLogger<CrawlerFramework.CrawlerDownloader.Headless.HeadlessFallbackDownloader>.Instance);
+
+        shell.ApplyRetryPolicy(new RunRetryOptions(1, null, ["5xx"]));
+
+        Assert.Equal(["5xx"], primary.RunRetryableStatusCodesForTest);
+        Assert.Equal(["5xx"], fallback.LastOptions!.RetryableStatusCodes);
+    }
+
+    private AdvancedDownloader CreateDownloader(int maxRetriesInConfig, string[]? retryableStatusCodesInConfig = null)
     {
         var config = new AdvancedCrawlConfiguration
         {
@@ -132,6 +184,10 @@ public class RetryPolicyWiringTests : IDisposable
             MaxConcurrentTasks = 1,
         };
         config.RetryPolicy.MaxRetries = maxRetriesInConfig;
+        if (retryableStatusCodesInConfig is { } codes)
+        {
+            config.RetryPolicy.RetryableStatusCodes = codes;
+        }
 
         return new AdvancedDownloader(
             NullLogger<AdvancedDownloader>.Instance,

@@ -237,8 +237,13 @@ public partial class CrawlerEngine
                 // 再把这条 URL 投回队列只会在冷却窗口里干等（实测：15 秒窗口内一次重试都没发生，
                 // URL 既不成功、也不记失败，成了"既没成也没败"的悬空条目）。
                 var antiBotBlocked = string.Equals(downloadResult.ErrorType, "AntiBot", StringComparison.OrdinalIgnoreCase);
+
+                // 与下载器同一套判据：本轮回白名单优先，没表态才退回黑名单。
+                // 两处若不同源，会出现「下载器已判定不重试、引擎又把它投回队列」的自相矛盾。
+                var retryableStatusCodes = this.runRetryableStatusCodes
+                    ?? this.currentConfig?.RetryPolicy?.RetryableStatusCodes;
                 var retryable = !antiBotBlocked
-                    && !HttpStatusPolicy.IsPermanentFailure(downloadResult.StatusCode)
+                    && HttpStatusPolicy.IsRetryable(downloadResult.StatusCode, retryableStatusCodes)
                     && !string.Equals(downloadResult.ErrorType, "Redirect", StringComparison.OrdinalIgnoreCase);
 
                 // 429 与反爬拦截不是"这一页运气不好"，而是整个域名在拒绝我们：

@@ -393,9 +393,19 @@ namespace CrawlerFramework.CrawlerDownloader
         private RetryBackoff? runBackoff;
 
         /// <summary>
+        /// 本轮的可重试状态码白名单（null = 没表态，回落到配置那份）.
+        /// </summary>
+        private IReadOnlyList<string>? runRetryableStatusCodes;
+
+        /// <summary>
         /// Gets 本轮已落地的重试次数（仅测试读取；null 表示沿用配置）.
         /// </summary>
         internal int? RunMaxRetriesForTest => this.runMaxRetries;
+
+        /// <summary>
+        /// Gets 本轮生效的可重试状态码白名单（仅测试读取；空表示没表态、走黑名单）.
+        /// </summary>
+        internal IReadOnlyList<string>? RunRetryableStatusCodesForTest => this.ResolveRetryableStatusCodes();
 
         /// <summary>
         /// Gets 本轮已落地的退避参数（仅测试读取；null 表示沿用历史实现）.
@@ -599,8 +609,9 @@ namespace CrawlerFramework.CrawlerDownloader
         /// 可空无初值，否则"没表态"会被组件初值（1s/2.0/5min）顶掉，反而把现有部署的退避悄悄改掉。
         /// </para>
         /// <para>
-        /// <c>retryableStatusCodes</c> 仍不接：配置是白名单语义（509 之外的 403/451 应不重试），
-        /// 而现有判据是 <c>HttpStatusPolicy</c> 的黑名单（默认重试它们），改语义要同时动三处调用点。
+        /// <c>retryableStatusCodes</c> 第 85 项接上：请求体给了就按白名单判，没给就沿用配置那份；
+        /// 两份都空则退回 <c>HttpStatusPolicy</c> 的黑名单（升级前行为）。语义细节见
+        /// <c>HttpStatusPolicy.IsRetryable</c>。
         /// </para>
         /// </remarks>
         public void ApplyRetryPolicy(RunRetryOptions options)
@@ -631,6 +642,16 @@ namespace CrawlerFramework.CrawlerDownloader
             }
 
             this.runBackoff = this.ResolveBackoff(options.Backoff);
+
+            // 只有请求体真的写了才覆盖；没写（null）保留 null，取值时回落到配置那份
+            if (options.RetryableStatusCodes is { } codes)
+            {
+                this.runRetryableStatusCodes = codes;
+                this.logger.LogInformation(
+                    "本轮可重试状态码：{Count} 项（{Codes}）；空表示退回黑名单判据",
+                    codes.Count,
+                    codes.Count == 0 ? "空" : string.Join('/', codes));
+            }
         }
 
         /// <summary>
@@ -666,6 +687,15 @@ namespace CrawlerFramework.CrawlerDownloader
                 max is TimeSpan c ? c.TotalSeconds + "s" : "60s");
 
             return backoff;
+        }
+
+        /// <summary>
+        /// 取本轮生效的可重试状态码白名单：请求体 → DI 那份 config.
+        /// </summary>
+        /// <returns>白名单；null 或空表示没表态，调用方应退回黑名单判据.</returns>
+        private IReadOnlyList<string>? ResolveRetryableStatusCodes()
+        {
+            return this.runRetryableStatusCodes ?? this.config.RetryPolicy.RetryableStatusCodes;
         }
 
         /// <summary>
@@ -1457,11 +1487,11 @@ namespace CrawlerFramework.CrawlerDownloader
 
                         // 429 是域名级限流，不是这一页的问题：下载器内部循环重试等于继续顶着限流打，
                         // 直接带着 429 交给引擎，由调度器对该域名整体退避后再来。
-                        // 4xx 中的确定性失败（404/410 等）重试不会改变结果，直接返回省掉两轮空转
-                        if (HttpStatusPolicy.IsPermanentFailure(result.StatusCode))
+                        // 不该重试的 4xx（404/410 等，或白名单之外的任何码）重试不会改变结果，直接返回省掉两轮空转
+                        if (!HttpStatusPolicy.IsRetryable(result.StatusCode, this.ResolveRetryableStatusCodes()))
                         {
                             this.logger.LogWarning(
-                                "Permanent HTTP {Status} for {Url}, skip remaining retries (attempt {Attempt})",
+                                "HTTP {Status} for {Url} is not retryable under the current policy, skip remaining retries (attempt {Attempt})",
                                 result.StatusCode,
                                 request.Url,
                                 retryCount + 1);
@@ -1565,6 +1595,32 @@ namespace CrawlerFramework.CrawlerDownloader
 
                 // 决定是否重试
                 string? host = new Uri(request.Url).Host;
+
+                // 状态码不可重试就到此为止 —— 这一道是给「抛异常」那条路径补的。
+                // 上面 else 分支里的判定只管「返回结果但 IsSuccess=false」，而 4xx 是
+                // DownloadInternalAsync 直接抛 DownloadException 出来的，根本走不到那个 else。
+                // 实测：404 的页面被内部重试了两次（attempt 2 等 4.5s、attempt 3 等 6.75s），
+                // 三倍流量换同一个 404。第 85 项把白名单接进来时一并补上，否则新语义只覆盖一半路径。
+                // 429 / 416 / 413 已在上面各自的专门分支处理，不会走到这里。
+                if (lastException is DownloadException { StatusCode: int nonRetryableStatus } statusException
+                    && !HttpStatusPolicy.IsRetryable(nonRetryableStatus, this.ResolveRetryableStatusCodes()))
+                {
+                    this.metrics?.RecordUrlFailed(host, $"http_{nonRetryableStatus}");
+                    this.logger.LogWarning(
+                        "HTTP {Status} for {Url} is not retryable under the current policy, skip in-downloader retries",
+                        nonRetryableStatus,
+                        request.Url);
+
+                    return new DownloadResult
+                    {
+                        Url = request.Url,
+                        IsSuccess = false,
+                        StatusCode = nonRetryableStatus,
+                        ErrorMessage = statusException.Message,
+                        RequestId = request.RequestId,
+                    };
+                }
+
                 bool shouldRetry = false;
 
                 if (!string.IsNullOrEmpty(host) && this.retryStrategy != null && await this.retryStrategy.ShouldRetryAsync(host, lastException, retryCount))

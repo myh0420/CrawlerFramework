@@ -273,21 +273,31 @@ public partial class CrawlerEngine
         // 请求体写"这一轮只打一次"完全无效。退避三参数（InitialDelay / BackoffMultiplier /
         // MaxDelay）更彻底 —— RetryPolicy 里摆着 1s / 2.0 / 5min，但没有任何代码读过它们，
         // 真实等待来自 ErrorHandlingService 里写死的"错误类型基数 × 1.5^n，60 秒封顶"。
-        // retryableStatusCodes 仍是白名单/黑名单语义冲突，单开一批
+        // retryableStatusCodes 第 85 项接上：请求体 → 配置 → 黑名单 三段回落
+        var retryPolicy = config.RetryPolicy;
+        this.runRetryableStatusCodes = retryPolicy?.RetryableStatusCodes is { Length: > 0 } codes ? codes : null;
+
         if (this.downloader is IRetryPolicySink retrySink)
         {
-            var policy = config.RetryPolicy;
+            var policy = retryPolicy;
             var backoff = policy is null
                 ? null
                 : new RetryBackoff(policy.InitialDelay, policy.BackoffMultiplier, policy.MaxDelay);
 
-            retrySink.ApplyRetryPolicy(new RunRetryOptions(policy?.MaxRetries, backoff));
+            retrySink.ApplyRetryPolicy(new RunRetryOptions(policy?.MaxRetries, backoff, retryPolicy?.RetryableStatusCodes));
 
             if (policy?.MaxRetries is int maxRetries)
             {
                 this.logger.LogInformation(
                     "本轮重试次数：{Count}（请求体 retryPolicy.maxRetries）",
                     maxRetries);
+            }
+
+            if (retryPolicy?.RetryableStatusCodes is { Length: > 0 } explicitCodes)
+            {
+                this.logger.LogInformation(
+                    "本轮可重试状态码：按白名单判定（{Codes}），白名单之外的 4xx 不再重试",
+                    string.Join('/', explicitCodes));
             }
         }
 

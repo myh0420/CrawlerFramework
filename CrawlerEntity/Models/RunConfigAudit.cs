@@ -83,7 +83,6 @@ namespace CrawlerFramework.CrawlerEntity.Models
         public static readonly string[] PartiallyApplied =
         [
             "ProxySettings.ProxyTestIntervalMinutes",
-            "RetryPolicy.RetryableStatusCodes",
             "RedirectPolicy.AllowedRedirectHosts",
         ];
 
@@ -94,8 +93,8 @@ namespace CrawlerFramework.CrawlerEntity.Models
             "ignored 里的字段只从 appsettings.json 读取，改请求体不生效；" +
             "applied 里的 RequestDelay 只收紧不放松：运行期只能把每域名间隔调大，调小（含关闭限速）请改 appsettings.json；" +
             "partiallyApplied 里的子字段仍只认 appsettings（如 proxyTestIntervalMinutes 由后台巡检读取）；" +
-            "retryPolicy 的 maxRetries / initialDelay / backoffMultiplier / maxDelay 都认请求体，只有 retryableStatusCodes 不认" +
-            "（现有判据是 HttpStatusPolicy 的黑名单，而配置给的是白名单语义，两者在 403/451 上结论相反，需单独一批）；" +
+            "retryPolicy 的 maxRetries / initialDelay / backoffMultiplier / maxDelay / retryableStatusCodes 都认请求体" +
+            "（retryableStatusCodes 为空表示没表态、沿用黑名单判据；写了就按白名单判，白名单之外的 4xx 不再重试）；" +
             "redirectPolicy 的 crossHostRedirects / maxRedirects 都认请求体，allowedRedirectHosts 只在 crossHostRedirects=allow-list 时参与判定；" +
             "enableAntiBotDetection 认请求体，但需要容器里注册了 AntiBotDetectionService，否则检测仍被跳过（启动时会打警告）";
 

@@ -239,6 +239,16 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
     private AdvancedCrawlConfiguration? currentConfig;
 
     /// <summary>
+    /// 本轮的「可重试状态码」白名单（请求体给的那份；null = 没表态，用配置里的）.
+    /// </summary>
+    /// <remarks>
+    /// 引擎自己也要留一份：worker 判「这条失败该不该投回队列」用的是同一套判据，
+    /// 而请求体只推给了 <c>IRetryPolicySink</c>（下载器与 headless 兜底）。若这里不留，
+    /// 就会出现「下载器按白名单不重试、引擎按黑名单又投回队列」——两套结论在同一条 URL 上打架。
+    /// </remarks>
+    private IReadOnlyList<string>? runRetryableStatusCodes;
+
+    /// <summary>
     /// 当前存活的工作线程数（含正在处理请求与空闲轮询的线程）.
     /// </summary>
     private int liveWorkerCount;
