@@ -2398,6 +2398,37 @@ Retry-After: 5
 
 **边界**：`/api-responses` 与 `/errors/recent` 的 503 分支**本次未端到端触发**（前者不读 content；后者无失败记录时不进内容读取循环；要触发需「有失败记录且其内容文件存在却读不动」，现实难自然出现），属防御性代码；前端提示的真实渲染未在浏览器点过；`Transient` 分支的 503（带 `Retry-After`）本批无真机样本，`UnauthorizedAccessException` 走 `Deterministic` 所以现场是 `retryable:false` 无头。**未改 `IStorageProvider` 接口**（加计数会波及 4 个存储实现）。
 
+### 7.38 三条配置语义收口：0 不再下发、FinalUrl 落库、空白名单仍校验地址
+
+**问题**（三条里只有一条是真取舍，另两条是实现与自己的注释／意图不符）：
+
+1. **`PerDomainMaxConcurrency` 的 0**。实体默认 `int` = 0，注释说「小于等于 0 表示沿用 appsettings 现值」；但 `[FromBody]` 绑定下请求体不写就是 0、**不会从 appsettings 预填**，引擎侧又**无条件**下发，门控把 `<=0` 当 1。三处叠加的真机后果：**凡走 `control/start` 启动的爬虫，每域名并发都被压成 1**，`appsettings` 配的值被静默覆盖，日志里没有一个字。
+2. **`DownloadResult.FinalUrl` 缺失**。下载器算出了最终地址，只写进 trace 属性；`DownloadResult` 上只有原始请求地址，解析层做相对链接补全时拿它当基准。结果：请求 `/a` 被 302 到 `/b/`，页面里的 `detail.html` 被补成 `/detail.html` 而不是 `/b/detail.html` —— 链接集合从根上就错了。
+3. **`supplierAllowedHosts` 空白名单**。空白名单返回 `Any`，`SupplierAddressGuard.Check` 对 `Any` 直接放行、**连解析出的地址都不看**。所以「空」等于「全开」，本地假供应商和云元数据地址都能拉。
+
+**改动**：
+
+1. `CrawlerEngine.Lifecycle.cs`：`SetPerDomainConcurrency` 包进 `if (config.PerDomainMaxConcurrency > 0)`，实体不改可空类型。
+2. `AdvancedCrawlConfiguration.cs`：注释改成与行为一致的说法（门控把 `<=0` 当 1，所以只有在 `>0` 时下发才有意义）。
+3. `DownloadResult.cs`：新增 `FinalUrl`，空的语义是「本步无响应或无重定向」，消费方按 `string.IsNullOrEmpty(FinalUrl) ? Url : FinalUrl` 取基准。
+4. `AdvancedDownloader.cs`：`BuildDownloadResultAsync` 加 `finalUrl` 参数，5 处分支（3xx 未跟随、304、二进制、文本、成功）全部填充。
+5. `SupplierAddressGuard.cs`：`Exact` 仍直接放行（点名即授权，含内网），`Any` 落到通用地址校验；拒绝文案按匹配类型分岔，指明该改哪儿。
+6. `FileSystemStorage.cs`：文件存储是精简 DTO，不显式映射就落盘即丢 —— `ContentMetadata` 加 `FinalUrl`，写侧 `SaveContentAsync`、读侧 `TryReadResultByUrlAsync` 三处一起改（首次 E2E 就是靠「键存在但值为空」发现的）。
+
+**实测（三条都是修前／修后真跑，修前二进制取自第 79 项交付点 `6638159` 的独立工作树）**：
+
+| 场景 | 修前 | 修后 |
+| --- | --- | --- |
+| 302 到 `/b/` 后取 `downloadResult` | **无 `finalUrl` 键**；`links` = `http://127.0.0.1:8721/detail.html` | `finalUrl` = `http://127.0.0.1:8721/b/`；`links` 同修前（本批不动解析基准） |
+| 空白名单拉 `127.0.0.1` 供应商 | `/list` 请求 **1 次**，池子 `count=2` | `/list` 请求 **0 次**，日志「解析到非公网地址…需要访问内网请精确写进 `supplierAllowedHosts`」，池子 `count=0` |
+| 空白名单 + 精确点名 `127.0.0.1` | — | `/list` 请求 1 次，池子 `count=2`（证明是「必须点名」不是「禁内网」） |
+| 6 条 3 秒慢请求，`appsettings` 并发=4、请求体不传 | **`peak=1`**（6 条全串行） | **`peak=4`** |
+
+并发那条返工了两次才量准，过程留在评估文档里，结论就一句：**`requestDelay` 传 `00:00:00` 关不掉限速**（`SetDefaultRequestDelay` 对 `TimeSpan.Zero` 直接返回当前值），所以 500 ms 间隔会把 0.7 s 响应的重叠数稀释到 2，看着像「配置没生效」。把响应拉到 3 s 才量到真上限。
+
+**单测**：947 → **951**（`CrawlerEngineRunScopeTests` +1、`AdvancedDownloaderRedirectTests` +1、`FileSystemStorageTests` +2；另改写 2 个被推翻的旧断言 —— 旧用例断言「空白名单不查地址、`127.0.0.1` 放行」，那正是本批要推翻的行为）。全量 `已通过! - 失败: 0`，构建 0 警告 0 错误。
+
+**边界**：**SQLite / MySQL 未加 `FinalUrl` 列**（列级映射要改表结构 + DDL 迁移 + 真库验证，本批不碰 schema），读回为空、消费方走 `?? Url` 兜底退化为修前；**解析层未改用 `FinalUrl` 作基准**（会改变抓取链接集合，单独一批验收）；`Exact` 分支仍不校验地址（点名即授权的刻意语义）；三条 E2E 全部是本地假站，未对真实公网站点验证。
 
 ## 8. Web监控界面
 

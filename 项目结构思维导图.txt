@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 947 个测试
+    ├── CrawlerCore.Tests                     # 951 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -1120,3 +1120,19 @@ CrawlerMonitor
    - 实测（可写回归）: 爬 2 条 → `totalUrls:2`、`urls` 2 条、`content` 2 个文件、全 `200`
    - 边界: `/api-responses` 与 `/errors/recent` 的 503 分支未端到端触发（前者不读 content；后者无失败记录时不进内容读取循环），属防御性代码；前端提示真实渲染未在浏览器点过；`Transient` 分支的 503（带 `Retry-After`）无真机样本，`UnauthorizedAccessException` 走 `Deterministic` 故现场 `retryable:false` 且无头
    - 计数: 单测 943 → 947（+4：FileSystemStorageTests 索引目录不可读抛 / 索引目录缺失返 0 / 全部内容不可读抛 / 部分不可读返剩余）
+
+- 功能点 80: 三条配置语义收口 —— 0 不再下发、`FinalUrl` 落库、空白名单仍校验地址
+   - 问题1（缺陷，非取舍）: `PerDomainMaxConcurrency` 实体默认 0，注释称"小于等于 0 沿用 appsettings 现值"；但 `[FromBody]` 绑定下请求体不写即 0、不从 appsettings 预填，引擎侧又无条件下发，门控把 `<=0` 当 1 → 凡走 `control/start` 的爬虫每域名并发都被压成 1，appsettings 配的值被静默覆盖且无日志
+   - 问题2（缺陷，非取舍）: `DownloadResult` 只有原始请求地址，下载器算出的最终地址只写进 trace 属性；解析层 `BaseExtractors.ToAbsoluteUrl(downloadResult.Url, href)` 拿原始地址当基准 → 请求 `/a` 被 302 到 `/b/` 后，页面里的 `detail.html` 被补成 `/detail.html` 而非 `/b/detail.html`
+   - 问题3（真取舍）: `supplierAllowedHosts` 空白名单 → `SupplierHostMatch.Any` → `SupplierAddressGuard.Check` 对 `Any` 直接放行、连解析出的 IP 都不看，"空"等于"全开"，内网与云元数据地址照拉
+   - 改动1: `CrawlerEngine.Lifecycle.cs` 把 `SetPerDomainConcurrency` 包进 `if (config.PerDomainMaxConcurrency > 0)`，实体不改可空类型；`AdvancedCrawlConfiguration.cs` 注释改成与行为一致的说法
+   - 改动2: `DownloadResult` 新增 `FinalUrl`（空=本步无响应或无重定向），`AdvancedDownloader.BuildDownloadResultAsync` 加 `finalUrl` 参数并在 3xx 未跟随 / 304 / 二进制 / 文本 / 成功 5 处填充
+   - 改动3: `SupplierAddressGuard.Check` 把 `Any or Exact` 拆开 —— `Exact` 仍直接放行（点名即授权，含内网），`Any` 落到 `IsPrivateOrReserved` 通用校验；拒绝文案按匹配类型分岔，指明该改哪里
+   - 改动4（首次 E2E 才发现的补漏）: `FileSystemStorage` 是精简 DTO，给 `ContentMetadata` 加 `FinalUrl`，写侧 `SaveContentAsync` 与读侧 `TryReadResultByUrlAsync` 三处同改，否则字段只在内存有值、落盘即丢
+   - 关键取舍: 空白名单不改成"全拒"（出厂即空，会让所有既有部署升级即坏），而是"继续允许但补回地址校验" —— 公网零配置可用、内网必须精确点名；SQLite/MySQL 是列级映射，加 `FinalUrl` 列需 DDL 迁移，本批不碰 schema，读回为空由消费方 `?? Url` 兜底
+   - 实测（FinalUrl，修前 `6638159` 独立工作树 + 本地假站 `/a` → 302 `/b/`，正文含 `<a href="detail.html">`）: 修前 `downloadResult` **无 `finalUrl` 键**、`links` = `http://127.0.0.1:8721/detail.html`（基准落在根，`/b/` 丢了）→ 修后 `finalUrl` = `http://127.0.0.1:8721/b/`、`links` 与修前一致（本批只加字段不动解析基准）
+   - 实测（供应商白名单，本地假供应商记录请求次数）: 修前 + 空白名单 → `/list` 请求 1 次、池子 `count=2`；修后 + 空白名单 → `/list` 请求 **0 次**、池子 `count=0`、日志"解析到非公网地址 127.0.0.1…需要访问内网请精确写进 supplierAllowedHosts"；修后 + 白名单写 `127.0.0.1` → `/list` 请求 1 次、池子 `count=2`（证明是"必须点名"不是"禁内网"）
+   - 实测（并发上限，6 条 3 秒慢请求、appsettings 并发=4、请求体不传）: 修前 `peak=1`（6 条全串行）→ 修后 `peak=4`（正好等于配置值）
+   - 实测返工记录: 该场景前两次用 0.7s 响应只量到 1→2，排除 robots 后仍是 2；定位到 `SetDefaultRequestDelay` 对 `TimeSpan.Zero` **直接返回当前值**（只收紧不放宽），所以请求体传 `requestDelay="00:00:00"` 关不掉限速，实际每域名最小间隔仍是 appsettings 的 500ms，0.7s 响应被间隔稀释、稳态重叠本来就只有 2 —— 一直在量"节奏"没量到"上限"，把响应拉到 3s 才量准
+   - 边界: SQLite/MySQL 未加 `FinalUrl` 列（读回为空，退化为修前行为）；解析层未改用 `FinalUrl` 作基准（会改变抓取链接集合，单独一批验收）；`Exact` 分支仍不校验地址（点名即授权的刻意语义）；三条 E2E 全部本地假站，未对真实公网站点验证；`requestDelay` 传 0 关不掉限速属既有设计，本批不动
+   - 计数: 单测 947 → 951（+2 净增，另改写 2 个被推翻的旧断言：旧用例断言"空白名单不查地址、127.0.0.1 放行"；新增 CrawlerEngineRunScopeTests 门控不下发 `Times.Never`、AdvancedDownloaderRedirectTests 无重定向 `FinalUrl` 等于请求地址、FileSystemStorageTests 写读往返保留 `FinalUrl` 与旧数据缺键读回空串）
