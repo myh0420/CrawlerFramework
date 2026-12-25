@@ -84,6 +84,17 @@ jobs:
           "$hash  $($setup.Name)" | Out-File -FilePath deploy/installer/output/SHA256SUMS.txt -Encoding utf8NoBOM
           Get-Content deploy/installer/output/SHA256SUMS.txt
 
+      # 「能打出安装包」由 ISCC 保证，「装完能跑」只能真装一遍：静默安装 → 启动 →
+      # /health 200 → 停 → 静默卸载 → 断言主程序已消失。失败就不上传、不发布，
+      # 避免把一个装完起不来的包挂在 release 上。
+      - name: Smoke test the installer
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem deploy/installer/output -Filter *.exe | Select-Object -First 1
+          if (-not $setup) { throw 'output 里没有安装包' }
+          & ./Tools/smoke-test-installer.ps1 -InstallerPath $setup.FullName
+          if ($LASTEXITCODE -ne 0) { throw "冒烟测试退出码 $LASTEXITCODE" }
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
