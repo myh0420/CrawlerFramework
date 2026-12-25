@@ -30,3 +30,7 @@ TestResults/
 # 抓取产物与本地数据
 crawler_data/
 data/
+
+# 安装包构建产物（release workflow 生成，不进版本库）
+deploy/installer/publish/
+deploy/installer/output/

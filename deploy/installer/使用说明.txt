@@ -1,0 +1,77 @@
+﻿CrawlerFramework —— 使用说明
+================================
+
+一、启动
+双击桌面或开始菜单里的「CrawlerFramework」，会出现一个控制台窗口。
+窗口里会打印监听地址；看到 "Now listening on: http://127.0.0.1:5180" 之后，
+用浏览器打开：
+
+    http://127.0.0.1:5180
+
+控制台窗口需要一直开着：关掉窗口就是停止服务。
+（没有做成后台服务，是因为本地使用的场景下，能一眼看到日志比什么都重要。）
+
+
+二、数据放在哪
+默认在同目录下的 crawler_data 里：
+
+    crawler_data\content\      抓取结果（每页一个 JSON）
+    crawler_data\blobs\        超过 1MB 的原始页面字节（按内容哈希分目录）
+    crawler_data\metadata\     抓取状态、URL 状态
+
+备份就是整个 crawler_data 目录。注意 blobs 与 content 要一起备份：
+记录里只存相对路径，单独还原 content 会得到一堆指不到文件的引用。
+
+换存储位置：编辑 appsettings.json 的 crawlerConfig:Storage:fileSystemPath。
+一旦显式配了这个路径，blobs 会自动跟随到同一目录下（不会再跑到 C 盘的用户目录里）。
+
+
+三、改端口 / 开鉴权
+端口写在 appsettings.Production.json 的 Kestrel:Endpoints:Http:Url，改完重启程序。
+默认监听 127.0.0.1 —— 只有本机能访问。
+
+要让同一网段的机器访问：
+1. 把 127.0.0.1 改成 0.0.0.0
+2. 在 appsettings.json 里把 Monitor:ApiToken 填上一个足够长的随机串
+   （留空等于鉴权关闭，此时任何能连上端口的人都能操作抓取）
+
+
+四、关于"未知发布者"提示
+这个安装包没有代码签名证书。Windows SmartScreen 会提示
+「Windows 已保护你的电脑」。处理办法：点「更多信息」→「仍要运行」。
+
+安装包来源只有一处：https://github.com/myh0420/CrawlerFramework/releases
+每个版本旁边都有 SHA256SUMS.txt，可以在 PowerShell 里核对：
+
+    Get-FileHash .\CrawlerFramework-<版本>-win-x64.exe -Algorithm SHA256
+
+哈希对不上就别装。
+
+
+五、卸载
+设置 → 应用 → CrawlerFramework → 卸载。
+卸载过程中会问一次「是否同时删除抓取数据」：
+- 选「是」：连 crawler_data 一起删，不可恢复
+- 选「否」：保留数据，之后重装可以接着用
+
+默认按钮是「否」—— 数据比程序难重建。
+
+
+六、常见问题
+1) 端口被占用
+   启动后控制台报 "address already in use"。改 appsettings.Production.json 里的端口。
+
+2) 页面能打开但列表是空的
+   看控制台日志与 logs 目录。存储初始化失败时 /api/Monitor/statistics 会返回 503 并说明原因。
+
+3) 需要浏览器渲染（JS 页面）
+   安装包里带的是 Playwright 的驱动（.playwright 目录），不含浏览器本身 —— Chromium 有几百 MB，
+   捆进安装包会让每个只用静态页的人也付这份体积。
+   缺浏览器时启动自检会直接说出来（日志里是「未找到 Playwright Chromium」）。
+   要装的话，在程序目录（开始菜单 → 右键 CrawlerFramework → 打开文件所在位置）执行：
+
+       .\.playwright\node\win32_x64\node.exe .\.playwright\package\cli.js install chromium
+
+   装完重启程序。浏览器默认落在 %LOCALAPPDATA%\ms-playwright。
+   只用静态页的话不必装：请求体里把 enableJavascript 显式写成 false，
+   壳页会被按 shell-only 记账，不会去启动浏览器。

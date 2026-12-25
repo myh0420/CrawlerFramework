@@ -1,0 +1,35 @@
+﻿安装前必读
+==========
+
+1. 这个安装包没有代码签名
+   Windows 会提示「Windows 已保护你的电脑 / 未知发布者」。点「更多信息」→「仍要运行」即可。
+   没有任何方法能让它看起来"已签名"而实际上没签 —— 要消除这个提示需要一张代码签名证书。
+
+   安装包只从这一处发布：
+       https://github.com/myh0420/CrawlerFramework/releases
+
+   每个版本同时放出 SHA256SUMS.txt，核对方法：
+       Get-FileHash .\CrawlerFramework-<版本>-win-x64.exe -Algorithm SHA256
+
+2. 不需要预先安装 .NET
+   这是自包含（self-contained）版本，运行时已打进程序里，装完就能跑。
+   代价是安装包比较大（解压后约 300MB，主要是运行时与 Playwright 驱动）。
+
+3. 装在哪里、数据放哪里
+   默认装到当前用户目录：%LOCALAPPDATA%\Programs\CrawlerFramework
+   不需要管理员权限，也不会写 Program Files。
+
+   抓取数据在同目录的 crawler_data 下（content / blobs / metadata）。
+   之所以不装进 Program Files：默认数据目录是程序目录下的相对路径，
+   装到 Program Files 后普通用户对它没有写权限，第一次抓取就会失败。
+
+4. 卸载不会顺手删掉你的数据
+   卸载时会单独问一次「是否同时删除抓取数据」，默认按钮是「否」。
+   选「否」的话，重装同一版本可以接着用原来的数据。
+
+5. 端口
+   安装版固定监听 http://127.0.0.1:5180，只有本机能访问。
+   要改端口改 appsettings.Production.json；要让局域网访问，除了改成 0.0.0.0，
+   还必须把 appsettings.json 里的 Monitor:ApiToken 填上（留空等于鉴权关闭）。
+
+点「下一步」继续。
