@@ -2570,6 +2570,59 @@ A 对 C、B 对 D，两个方向都成立：决定性因素是**按站点那条�
 - `/robots.txt` 自身的请求不计入限速（每域一次，且是「先读规则再守规则」的前置），所以修后第 1 页距 robots 只有 75ms。
 - 「并发收到 1」由日志与单测确认，**没有单独构造「站点侧同时收到两个请求」的用例**；本次 E2E 观察到的串行化，主因是 2 秒间隔门控。
 
+
+### 7.43 retryableStatusCodes 接上白名单语义，并修掉 4xx 被重试两次的既有缺陷
+
+**问题**：配置里的 `retryPolicy.retryableStatusCodes`（初值 `["5xx","429","408"]`）从未被使用，实际生效的是内置**黑名单** `[400,404,405,410,413,422]`。两套判据方向相反，403、451 上结论冲突（白名单下不重试、黑名单下重试）。
+
+**取舍**：直接接上并把默认值留着，会让升级后 401/403/451 静默从「重试」变「不重试」。所以改成「没表态就沿用黑名单、显式写了才按白名单」：
+
+1. `RetryableStatusCodes` 默认值改为空数组。已确认所有 `appsettings*.json` 都没写过这个键，不改变现有部署行为。
+2. `HttpStatusPolicy.IsRetryable(int statusCode, IReadOnlyList<string>? codes)`：空/null → 旧黑名单；状态码 `<= 0`（DNS 失败/连接被拒/超时，没到 HTTP 层）→ 恒可重试；整表全坏值 → 退回黑名单；有有效项未命中 → 不重试。
+3. 新增 `HttpStatusPolicy.IsRetryableItem`，只认两种写法：三位具体码（`403`）与「一位数字 + 两个 x」（`5xx`，段号限 1~5）。范围写法 `500-599` 不支持，判为坏值跳过。
+4. 三段回落：请求体 → DI 配置 → 黑名单。`RunRetryOptions` 加第三参数 `RetryableStatusCodes`（默认 null，不覆盖当前值）；引擎侧另存一份副本，避免「下载器按白名单不重试、引擎按黑名单又投回队列」。
+5. `RunConfigAudit.PartiallyApplied` 移除该项，`Note` 改为 retryPolicy 五个字段都认请求体。
+
+**顺带修的既有缺陷**：4xx 在 `DownloadInternalAsync` 里是**抛 `DownloadException`** 出来的，走 catch 块，并没经过「返回 `IsSuccess=false`」那条分支里的 `IsPermanentFailure` 判定 —— 于是 404 一路进重试策略，被打两次（日志 `attempt 2 after 4500ms`、`attempt 3 after 6750ms`）。现在在 `shouldRetry` 之前加一道：若是带 `StatusCode` 的 `DownloadException` 且当前策略判定不可重试，记指标、打 warning（`skip in-downloader retries`）、直接返回失败结果。429/416/413 在前面的专门分支处理，不受影响。
+
+**实测**（假站三路径固定返回 403/404/500，每次请求追加 hits 记录；`maxDepth=0`、`maxConcurrentTasks=1`、`respectCrawlDelay=false`、`retryPolicy.maxRetries=1`）：
+
+| 场景 | 修前 | 修后 |
+| --- | --- | --- |
+| `/p404` 默认策略 | **2 次** | **1 次** |
+| `/p403` 默认策略 | 4 次 | 3 次 |
+| `/p403` + 白名单 `["5xx"]` | 修前无此概念 | **1 次** |
+
+`/p403` 那一行修前修后都 >1，方向一致；具体次数差异来自时间窗截断，不作判据。
+
+**单测**：979 → **1007**。新增 `HttpStatusPolicyRetryableTests`（21 例）、`NonRetryableStatusTests`（5 例，用 TcpListener 假站按**服务端实际被打次数**判定）；`RetryPolicyWiringTests` +2（三态覆盖语义、`HeadlessFallbackDownloader` 转发）。修前红/修后绿：把测试文件复制到改动前工作树，`失败: 2，通过: 3`。
+
+**边界**：范围写法不支持；状态码 `<= 0` 恒可重试这条压过白名单，目前没有关掉它的开关；白名单只影响「是否重试」，不影响「是否算失败」。
+
+### 7.44 Retry-After 三处并表；存储建不出目录时进程不再退出
+
+**问题一**：`Retry-After` 有三个来源（初始化中、初始化失败、运行期瞬时读失败），各写各的数字。**不该并成一个数** —— 初始化中会自己好（5 秒）、初始化失败是终态（60 秒，重启前重试无意义），硬并会误导客户端。该并的是**定义点**。
+
+**改动**：新增 `CrawlerCore\Diagnostics\StorageRetryAfter.cs` 收口四档：`InitializingSeconds = 5`、`InitializationFailedSeconds = 60`、`ReadTransientSeconds = 5`、`ReadDeterministicSeconds = null`。确定性故障用 `null` 而非 `0`（有的客户端把 `Retry-After: 0` 理解成「立刻重试」）。`StorageReadinessGate`、`StorageReadFailure` 改为引用这张表。
+
+**问题二（本次 E2E 撞出的既有严重缺陷）**：一个建不出来的存储目录能让**整个进程直接退出**。用「已存在的文件路径当存储目录」实测，进程抛 `Unhandled exception. System.IO.IOException: Cannot create ...` 并退出 —— 根因是 `FileSystemStorage` 构造函数里做 IO 且会抛，而宿主启动时同步解析 `IStorageProvider`（`BlobGarbageCollector` 单例工厂 + 三个后台清理服务构造函数都注入它），异常冒到 `Main`。讽刺的是启动自检其实捕获了这个异常、`Failed` 档与 `Retry-After: 60` 也都写好了，但进程在能回答任何请求之前就死了。
+
+**修法**（不动 DI 注册）：构造函数把 `EnsureDirectories()` 包 `try/catch`，只捕 `IOException`/`UnauthorizedAccessException`/`ArgumentException`/`NotSupportedException` 这类环境问题，异常存进 `directoryError` 字段并记 error 日志，**不抛**；`InitializeAsync()` 开头若 `directoryError` 非 null 则重新建目录并**抛出**，由 `StorageStartupBootstrap` 的 `catch → MarkFailed` 接住。这段必须放在 `CleanupStaleTempFiles()` 之前（目录不存在时清理遍历会先失败）。
+
+**实测**（同一个「以文件占住目录」的场景）：
+
+| | 修前 | 修后 |
+| --- | --- | --- |
+| 进程存活 | 否（`Unhandled exception`，连接被拒） | **是** |
+| `GET /api/Monitor/statistics` | 无响应 | **503** + `Retry-After: 60`，`storageState: "Failed"`、`retryable: true` |
+| `GET /health` | 无响应 | 503 |
+| `GET /ready` | 无响应 | 503（`state: "Failed"` + 具体错误文本） |
+
+**单测**：1007 → **1015**。新增 `StorageRetryAfterTests`（5 例，用相对关系断言，调参不误报）、`FileSystemStorageDeferredInitTests`（3 例：构造不抛 / 初始化仍抛 `IOException` / 构造后被腾出来则初始化成功）。修前红/修后绿：同一 filter 在改动前工作树 `失败: 3，通过: 0`，修后 `通过: 3`。
+
+**边界**：`/ready` 的 503 不带 `Retry-After`（探活本就按固定间隔轮询）；构造期只捕环境类异常，别的类型仍会冒到宿主（有意）；进 `Failed` 后不周期重试，目录恢复仍需重启进程。
+
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。

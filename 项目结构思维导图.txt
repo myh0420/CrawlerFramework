@@ -204,7 +204,7 @@
     │   ├── Program.cs
     │   ├── Program_UseConfig.cs
     │   └── Example/CrawlerDownloaderExample.cs
-    ├── CrawlerCore.Tests                     # 979 个测试
+    ├── CrawlerCore.Tests                     # 1015 个测试
     │   ├── AI/                               # LLM 调用与注册
     │   ├── Configuration/                    # 默认值
     │   ├── Downloader/                       # 下载器 / 接口捕获 / 浏览器定位
@@ -1181,4 +1181,27 @@ CrawlerMonitor
    - 日志证据: 修后 `robots.txt 声明 Crawl-delay=2s，域名 <host> 的最小请求间隔按 2s 生效、并发收到 1（配置值 0.5s）`；修前同句无"并发收到 1"
    - 边界: `RecordDomainDispatch` 只在引擎三处，新增下载入口漏补不报错、只静默退回按放行计时；每域只写一次（`crawlDelayApplied`），robots 缓存重取后站方撤了声明并发仍为 1 直到重启；`/robots.txt` 自身请求不计入限速（修后第 1 页距 robots 仅 75ms）；"并发收到 1"由日志与单测确认，**未单独构造站点侧同时收到两个请求的用例**，本次串行化主因是 2 秒间隔门控
    - 计数: 单测 975 → 979（+4：按发出计时而非放行 / 无发出记录时行为不变 / 剩余冷却取更晚锚点 / 按域收并发）
-   - Rust 重写提示: 这类缺陷不在类型签名与错误处理里，只活在"这个时间戳记的是哪一刻"的隐含约定中，移植几乎必然继续记在放行点；要挡只能让间隔判定接受显式 `DispatchRecord`（grant + dispatch 两时刻）而非一个 `DateTime`，编译器能挡、注释挡不住
+   - Rust 重写提示: 这类缺陷不在类型签名与错误处理里，只活在"这个时间戳记的是哪一刻"的隐含约定中，移植几乎必然继续记在放行点；要挡只能让间隔判定接受显式 `DispatchRecord`（grant + dispatch 两时刻）而非一个 `DateTime`，编译器能挡、注释挡不住- 功能点 85: `retryableStatusCodes` 接上白名单语义 —— 并修掉 4xx 走异常通道被重试两次的既有缺陷
+   - 问题: 配置项 `retryPolicy.retryableStatusCodes`（初值 `["5xx","429","408"]`，白名单语义）从未被使用，实际生效的是内置黑名单 `PermanentFailureStatusCodes = [400,404,405,410,413,422]`；两套判据方向相反，403 / 451 上结论冲突（白名单下不重试、黑名单下重试）
+   - 三处调用点: 引擎决定是否投回队列（`CrawlerEngine.Workers.cs`）、下载器内部重试循环（`AdvancedDownloader.cs`）、是否起浏览器重放（`HeadlessRenderPolicy.cs`）——必须给同一答案，否则"下载器判定不重试、引擎又投回队列"
+   - 取舍: 默认值改为空数组 `[]`（空＝不表态＝沿用黑名单，与升级前逐码一致），显式写了才按白名单；若照原默认值直接接上，升级后 401/403/451 会从"重试"静默变"不重试"、无声削弱反爬重试能力。已确认所有 `appsettings*.json` 都没写过该键，改默认不改变现有部署
+   - `IsRetryable(int, IReadOnlyList<string>?)` 四条规则: 空/null → 旧黑名单；状态码 `<= 0`（DNS 失败/连接被拒/超时，没到 HTTP 层）→ 恒 `true`（否则一条 `["5xx"]` 把所有网络抖动判成永久失败）；整表全坏值 → 退回黑名单；有有效项未命中 → `false`
+   - `IsRetryableItem` 只认两种写法: 三位具体码（`403`）+「一位数字加两个 x」的段（`5xx`，段号限 1~5）；范围写法 `500-599` 不支持、判坏值跳过——猜错方向的代价是"该重试的没重试"且不报错，与其猜不如明确不支持
+   - 三段回落: 请求体 `RunRetryOptions.RetryableStatusCodes` → DI 配置 → 黑名单；`RunRetryOptions` 加第三位置参数（默认 null），`ApplyRetryPolicy` 里 `is { } codes` 才覆盖（null 不覆盖、沿用当前值，与 `maxRetries` 语义一致）；引擎侧另存 `runRetryableStatusCodes` 副本
+   - 审计: `RunConfigAudit.PartiallyApplied` 移除 `"RetryPolicy.RetryableStatusCodes"`，`Note` 改为 retryPolicy 五个字段都认请求体
+   - 顺带修的既有缺陷: 4xx 在 `DownloadInternalAsync` 里是**抛 `DownloadException`**，走 catch 块，而 `IsPermanentFailure` 判定只写在"返回 `IsSuccess=false`"那条 else 分支里——于是 4xx 绕过永久失败判定、进重试策略被打两次（`attempt 2 after 4500ms`、`attempt 3 after 6750ms`），三倍流量换同一个 404
+   - 修法: 在 `shouldRetry` 之前补一道——`lastException` 是带 `StatusCode` 的 `DownloadException` 且当前策略判不可重试，则记指标、打 warning（`skip in-downloader retries`）、直接返回 `IsSuccess=false`；429 / 416 / 413 在前面的专门分支处理，不走到这道
+   - 实测（假站三路径固定 403/404/500，每次请求追加 hits；`maxDepth=0`、`maxConcurrentTasks=1`、`respectCrawlDelay=false`、`maxRetries=1`）: `/p404` 修前 **2 次** → 修后 **1 次**；`/p403` 4 次 → 3 次（都 >1，方向一致，次数差异来自时间窗截断、不作判据）；`/p403` + 白名单 `["5xx"]` → **1 次**
+   - 日志证据（修后 `/p404`）: `Download failed ... (attempt 1)` → `HTTP 404 ... is not retryable under the current policy, skip in-downloader retries` → `Download failed ... with HTTP 404 (retryable: False)` → `URL failed permanently (non-retryable)`
+   - 计数: 单测 979 → 1007（+21 `HttpStatusPolicyRetryableTests` / +5 `NonRetryableStatusTests`（TcpListener 按服务端实际被打次数判定）/ +2 `RetryPolicyWiringTests`）；修前红绿证明 = 测试文件复制到改动前工作树跑同一 filter 得 `失败: 2，通过: 3`
+   - 边界: 范围写法不支持；状态码 `<= 0` 恒可重试压过白名单且**没有关闭开关**；白名单只影响"是否重试"不影响"是否算失败"；引擎与下载器各持一份同值副本，改动必须两边一起动
+- 功能点 86: `Retry-After` 三处并表 + 存储建不出目录时进程不再退出
+   - 问题一: 三处给 `Retry-After`（初始化中 / 初始化失败 / 运行期瞬时读失败）各写各的数字；**不该并成一个数**——初始化中会自己好（5s）、初始化失败是终态（60s，重启前重试无意义），硬并会误导客户端做无意义轮询。该并的是**定义点**
+   - 改动: 新增 `CrawlerCore\Diagnostics\StorageRetryAfter.cs` 收口四档——`InitializingSeconds = 5`、`InitializationFailedSeconds = 60`、`ReadTransientSeconds = 5`、`ReadDeterministicSeconds = null`（用 null 不用 0：有的客户端把 `Retry-After: 0` 理解成"立刻重试"，那正好是反向效果）；`StorageReadinessGate`、`StorageReadFailure`、`StorageUnavailablePayload` 改为引用
+   - 问题二（E2E 撞出的既有严重缺陷）: 用「已存在的文件路径当存储目录」造初始化失败，进程**直接退出**——`Unhandled exception. System.IO.IOException: Cannot create ...`，栈 `FileSystemStorage.EnsureDirectories()` → `FileSystemStorage..ctor()` → `AddFileSystemStorage` → `Program.<Main>`。根因是构造函数里做 IO 且会抛，而宿主启动时同步解析 `IStorageProvider`（`BlobGarbageCollector` 单例工厂 + 三个后台清理服务构造函数都注入它）
+   - 讽刺之处: 启动自检其实捕获了异常（日志有"存储: Unavailable | 目录不可写"），`Failed` 档 / `Retry-After: 60` / `storageState: "Failed"` 整套降级设计早已写好——但进程在能回答第一个请求之前就死了。**降级设计的前提是进程还活着**
+   - 修法（不动 DI 注册）: 构造函数把 `EnsureDirectories()` 包 `try/catch`，只捕 `IOException` / `UnauthorizedAccessException` / `ArgumentException` / `NotSupportedException` 这类环境问题，异常存进 `directoryError` 字段并记 error 日志、**不抛**；`InitializeAsync()` 开头若 `directoryError` 非 null 则重新建目录并**抛出**，由 `StorageStartupBootstrap` 已有的 `catch → MarkFailed` 接住；这段必须在 `CleanupStaleTempFiles()` **之前**（目录不存在时清理遍历会先失败）
+   - 实测（同一个「以文件占住目录」场景）: 修前进程退出、连接被拒；修后进程存活，`GET /api/Monitor/statistics` → **503** + `Retry-After: 60`，body `storageState: "Failed"`、`storageReady: false`、`retryable: true`、`retryAfterSeconds: 60`；`/health` 503；`/ready` 503（`state: "Failed"` + 错误文本）
+   - 计数: 单测 1007 → 1015（+5 `StorageRetryAfterTests`（相对关系断言、调参不误报）/ +3 `FileSystemStorageDeferredInitTests`）；修前红绿证明 = 同一 filter 在改动前工作树 `失败: 3，通过: 0`，修后 `通过: 3`
+   - 边界: `/ready` 的 503 不带 `Retry-After`（探活本就按固定间隔轮询）；构造期只捕环境类异常，别的类型仍冒到宿主（有意）；进 `Failed` 后不周期重试，目录恢复仍需重启；只测文件系统后端，SQLite / MySQL / MongoDB 构造期是否有同类 IO **未逐个复核**
+   - Rust 重写提示: `new()` 返回 `Result` 能把错误推到 `main`，但 `main` 里 `.unwrap()` 进程照样退出——决定成败的不是语言而是那条架构约定：**基础设施可用性检查必须晚于 HTTP 监听，且失败只能降级、不能终止进程**；这条属"语言帮不上忙、靠约定"的部分，不能算进 Rust 的类型安全红利
