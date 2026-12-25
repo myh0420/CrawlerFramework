@@ -60,6 +60,23 @@ jobs:
           $size = [math]::Round(((Get-ChildItem deploy/installer/publish -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), 1)
           "publish 产物总大小：$size MB"
 
+      # 桌面窗口（WebView2 壳）装进 publish\desktop：iss 的 [Files] 一起收进去，
+      # 快捷方式指的就是这个 exe，它启动时自己拉起同目录上一级（{app}）的 CrawlerMonitor.exe
+      - name: Publish desktop shell
+        shell: pwsh
+        run: |
+          dotnet publish CrawlerDesktop/CrawlerDesktop.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishReadyToRun=true `
+            -o deploy/installer/publish/desktop
+
+          Get-ChildItem deploy/installer/publish/desktop -Recurse -Filter *.pdb -File | Remove-Item -Force
+
+          $shellExe = 'deploy/installer/publish/desktop/CrawlerDesktop.exe'
+          if (-not (Test-Path $shellExe)) { throw '桌面壳没有产出 CrawlerDesktop.exe' }
+          $shellSize = [math]::Round(((Get-ChildItem deploy/installer/publish/desktop -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), 1)
+          "桌面壳总大小：$shellSize MB"
+
       - name: Build installer
         shell: pwsh
         run: |
@@ -113,10 +130,12 @@ jobs:
           $notes = @(
             "CrawlerFramework $version —— Windows x64 安装包（自包含，无需预装 .NET）",
             "",
+            "- 两种用法：开始菜单「CrawlerFramework」是桌面窗口（内嵌监控页，不用开浏览器）；「CrawlerFramework（浏览器模式）」只启动本地服务，用浏览器访问",
             "- 未签名：SmartScreen 会提示「未知发布者」，安装向导首页写了处理办法",
+            "- 桌面窗口需要 Microsoft Edge WebView2 运行时（Win10/11 一般自带；缺了安装时会提示，此时用浏览器模式即可）",
             "- 安装后监听 http://127.0.0.1:5180 ，只有本机可访问",
             "- 不需要管理员权限，装在 %LOCALAPPDATA%\Programs\CrawlerFramework",
-            "- 卸载时单独询问是否删除抓取数据，默认保留",
+            "- 关窗口默认停止本地服务（可改选最小化到托盘），卸载时单独询问是否删除抓取数据",
             "- 校验哈希见 SHA256SUMS.txt"
           ) -join "`n"
 

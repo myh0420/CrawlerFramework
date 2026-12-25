@@ -32,4 +32,14 @@
    要改端口改 appsettings.Production.json；要让局域网访问，除了改成 0.0.0.0，
    还必须把 appsettings.json 里的 Monitor:ApiToken 填上（留空等于鉴权关闭）。
 
+6. 两种启动方式，桌面窗口需要 WebView2
+   开始菜单里有两条：
+       CrawlerFramework              → 桌面窗口，监控页内嵌，不用开浏览器（推荐）
+       CrawlerFramework（浏览器模式） → 只启动本地服务，用浏览器访问 127.0.0.1:5180
+
+   桌面窗口用的是 Microsoft Edge WebView2 运行时。Win10/Win11 一般自带；
+   如果安装时提示「没有检测到 WebView2 运行时」，可以直接继续装 —— 装完后用
+   浏览器模式即可，或者从下面这个官方地址补装运行时再回来用桌面窗口：
+       https://go.microsoft.com/fwlink/p/?LinkId=2124703
+
 点「下一步」继续。

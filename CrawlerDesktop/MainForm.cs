@@ -1,0 +1,401 @@
+using System.Diagnostics;
+using System.Drawing;
+using System.Windows.Forms;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+namespace CrawlerFramework.CrawlerDesktop;
+
+/// <summary>
+/// 主窗口：内嵌 WebView2 显示监控页，底部状态栏给后端状态，托盘常驻可最小化。
+/// </summary>
+internal sealed class MainForm : Form
+{
+    private readonly BackendLauncher _backend;
+    private readonly WebView2 _webView = new() { Dock = DockStyle.Fill, Visible = false };
+    private readonly Label _overlay = new()
+    {
+        Dock = DockStyle.Fill,
+        TextAlign = ContentAlignment.MiddleCenter,
+        BackColor = SystemColors.Window,
+        ForeColor = SystemColors.ControlText,
+        Text = "正在准备…",
+    };
+
+    private readonly ToolStripStatusLabel _statusLabel = new() { Text = "正在准备…" };
+    private readonly NotifyIcon _tray;
+    private bool _backendStartedByShell;
+    private bool _closingAllowed;
+    private bool _browserOpenedFromTrayHint;
+
+    public MainForm()
+    {
+        var appDirectory = ResolveAppDirectory();
+        _backend = new BackendLauncher(appDirectory);
+
+        Text = "CrawlerFramework";
+        StartPosition = FormStartPosition.CenterScreen;
+        MinimumSize = new Size(1024, 700);
+
+        // 首页 .container 上限 1200，加 body 左右各 20 内边距共 1240；
+        // 窗口比这窄时按比例缩网页（见 FitZoom），否则底部会一直挂横向滚动条
+        ClientSize = new Size(1440, 900);
+        _overlay.Font = new Font("Microsoft YaHei UI", 11F);
+
+        // 停靠顺序靠 z-order：Fill 先进，Top/Bottom 后进，覆盖层最后进（盖在网页上）
+        Controls.Add(_webView);
+        Controls.Add(_overlay);
+        Controls.Add(BuildToolStrip());
+        Controls.Add(BuildStatusStrip());
+        _webView.SizeChanged += (_, _) => _ = CheckPageWidthAsync();
+
+        _tray = BuildTrayIcon();
+    }
+
+    /// <summary>这次关闭是「停止服务并退出」，不需要再问。</summary>
+    private bool BackendOwnedByShell => _backendStartedByShell && _backend.OwnsRunningBackend;
+
+    protected override async void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        await InitializeAsync().ConfigureAwait(true);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (_closingAllowed || !BackendOwnedByShell)
+        {
+            _backend.Dispose();
+            base.OnFormClosing(e);
+            return;
+        }
+
+        var answer = MessageBox.Show(
+            "关闭窗口会停止本地服务，正在进行的抓取会被中断。" + Environment.NewLine + Environment.NewLine +
+            "「是」停止服务并退出" + Environment.NewLine +
+            "「否」最小化到托盘，服务继续运行" + Environment.NewLine +
+            "「取消」什么都不做",
+            "CrawlerFramework",
+            MessageBoxButtons.YesNoCancel,
+            MessageBoxIcon.Question,
+            MessageBoxDefaultButton.Button1);
+
+        if (answer == DialogResult.Cancel)
+        {
+            e.Cancel = true;
+
+            return;
+        }
+
+        if (answer == DialogResult.No)
+        {
+            e.Cancel = true;
+            Hide();
+            ShowTrayHintOnce();
+
+            return;
+        }
+
+        _closingAllowed = true;
+        _backend.Dispose();
+        base.OnFormClosing(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _tray.Visible = false;
+            _tray.Dispose();
+            _webView.Dispose();
+            _backend.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+
+    private static string ResolveAppDirectory()
+    {
+        // 本地调试用：壳在 bin\Debug、后端在别处时，用环境变量指过去
+        var overrideDirectory = Environment.GetEnvironmentVariable("CRAWLER_DESKTOP_APPDIR");
+        if (!string.IsNullOrWhiteSpace(overrideDirectory) && Directory.Exists(overrideDirectory))
+        {
+            return overrideDirectory;
+        }
+
+        var baseDirectory = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
+        if (File.Exists(Path.Combine(baseDirectory, "CrawlerMonitor.exe")))
+        {
+            return baseDirectory;
+        }
+
+        // 安装形态：壳在 {app}\desktop，后端在 {app}
+        var parent = Directory.GetParent(baseDirectory)?.FullName;
+        if (parent is not null && File.Exists(Path.Combine(parent, "CrawlerMonitor.exe")))
+        {
+            return parent;
+        }
+
+        return baseDirectory;
+    }
+
+    private static string WebViewDataFolder => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "CrawlerFramework",
+        "WebView2");
+
+    private static void OpenInBrowser(string? url = null)
+    {
+        var target = string.IsNullOrWhiteSpace(url) ? BackendLauncher.AppUrl : url;
+        try
+        {
+            Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                $"打开浏览器失败：{ex.Message}" + Environment.NewLine + Environment.NewLine + target,
+                "CrawlerFramework",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+    }
+
+    private ToolStrip BuildToolStrip()
+    {
+        var strip = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(6, 2, 6, 2) };
+
+        var reload = new ToolStripButton("刷新") { ToolTipText = "重新加载监控页" };
+        reload.Click += (_, _) =>
+        {
+            if (_webView.CoreWebView2 is not null)
+            {
+                _webView.Reload();
+            }
+        };
+
+        var browser = new ToolStripButton("在浏览器打开") { ToolTipText = "用系统默认浏览器打开同一个服务（桌面与 Web 两个入口共用后端）" };
+        browser.Click += (_, _) => OpenInBrowser();
+
+        var appData = new ToolStripButton("数据目录") { ToolTipText = "打开 crawler_data 所在目录" };
+        appData.Click += (_, _) => OpenFolder(Path.Combine(_backend.LogDirectory, ".."));
+
+        var logs = new ToolStripButton("日志目录") { ToolTipText = "打开 logs 目录" };
+        logs.Click += (_, _) => OpenFolder(_backend.LogDirectory);
+
+        strip.Items.Add(reload);
+        strip.Items.Add(new ToolStripSeparator());
+        strip.Items.Add(browser);
+        strip.Items.Add(new ToolStripSeparator());
+        strip.Items.Add(appData);
+        strip.Items.Add(logs);
+
+        return strip;
+    }
+
+    private StatusStrip BuildStatusStrip()
+    {
+        var strip = new StatusStrip();
+        strip.Items.Add(_statusLabel);
+
+        return strip;
+    }
+
+    private NotifyIcon BuildTrayIcon()
+    {
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("打开窗口", null, (_, _) => RestoreFromTray());
+        menu.Items.Add("在浏览器打开", null, (_, _) => OpenInBrowser());
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("退出", null, (_, _) =>
+        {
+            _closingAllowed = true;
+            Close();
+        });
+
+        var icon = new NotifyIcon
+        {
+            Icon = SystemIcons.Application,
+            Text = "CrawlerFramework",
+            Visible = true,
+            ContextMenuStrip = menu,
+        };
+        icon.DoubleClick += (_, _) => RestoreFromTray();
+
+        return icon;
+    }
+
+    private async Task InitializeAsync()
+    {
+        try
+        {
+            Directory.CreateDirectory(WebViewDataFolder);
+            var environment = await CoreWebView2Environment.CreateAsync(null, WebViewDataFolder);
+            await _webView.EnsureCoreWebView2Async(environment);
+
+            var core = _webView.CoreWebView2;
+            core.Settings.AreDevToolsEnabled = false;
+            core.Settings.IsStatusBarEnabled = false;
+            core.Settings.IsZoomControlEnabled = false;
+            core.NewWindowRequested += OnNewWindowRequested;
+            core.NavigationCompleted += OnNavigationCompleted;
+            _webView.ZoomFactor = 1.0;
+        }
+        catch (Exception ex)
+        {
+            ShowFailure(
+                "WebView2 内核没能初始化（系统可能缺少 Microsoft Edge WebView2 Runtime）。",
+                ex);
+
+            return;
+        }
+
+        try
+        {
+            var progress = new Progress<string>(text => _overlay.Text = text);
+            var result = await _backend.EnsureBackendAsync(progress, CancellationToken.None);
+            _backendStartedByShell = _backend.OwnsRunningBackend;
+            _statusLabel.Text = result;
+            _webView.Source = new Uri(BackendLauncher.AppUrl);
+            _webView.Visible = true;
+            _overlay.Visible = false;
+        }
+        catch (Exception ex)
+        {
+            ShowFailure("没能连上本地服务。", ex);
+        }
+    }
+
+    private void OnNewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
+    {
+        // 页面里的 target=_blank 走系统浏览器：在壳里开第二个 WebView 没有意义
+        e.Handled = true;
+        OpenInBrowser(e.Uri);
+    }
+
+    private async void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
+    {
+        if (!e.IsSuccess)
+        {
+            return;
+        }
+
+        try
+        {
+            // 首页图表在首次渲染时按当时视口宽度把 canvas 定死，
+            // 页面加载完补一次 resize，让它按窗口实际宽度重算
+            await Task.Delay(250);
+            await _webView.CoreWebView2.ExecuteScriptAsync("window.dispatchEvent(new Event('resize'));");
+            await CheckPageWidthAsync();
+        }
+        catch
+        {
+            // 注入失败不影响使用：最多留下一条横向滚动条
+        }
+    }
+
+    /// <summary>
+    /// 记一行页面宽度日志：scrollWidth 大于 innerWidth 就说明监控页又出了横向滚动条。
+    /// 只观察不改布局 —— 溢出根因在页面 CSS，壳里去缩放网页只会让字变小还治不好。
+    /// </summary>
+    private const string OverflowProbeScript =
+        "JSON.stringify([document.documentElement.scrollWidth, window.innerWidth])";
+
+    private async Task CheckPageWidthAsync()
+    {
+        var core = _webView.CoreWebView2;
+        if (core is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await Task.Delay(150);
+            var json = await core.ExecuteScriptAsync(OverflowProbeScript);
+            var parts = json?.Trim().Trim('"').Trim('[', ']').Split(',');
+            if (parts is null || parts.Length != 2)
+            {
+                return;
+            }
+
+            var overflow = double.TryParse(parts[0], out var scrollWidth) &&
+                double.TryParse(parts[1], out var innerWidth) &&
+                scrollWidth > innerWidth + 1;
+            LogShell($"页面宽度 scrollWidth={parts[0]}, innerWidth={parts[1]}, 横向溢出={(overflow ? "是" : "否")}");
+        }
+        catch (Exception ex)
+        {
+            LogShell("页面宽度检查失败：" + ex.Message);
+        }
+    }
+
+    private void LogShell(string message)
+    {
+        try
+        {
+            Directory.CreateDirectory(_backend.LogDirectory);
+            File.AppendAllText(
+                Path.Combine(_backend.LogDirectory, "desktop-shell.log"),
+                $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}{Environment.NewLine}");
+        }
+        catch
+        {
+            // 日志失败不影响界面
+        }
+    }
+
+    private void ShowFailure(string headline, Exception exception)
+    {
+        _statusLabel.Text = "启动失败";
+        _overlay.Text =
+            headline + Environment.NewLine + Environment.NewLine +
+            exception.Message + Environment.NewLine + Environment.NewLine +
+            "可以点击上方「在浏览器打开」改用浏览器方式（后端若是被本窗口拉起的，失败时已经退出）。" + Environment.NewLine +
+            "日志目录：" + _backend.LogDirectory;
+        _overlay.Visible = true;
+        _overlay.BringToFront();
+    }
+
+    private void RestoreFromTray()
+    {
+        Show();
+        WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    private void ShowTrayHintOnce()
+    {
+        if (_browserOpenedFromTrayHint)
+        {
+            return;
+        }
+
+        _browserOpenedFromTrayHint = true;
+        _tray.ShowBalloonTip(
+            4000,
+            "CrawlerFramework 仍在运行",
+            "服务继续在后台跑。双击托盘图标可以重新打开窗口。",
+            ToolTipIcon.Info);
+    }
+
+    private static void OpenFolder(string path)
+    {
+        try
+        {
+            var full = Path.GetFullPath(path);
+            if (!Directory.Exists(full))
+            {
+                MessageBox.Show($"目录还不存在：{full}", "CrawlerFramework", MessageBoxButtons.OK, MessageBoxIcon.Information);
+
+                return;
+            }
+
+            Process.Start(new ProcessStartInfo(full) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"打开目录失败：{ex.Message}", "CrawlerFramework", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+}

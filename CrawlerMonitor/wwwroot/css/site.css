@@ -29,3 +29,9 @@ body {
 .form-floating > .form-control-plaintext:focus::placeholder, .form-floating > .form-control:focus::placeholder {
   text-align: start;
 }
+
+/* 首页 footer 沿用脚手架模板结构，比视口宽出约 20px（body 左右内边距没算进去），
+   页面因此常驻一条横向滚动条；这里只抑制横向溢出，不动 footer 自身定位。 */
+html {
+  overflow-x: clip;
+}

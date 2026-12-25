@@ -13,13 +13,19 @@
     1. 安装验证（-InstallerPath）：静默安装到 -TargetDir → 启动 → 轮询 /health →
        停进程 → 静默卸载 → 断言主程序已消失。CI 上跑这个。
     2. 应用验证（-AppDir）：跳过安装/卸载，直接启动给定目录 → 轮询 /health → 停进程.
-       本地没有 Inno Setup、又不想下 85 MB 安装包时用它验「启动这一段」。
+       本地没有 Inno Setup、又不想下完整安装包时用它验「启动这一段」。
+
+    启动入口默认走桌面壳（desktop\CrawlerDesktop.exe，它自己拉起后端）；用 -BrowserMode
+    强制走浏览器模式（直接起 CrawlerMonitor.exe）。目录里没有壳时自动退回浏览器模式.
 
 .PARAMETER InstallerPath
     要验证的安装包（Inno Setup 生成的 .exe）.
 
 .PARAMETER AppDir
     已经存在的程序目录（用于跳过安装/卸载的应用验证）.
+
+.PARAMETER BrowserMode
+    直接启动 CrawlerMonitor.exe，不经过桌面壳.
 
 .PARAMETER TargetDir
     安装目标目录；默认 %TEMP%\cf-installer-smoke.
@@ -50,6 +56,8 @@ param(
 
     [Parameter(Mandatory, ParameterSetName = 'App')]
     [string]$AppDir,
+
+    [switch]$BrowserMode,
 
     [string]$TargetDir = (Join-Path $env:TEMP 'cf-installer-smoke'),
     [string]$HealthUrl = 'http://127.0.0.1:5180/health',
@@ -115,9 +123,16 @@ if ($PSCmdlet.ParameterSetName -eq 'Installer') {
 
     $AppDir = $TargetDir
 
-    # 安装包里绝不能带爬取数据：带了说明 [Files] 的 Excludes 失效
-    if (Test-Path (Join-Path $AppDir 'crawler_data')) {
-        throw '安装目录里出现 crawler_data，安装包把开发机的爬取数据打进去了'
+    # 安装包里绝不能带爬取数据。注意判据是「文件」：Inno 的 createallsubdirs 会给源目录里
+    # 每个子目录都建出对应目录，所以 crawler_data 这个空壳会存在，里面必须是空的。
+    $dataDir = Join-Path $AppDir 'crawler_data'
+    if (Test-Path $dataDir) {
+        $leaked = @(Get-ChildItem -LiteralPath $dataDir -Recurse -File)
+        if ($leaked.Count -gt 0) {
+            throw "安装目录里出现 $($leaked.Count) 个 crawler_data 文件，安装包把开发机的爬取数据打进去了：$($leaked[0].FullName)"
+        }
+
+        Write-Host '    crawler_data 只是空目录，没有数据文件'
     }
 }
 
@@ -126,8 +141,16 @@ if (-not (Test-Path $exe)) {
     throw "程序目录里没有 $exeName：$AppDir"
 }
 
-Write-Step "启动：$exe"
-$app = Start-Process -FilePath $exe -WorkingDirectory $AppDir -PassThru
+# 默认走桌面壳：壳能显示出界面才说明 WebView2、后端拉起、端口三件事都对
+$shellExe = Join-Path (Join-Path $AppDir 'desktop') 'CrawlerDesktop.exe'
+$useShell = (-not $BrowserMode) -and (Test-Path $shellExe)
+
+Write-Step $(if ($useShell) { "启动桌面壳：$shellExe" } else { "启动浏览器模式：$exe（程序目录里没有壳，或指定了 -BrowserMode）" })
+$app = if ($useShell) {
+    Start-Process -FilePath $shellExe -WorkingDirectory $AppDir -PassThru
+} else {
+    Start-Process -FilePath $exe -WorkingDirectory $AppDir -PassThru
+}
 Write-Host "    PID $($app.Id)"
 
 try {
@@ -139,6 +162,21 @@ try {
         $app.Kill()
         $app.WaitForExit(15000) | Out-Null
     }
+}
+
+# 壳被强杀时后端必须跟着走（Win32 Job Object 的意义就在这里）：不然端口被占，用户下次打不开
+if ($useShell) {
+    Write-Step '确认壳退出后后端一并退出'
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Process -Name 'CrawlerMonitor' -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 500
+    }
+
+    if (Get-Process -Name 'CrawlerMonitor' -ErrorAction SilentlyContinue) {
+        throw '桌面壳退出后后端 CrawlerMonitor 仍在运行'
+    }
+
+    Write-Host '    后端已随壳退出'
 }
 
 if ($PSCmdlet.ParameterSetName -eq 'Installer' -and -not $KeepInstalled) {

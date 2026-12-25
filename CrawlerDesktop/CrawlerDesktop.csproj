@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<OutputType>WinExe</OutputType>
+		<TargetFramework>net9.0-windows</TargetFramework>
+		<UseWindowsForms>true</UseWindowsForms>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<RootNamespace>CrawlerFramework.CrawlerDesktop</RootNamespace>
+		<AssemblyName>CrawlerDesktop</AssemblyName>
+		<ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+		<ApplicationDefaultFont>Microsoft YaHei UI, 9pt</ApplicationDefaultFont>
+
+		<!-- CI 在 ubuntu 上 build 整个 sln：允许跨平台编译 Windows 目标（只编译，不运行） -->
+		<EnableWindowsTargeting>true</EnableWindowsTargeting>
+
+		<!--
+		  壳是 UI 代码，不为缺文档注释挡住构建。
+		  注释照写（DocumentationFile 是全局开的），但不把警告当错误 —— 否则改一行界面就要先补注释。
+		-->
+		<TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+		<NoWarn>$(NoWarn);CS1591</NoWarn>
+
+		<!-- 只保留中英文资源：WebView2 的支持语言文件能少一半体积 -->
+		<SatelliteResourceLanguages>en;zh-Hans</SatelliteResourceLanguages>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
+	</ItemGroup>
+
+</Project>

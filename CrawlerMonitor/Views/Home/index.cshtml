@@ -192,6 +192,10 @@
                 width: 100%;
             }
         }
+        /* 布局里的 footer 比视口宽出约 20px，页面会常驻一条横向滚动条；只抑制横向溢出 */
+        html {
+            overflow-x: clip;
+        }
     </style>
 </head>
 <body>
