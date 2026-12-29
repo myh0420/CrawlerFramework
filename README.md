@@ -2912,6 +2912,39 @@ var crawlConfig = new AdvancedCrawlConfiguration
 | 安装包冒烟 | 117.37 MB（ISCC 117.34 秒），装 → 壳 `/health` 200（73 秒）→ 停 → 卸载，主程序移除、`crawler_data` 清空 |
 | 单测 | 1037 通过 0 失败（新增 5 条映射测试） |
 
+### 7.55 界面全中文（1.2.0）
+
+1.1.1 修好了「启动不读配置」，但用户拿到手的第一屏仍是英文：`Start Crawler` / `Config` / `Seeds` / `Save Configuration`。说明是中文、界面是英文，两边对不上就等于没有说明。这一版把 Web 监控台整个翻成中文。
+
+**改的范围**（不是只换标签）：
+
+| 位置 | 改了什么 |
+| --- | --- |
+| `_Layout.cshtml` | 导航 首页 / 关于 / 配置，`lang="zh-CN"`，页脚 |
+| `Home/index.cshtml` | 四个控制按钮、状态卡、进度、性能趋势、最近活动、网址表头；SignalR 事件写进日志的每一行（完成 / 错误 / 发现 / 状态 / 操作） |
+| `Config/Index.cshtml` | 七个标签页、全部字段名与说明、四个按钮、校验结果、confirm 提示 |
+| `Home/ErrorStats.cshtml` | 概览指标、表头、降级提示标题与正文 |
+| `Home/Privacy.cshtml` | 从脚手架模板的 "Use this page to detail your site's privacy policy" 换成真正的「关于」页（界面在哪、数据在哪、怎么开始、许可） |
+| `Shared/Error.cshtml` | 异常页中文 |
+| `CrawlerHub` / `MonitorController` / `ConfigController` | 返回给页面的提示（已停止抓取 / 已暂停 / 配置已更新 / 起始网址已加入 …） |
+
+**两个不能在 JS 里一把替换的地方**：
+
+- 状态值本身是英文枚举（`Running`/`Paused`/…），它同时被用来拼 CSS 类名 `.status-running`。所以新增 `statusLabels` 只做显示映射，`statusName()` 的英文值继续喂给 `statusClasses`。若图省事把 `statusNames` 直接改成中文，状态灯的颜色会全部退化成默认灰。
+- 错误类型同理：`.error-type-network` 这类类名依赖英文枚举名，中文只用在 `errorTypeLabelOf()` 里做显示（含图表图例）。
+
+**实测**（本地 5199 起服务，内置浏览器逐页核对）：
+
+| 页面 | 结果 |
+| --- | --- |
+| 首页 | 标题「抓取监控台」，按钮 开始抓取 / 暂停 / 继续 / 停止抓取；状态显示「空闲」，卡片「已抓取总数 13 / 内存占用 (MB) 12 / 运行时长 (分钟) 0.0」 |
+| 配置 | 七个标签页中文；基础页字段「最大并发任务数 10 / 最大抓取深度 3 / 最大页数 1000 / 请求间隔 500 / 超时 30」与说明文字全部中文；种子页「起始网址」+ 说明「不填就点开始，程序会明确拒绝」 |
+| 错误统计 | 「错误统计看板 / 错误概览 / 错误总数 … 空壳页（无正文）/ 错误率」，表头 网址 / 错误类型 / 状态码 / 错误信息 / 重试次数 / 时间 |
+| 关于 | 界面在哪、数据在哪、怎么开始抓、许可四节 |
+| 残留拉丁词 | 只有 `CrawlerFramework`、`robots.txt`、目录名（`crawler_data` / `blobs` / `logs`）、`SQLite`、示例网址 |
+
+**踩到的坑（与产品无关，记录避免下次重复判断）**：内置浏览器截「种子网址」标签页时，面板一片空白。DOM 查下来 `label`/`textarea` 都在、`display:block`、`class` 里有 `show`，但 `getComputedStyle().opacity` 恒为 0 —— 无头环境不推进 CSS `transition: opacity .15s`，`.fade` 的淡入永远停在起点。同一个标签页在真实浏览器里正常。截图时把过渡关掉（`style.transition='none'; style.opacity='1'`）即恢复可见，内容与源码一致。
+
 ## 8. Web监控界面
 
 CrawlerMonitor 是一个 ASP.NET Core 应用：首页看状态与图表，另有错误统计页和配置页；数据全部来自当前存储后端，没有写死的示例数字。

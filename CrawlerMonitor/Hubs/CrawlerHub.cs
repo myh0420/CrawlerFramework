@@ -63,7 +63,7 @@ namespace CrawlerFramework.CrawlerMonitor.Hubs
                 Status = this.crawlerEngine.CurrentStatus,
                 IsRunning = this.crawlerEngine.IsRunning,
                 PreviousStatus = CrawlerStatus.Idle,
-                Message = "Client connected",
+                Message = "客户端已连接",
                 Timestamp = DateTime.UtcNow,
             });
 
@@ -128,7 +128,7 @@ namespace CrawlerFramework.CrawlerMonitor.Hubs
                                 new
                                 {
                                     Success = false,
-                                    Message = "还没有起始网址：打开顶部 Config → Seeds 标签，填至少一个网址并点 Save Configuration，再回来点 Start Crawler。",
+                                    Message = "还没有起始网址：打开顶部「配置」→「种子网址」，填至少一个网址并点「保存配置」，再回来点「开始抓取」。",
                                 });
                             return;
                         }
@@ -143,27 +143,27 @@ namespace CrawlerFramework.CrawlerMonitor.Hubs
                         await this.crawlerEngine.StopAsync();
                         await this.Clients.Caller.SendAsync(
                             "ControlResult",
-                            new { Success = true, Message = "Crawler stopped" });
+                            new { Success = true, Message = "已停止抓取" });
                         break;
 
                     case "pause":
                         await this.crawlerEngine.PauseAsync();
                         await this.Clients.Caller.SendAsync(
                             "ControlResult",
-                            new { Success = true, Message = "Crawler paused" });
+                            new { Success = true, Message = "已暂停抓取" });
                         break;
 
                     case "resume":
                         await this.crawlerEngine.ResumeAsync();
                         await this.Clients.Caller.SendAsync(
                             "ControlResult",
-                            new { Success = true, Message = "Crawler resumed" });
+                            new { Success = true, Message = "已继续抓取" });
                         break;
 
                     default:
                         await this.Clients.Caller.SendAsync(
                             "ControlResult",
-                            new { Success = false, Message = $"Unknown action: {action}" });
+                            new { Success = false, Message = $"不认识的操作：{action}" });
                         break;
                 }
             }

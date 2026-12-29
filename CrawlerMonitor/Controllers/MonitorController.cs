@@ -1050,7 +1050,7 @@ public class MonitorController : ControllerBase
                     StatusCodes.Status400BadRequest,
                     new
                     {
-                        error = "还没有起始网址：先打开 Config → Seeds 填写至少一个网址并保存，或在本请求体里带 seedUrls。",
+                        error = "还没有起始网址：先打开「配置」→「种子网址」填写至少一个网址并保存，或在本请求体里带 seedUrls。",
                         level = "user",
                     });
             }
@@ -1060,7 +1060,7 @@ public class MonitorController : ControllerBase
             // 能力缺失不拦启动，但每次启动都把“缺什么、怎么装”带回去
             return this.Ok(new
             {
-                message = "Crawler started successfully",
+                message = "已启动",
                 warnings = this.capabilityProbe.Probe(forceRefresh: true).Warnings,
                 configAudit = new
                 {
@@ -1093,7 +1093,7 @@ public class MonitorController : ControllerBase
         try
         {
             await this.crawlerEngine.StopAsync();
-            return this.Ok(new { message = "Crawler stopped successfully" });
+            return this.Ok(new { message = "已停止" });
         }
         catch (Exception ex)
         {
@@ -1113,7 +1113,7 @@ public class MonitorController : ControllerBase
         try
         {
             await this.crawlerEngine.AddSeedUrlsAsync(urls);
-            return this.Ok(new { message = "Seed URLs added successfully" });
+            return this.Ok(new { message = "起始网址已加入" });
         }
         catch (ArgumentException ex)
         {
@@ -1142,7 +1142,7 @@ public class MonitorController : ControllerBase
                 return this.NotFound();
             }
 
-            return this.Ok(new { message = "URL deleted successfully" });
+            return this.Ok(new { message = "已删除" });
         }
         catch (Exception ex)
         {

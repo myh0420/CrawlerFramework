@@ -1,25 +1,24 @@
 ﻿@model CrawlerFramework.CrawlerMonitor.Models.ErrorViewModel
 @{
-    ViewData["Title"] = "Error";
+    ViewData["Title"] = "出错了";
 }
 
-<h1 class="text-danger">Error.</h1>
-<h2 class="text-danger">An error occurred while processing your request.</h2>
+<h1 class="text-danger">出错了</h1>
+<h2 class="text-danger">处理这个请求时发生了异常。</h2>
 
 @if (Model.ShowRequestId)
 {
     <p>
-        <strong>Request ID:</strong> <code>@Model.RequestId</code>
+        <strong>请求 ID：</strong> <code>@Model.RequestId</code>
     </p>
 }
 
-<h3>Development Mode</h3>
+<h3>开发模式说明</h3>
 <p>
-    Swapping to <strong>Development</strong> environment will display more detailed information about the error that occurred.
+    把环境切到 <strong>Development</strong> 会显示异常详情（调用栈、参数值），排查时更方便。
 </p>
 <p>
-    <strong>The Development environment shouldn't be enabled for deployed applications.</strong>
-    It can result in displaying sensitive information from exceptions to end users.
-    For local debugging, enable the <strong>Development</strong> environment by setting the <strong>ASPNETCORE_ENVIRONMENT</strong> environment variable to <strong>Development</strong>
-    and restarting the app.
+    <strong>对外发布时不要开 Development。</strong>
+    它会把异常里的敏感信息直接展示给使用者。
+    本机调试时设置环境变量 <strong>ASPNETCORE_ENVIRONMENT</strong> 为 <strong>Development</strong>，再重启程序即可。
 </p>

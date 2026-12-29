@@ -1,37 +1,37 @@
 <!-- CrawlerMonitor/Views/Config/Index.cshtml -->
 @{
-    ViewData["Title"] = "Crawler Configuration";
+    ViewData["Title"] = "抓取配置";
 }
 
 <div class="container">
-    <h1>Crawler Configuration</h1>
+    <h1>抓取配置</h1>
     
     <div class="alert alert-info">
-        <strong>Configuration Management</strong> - Modify crawler settings without restarting the application
+        <strong>配置管理</strong> — 改完点保存即生效，不用重启程序
     </div>
 
     <!-- 配置标签页 -->
     <ul class="nav nav-tabs" id="configTabs" role="tablist">
         <li class="nav-item">
-            <a class="nav-link active" id="basic-tab" data-bs-toggle="tab" href="#basic">Basic</a>
+            <a class="nav-link active" id="basic-tab" data-bs-toggle="tab" href="#basic">基础</a>
         </li>
         <li class="nav-item">
-            <a class="nav-link" id="domains-tab" data-bs-toggle="tab" href="#domains">Domains</a>
+            <a class="nav-link" id="domains-tab" data-bs-toggle="tab" href="#domains">域名</a>
         </li>
         <li class="nav-item">
-            <a class="nav-link" id="performance-tab" data-bs-toggle="tab" href="#performance">Performance</a>
+            <a class="nav-link" id="performance-tab" data-bs-toggle="tab" href="#performance">性能</a>
         </li>
         <li class="nav-item">
-            <a class="nav-link" id="antibot-tab" data-bs-toggle="tab" href="#antibot">Anti-Bot</a>
+            <a class="nav-link" id="antibot-tab" data-bs-toggle="tab" href="#antibot">反爬</a>
         </li>
         <li class="nav-item">
-            <a class="nav-link" id="proxy-tab" data-bs-toggle="tab" href="#proxy">Proxy</a>
+            <a class="nav-link" id="proxy-tab" data-bs-toggle="tab" href="#proxy">代理</a>
         </li>
         <li class="nav-item">
-            <a class="nav-link" id="storage-tab" data-bs-toggle="tab" href="#storage">Storage</a>
+            <a class="nav-link" id="storage-tab" data-bs-toggle="tab" href="#storage">存储</a>
         </li>
         <li class="nav-item">
-            <a class="nav-link" id="seeds-tab" data-bs-toggle="tab" href="#seeds">Seeds</a>
+            <a class="nav-link" id="seeds-tab" data-bs-toggle="tab" href="#seeds">种子网址</a>
         </li>
     </ul>
 
@@ -42,45 +42,45 @@
                 <div class="row">
                     <div class="col-md-6">
                         <div class="mb-3">
-                            <label class="form-label">Max Concurrent Tasks</label>
+                            <label class="form-label">最大并发任务数</label>
                             <input type="number" class="form-control" name="Basic.MaxConcurrentTasks" min="1" max="100">
-                            <div class="form-text">Number of parallel download tasks (1-100)</div>
+                            <div class="form-text">同时下载的任务数（1-100）</div>
                         </div>
                         
                         <div class="mb-3">
-                            <label class="form-label">Max Depth</label>
+                            <label class="form-label">最大抓取深度</label>
                             <input type="number" class="form-control" name="Basic.MaxDepth" min="0" max="20">
-                            <div class="form-text">Maximum crawling depth (0 for unlimited)</div>
+                            <div class="form-text">从起始网址往下跟几层链接（0 表示不限）</div>
                         </div>
                         
                         <div class="mb-3">
-                            <label class="form-label">Max Pages</label>
+                            <label class="form-label">最大页数</label>
                             <input type="number" class="form-control" name="Basic.MaxPages" min="1" max="100000">
-                            <div class="form-text">Maximum number of pages to crawl</div>
+                            <div class="form-text">本次最多抓多少页</div>
                         </div>
                     </div>
                     
                     <div class="col-md-6">
                         <div class="mb-3">
-                            <label class="form-label">Request Delay (ms)</label>
+                            <label class="form-label">请求间隔 (毫秒)</label>
                             <input type="number" class="form-control" name="Basic.RequestDelayMs" min="0" max="10000">
-                            <div class="form-text">Delay between requests in milliseconds</div>
+                            <div class="form-text">两个请求之间等多久（毫秒），设太小容易被封</div>
                         </div>
                         
                         <div class="mb-3">
-                            <label class="form-label">Timeout (seconds)</label>
+                            <label class="form-label">超时 (秒)</label>
                             <input type="number" class="form-control" name="Basic.TimeoutSeconds" min="1" max="300">
-                            <div class="form-text">Request timeout in seconds</div>
+                            <div class="form-text">单个请求最多等多久（秒）</div>
                         </div>
                         
                         <div class="mb-3 form-check">
                             <input type="checkbox" class="form-check-input" name="Basic.RespectRobotsTxt">
-                            <label class="form-check-label">Respect robots.txt</label>
+                            <label class="form-check-label">遵守 robots.txt</label>
                         </div>
                         
                         <div class="mb-3 form-check">
                             <input type="checkbox" class="form-check-input" name="Basic.FollowRedirects">
-                            <label class="form-check-label">Follow redirects</label>
+                            <label class="form-check-label">跟随跳转</label>
                         </div>
                     </div>
                 </div>
@@ -91,17 +91,17 @@
         <div class="tab-pane fade" id="domains" role="tabpanel">
             <form id="domainsForm">
                 <div class="mb-3">
-                    <label class="form-label">Allowed Domains</label>
+                    <label class="form-label">允许的域名</label>
                     <textarea class="form-control" name="Domains.AllowedDomainsText" rows="4" 
                               placeholder="example.com&#10;test.com&#10;subdomain.example.com"></textarea>
-                    <div class="form-text">One domain per line. Only these domains will be crawled.</div>
+                    <div class="form-text">一行一个域名，只抓这些域名；留空表示不限</div>
                 </div>
                 
                 <div class="mb-3">
-                    <label class="form-label">Blocked Patterns</label>
+                    <label class="form-label">排除的路径规则</label>
                     <textarea class="form-control" name="Domains.BlockedPatternsText" rows="4"
                               placeholder="/admin&#10;/login&#10;/logout&#10;/api/"></textarea>
-                    <div class="form-text">URL patterns to exclude from crawling. One per line.</div>
+                    <div class="form-text">一行一条，匹配到的网址不进队列（如 /admin、/login）</div>
                 </div>
             </form>
         </div>
@@ -112,22 +112,22 @@
                 <div class="row">
                     <div class="col-md-6">
                         <div class="mb-3">
-                            <label class="form-label">Memory Limit (MB)</label>
+                            <label class="form-label">内存上限 (MB)</label>
                             <input type="number" class="form-control" name="Performance.MemoryLimitMB" min="10" max="2048">
-                            <div class="form-text">Maximum memory usage in megabytes</div>
+                            <div class="form-text">进程内存接近这个值时抓取会自动放慢（MB）</div>
                         </div>
                         
                         <div class="mb-3">
-                            <label class="form-label">Max Queue Size</label>
+                            <label class="form-label">队列上限</label>
                             <input type="number" class="form-control" name="Performance.MaxQueueSize" min="100" max="100000">
-                            <div class="form-text">Maximum URLs in queue</div>
+                            <div class="form-text">队列里最多放多少条待抓网址</div>
                         </div>
                     </div>
                     
                     <div class="col-md-6">
                         <div class="mb-3 form-check">
                             <input type="checkbox" class="form-check-input" name="Performance.EnableCompression">
-                            <label class="form-check-label">Enable response compression</label>
+                            <label class="form-check-label">启用响应压缩</label>
                         </div>
                     </div>
                 </div>
@@ -139,33 +139,33 @@
             <form id="antibotForm">
                 <div class="mb-3 form-check">
                     <input type="checkbox" class="form-check-input" name="AntiBot.EnableDetection">
-                    <label class="form-check-label">Enable anti-bot detection</label>
+                    <label class="form-check-label">启用反爬检测</label>
                 </div>
                 
                 <div class="card">
-                    <div class="card-header">Retry Policy</div>
+                    <div class="card-header">重试策略</div>
                     <div class="card-body">
                         <div class="row">
                             <div class="col-md-6">
                                 <div class="mb-3">
-                                    <label class="form-label">Max Retries</label>
+                                    <label class="form-label">最大重试次数</label>
                                     <input type="number" class="form-control" name="AntiBot.RetryPolicy.MaxRetries" min="0" max="10">
                                 </div>
                                 
                                 <div class="mb-3">
-                                    <label class="form-label">Initial Delay (ms)</label>
+                                    <label class="form-label">首次重试等待 (毫秒)</label>
                                     <input type="number" class="form-control" name="AntiBot.RetryPolicy.InitialDelayMs" min="0" max="10000">
                                 </div>
                             </div>
                             
                             <div class="col-md-6">
                                 <div class="mb-3">
-                                    <label class="form-label">Backoff Multiplier</label>
+                                    <label class="form-label">退避倍数</label>
                                     <input type="number" class="form-control" name="AntiBot.RetryPolicy.BackoffMultiplier" min="1" max="10" step="0.1">
                                 </div>
                                 
                                 <div class="mb-3">
-                                    <label class="form-label">Max Delay (ms)</label>
+                                    <label class="form-label">最大等待 (毫秒)</label>
                                     <input type="number" class="form-control" name="AntiBot.RetryPolicy.MaxDelayMs" min="0" max="300000">
                                 </div>
                             </div>
@@ -180,28 +180,28 @@
             <form id="proxyForm">
                 <div class="mb-3 form-check">
                     <input type="checkbox" class="form-check-input" name="Proxy.Enabled">
-                    <label class="form-check-label">Enable proxy</label>
+                    <label class="form-check-label">启用代理</label>
                 </div>
                 
                 <div class="mb-3">
-                    <label class="form-label">Proxy URLs</label>
+                    <label class="form-label">代理地址</label>
                     <textarea class="form-control" name="Proxy.ProxyUrlsText" rows="4"
                               placeholder="proxy.example.com:8080&#10;proxy2.example.com:8080:user:pass&#10;http://proxy.example.com:8080"></textarea>
-                    <div class="form-text">One proxy per line. Format: host:port or host:port:username:password</div>
+                    <div class="form-text">一行一个代理，格式：主机:端口 或 主机:端口:用户名:密码</div>
                 </div>
                 
                 <div class="mb-3">
-                    <label class="form-label">Rotation Strategy</label>
+                    <label class="form-label">轮换策略</label>
                     <select class="form-select" name="Proxy.RotationStrategy">
-                        <option value="RoundRobin">Round Robin</option>
-                        <option value="Random">Random</option>
-                        <option value="BySuccessRate">By Success Rate</option>
-                        <option value="ByUsage">By Usage</option>
+                        <option value="RoundRobin">轮询</option>
+                        <option value="Random">随机</option>
+                        <option value="BySuccessRate">按成功率</option>
+                        <option value="ByUsage">按使用次数</option>
                     </select>
                 </div>
                 
                 <div class="mb-3">
-                    <label class="form-label">Test Interval (minutes)</label>
+                    <label class="form-label">巡检间隔 (分钟)</label>
                     <input type="number" class="form-control" name="Proxy.TestIntervalMinutes" min="1" max="1440">
                 </div>
             </form>
@@ -211,20 +211,20 @@
         <div class="tab-pane fade" id="storage" role="tabpanel">
             <form id="storageForm">
                 <div class="mb-3">
-                    <label class="form-label">Storage Type</label>
+                    <label class="form-label">存储类型</label>
                     <select class="form-select" name="Storage.Type">
-                        <option value="FileSystem">File System</option>
-                        <option value="SQLite">SQLite Database</option>
+                        <option value="FileSystem">文件系统</option>
+                        <option value="SQLite">SQLite 数据库</option>
                     </select>
                 </div>
                 
                 <div class="mb-3">
-                    <label class="form-label">File System Path</label>
+                    <label class="form-label">文件系统目录</label>
                     <input type="text" class="form-control" name="Storage.FileSystemPath" placeholder="crawler_data">
                 </div>
                 
                 <div class="mb-3">
-                    <label class="form-label">Database Connection</label>
+                    <label class="form-label">数据库连接串</label>
                     <input type="text" class="form-control" name="Storage.DatabaseConnection" placeholder="Data Source=crawler.db">
                 </div>
             </form>
@@ -234,10 +234,10 @@
         <div class="tab-pane fade" id="seeds" role="tabpanel">
             <form id="seedsForm">
                 <div class="mb-3">
-                    <label class="form-label">Seed URLs</label>
+                    <label class="form-label">起始网址</label>
                     <textarea class="form-control" name="Seeds.SeedUrlsText" rows="6"
                               placeholder="https://example.com&#10;https://example.com/news&#10;https://example.com/blog"></textarea>
-                    <div class="form-text">Starting URLs for crawling. One URL per line.</div>
+                    <div class="form-text">从这些网址开始抓，一行一个；不填就点开始，程序会明确拒绝</div>
                 </div>
             </form>
         </div>
@@ -245,21 +245,21 @@
 
     <!-- 操作按钮 -->
     <div class="mt-3">
-        <button type="button" class="btn btn-primary" onclick="saveConfig()">Save Configuration</button>
-        <button type="button" class="btn btn-secondary" onclick="resetConfig()">Reset to Defaults</button>
-        <button type="button" class="btn btn-outline-secondary" onclick="validateConfig()">Validate</button>
-        <button type="button" class="btn btn-outline-info" onclick="reloadConfig()">Reload from File</button>
+        <button type="button" class="btn btn-primary" onclick="saveConfig()">保存配置</button>
+        <button type="button" class="btn btn-secondary" onclick="resetConfig()">恢复默认</button>
+        <button type="button" class="btn btn-outline-secondary" onclick="validateConfig()">校验</button>
+        <button type="button" class="btn btn-outline-info" onclick="reloadConfig()">从文件重载</button>
         
         <div class="float-end">
-            <span id="saveStatus" class="badge bg-success" style="display: none;">Saved</span>
-            <span id="errorStatus" class="badge bg-danger" style="display: none;">Error</span>
+            <span id="saveStatus" class="badge bg-success" style="display: none;">已保存</span>
+            <span id="errorStatus" class="badge bg-danger" style="display: none;">错误</span>
         </div>
     </div>
 
     <!-- 验证结果 -->
     <div id="validationResult" class="mt-3" style="display: none;">
         <div class="card">
-            <div class="card-header">Validation Results</div>
+            <div class="card-header">校验结果</div>
             <div class="card-body">
                 <div id="validationErrors"></div>
                 <div id="validationWarnings"></div>
@@ -278,7 +278,7 @@
                 populateForms(config);
             } catch (error) {
                 console.error('Failed to load config:', error);
-                showError('Failed to load configuration');
+                showError('读取配置失败');
             }
         }
 
@@ -342,15 +342,15 @@
                 const result = await response.json();
                 
                 if (result.success) {
-                    showSuccess('Configuration saved successfully');
+                    showSuccess('配置已保存');
                 } else {
                     // 400 时后端回的是 errors[]（没有 error 字段），只读 result.error 会永远显示 Unknown
-                    const detail = (result.errors && result.errors[0]) || result.error || 'Unknown error';
-                    showError('Failed to save configuration: ' + detail);
+                    const detail = (result.errors && result.errors[0]) || result.error || '未知错误';
+                    showError('保存失败：' + detail);
                 }
             } catch (error) {
                 console.error('Save failed:', error);
-                showError('Failed to save configuration');
+                showError('保存配置失败');
             }
         }
 
@@ -488,19 +488,19 @@
 
         // 其他操作函数
         async function resetConfig() {
-            if (confirm('Are you sure you want to reset all settings to defaults?')) {
+            if (confirm('确定把所有设置恢复成默认值吗？当前表单里的改动会丢掉。')) {
                 try {
                     const response = await fetch('/api/config/reset', { method: 'POST' });
                     const result = await response.json();
                     
                     if (result.success) {
-                        showSuccess('Configuration reset to defaults');
+                        showSuccess('已恢复默认配置');
                         await loadConfig();
                     } else {
-                        showError('Failed to reset configuration');
+                        showError('恢复默认失败');
                     }
                 } catch (error) {
-                    showError('Failed to reset configuration');
+                    showError('恢复默认失败');
                 }
             }
         }
@@ -519,7 +519,7 @@
                 const result = await response.json();
                 displayValidationResult(result);
             } catch (error) {
-                showError('Failed to validate configuration');
+                showError('校验请求失败');
             }
         }
 
@@ -529,13 +529,13 @@
                 const result = await response.json();
                 
                 if (result.success) {
-                    showSuccess('Configuration reloaded from file');
+                    showSuccess('已从配置文件重新载入');
                     await loadConfig();
                 } else {
-                    showError('Failed to reload configuration');
+                    showError('从文件重载失败');
                 }
             } catch (error) {
-                showError('Failed to reload configuration');
+                showError('从文件重载失败');
             }
         }
 
@@ -555,22 +555,22 @@
             const scope = result.source === 'draft' ? '（校验的是当前表单内容，未保存）' : '（校验的是已保存的配置）';
 
             if (result.error && errors.length === 0) {
-                errorsDiv.innerHTML = '<div class="alert alert-danger"><strong>Errors:</strong><ul><li>' +
+                errorsDiv.innerHTML = '<div class="alert alert-danger"><strong>错误：</strong><ul><li>' +
                     result.error + '</li></ul></div>';
             }
 
             if (errors.length > 0) {
-                errorsDiv.innerHTML = '<div class="alert alert-danger"><strong>Errors:</strong><ul>' +
+                errorsDiv.innerHTML = '<div class="alert alert-danger"><strong>错误：</strong><ul>' +
                     errors.map(error => `<li>${error}</li>`).join('') + '</ul></div>';
             }
 
             if (warnings.length > 0) {
-                warningsDiv.innerHTML = '<div class="alert alert-warning"><strong>Warnings:</strong><ul>' +
+                warningsDiv.innerHTML = '<div class="alert alert-warning"><strong>警告：</strong><ul>' +
                     warnings.map(warning => `<li>${warning}</li>`).join('') + '</ul></div>';
             }
 
             if (isValid) {
-                errorsDiv.innerHTML = '<div class="alert alert-success">Configuration is valid! ' + scope + '</div>';
+                errorsDiv.innerHTML = '<div class="alert alert-success">配置校验通过！' + scope + '</div>';
             }
 
             container.style.display = 'block';

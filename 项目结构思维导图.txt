@@ -1299,3 +1299,7 @@ CrawlerMonitor
    - 发布包清种子: `release.yml` 在 publish 后把 `publish/appsettings.json` 的 `Seeds.seedUrls` 清空——开发机试过的站点不能跟安装包出厂（与 crawler_data 泄漏同类）
    - 使用说明重写: 第 0 节「第一次使用五步」（打开 → Config→Seeds 填网址 → Save → Start → 看 Crawled URLs → Stop）；补英文按钮对照表（Start Crawler/Pause/Resume/Stop Crawler/Save Configuration）、关闭三分支、静默卸载 `/DELETEAPPDATA`；向导里「查看使用说明」由 unchecked 改默认勾选；Release notes 同样步骤化
    - 实测（第96项）: 配置有两个种子时空 body 调 start（maxPages=2/depth=1/关robots）→ 20 秒新增 3 条，URL 正是配置里的两个种子+一条站内跳转；清空种子后 → 400 中文提示；安装 1.1.1 后种子数 0、同样 400；安装包 117.37 MB、冒烟通过；单测 1037 通过（新增 5 条映射测试）；脱敏扫描 432 文件 0 命中
+   - 界面中文化（第97项，1.2.0）: `_Layout`（首页/关于/配置 + lang=zh-CN）、`Home/index`（四按钮、状态卡、进度、性能趋势、日志行、表头）、`Config/Index`（七标签页 + 全部字段说明 + 四按钮 + 校验结果 + confirm）、`Home/ErrorStats`（指标、表头、降级提示）、`Home/Privacy`（模板占位页换成真「关于」）、`Shared/Error`；后端提示同步中文（CrawlerHub 已停止/已暂停、MonitorController 已启动/已删除/起始网址已加入、ConfigController 配置已更新/已恢复默认/已重新载入）
+   - 中文化不能一把替换: 状态值英文枚举同时拼 CSS 类名（.status-running），改中文会让状态灯全退化成灰；错误类型 .error-type-network 同理。新增 statusLabels / errorTypeLabelOf 只做显示映射，语义标识保持英文
+   - 实测（第97项）: 本地 5199 逐页核对——首页「抓取监控台」+ 开始抓取/暂停/继续/停止抓取 + 状态「空闲」；配置七标签页（基础/域名/性能/反爬/代理/存储/种子网址）字段与说明全中文；错误统计「空壳页（无正文）」「错误率」等；残留拉丁词仅 CrawlerFramework、robots.txt、目录名、SQLite、示例网址；build 0 错误、单测 1037 通过
+   - 工具侧坑: 内置浏览器里 .fade 的 opacity 过渡不推进（无头环境无帧），面板查 DOM 一切正常但 opacity 恒 0；截图时 style.transition='none'; style.opacity='1' 即可，真实浏览器正常

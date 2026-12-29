@@ -12,36 +12,32 @@
     出来一个窗口，底部状态栏变成「本地服务已就绪」就可以用了。
 
 第 2 步  告诉它要抓哪些网站
-    窗口顶部导航点「Config」→ 上面的「Seeds」标签页 →
-    在「Seed URLs」文本框里一行填一个网址，例如：
+    窗口顶部导航点「配置」→ 上面的「种子网址」标签页 →
+    在「起始网址」文本框里一行填一个网址，例如：
 
         https://example.com
         https://example.com/news
 
-    然后点最下面的「Save Configuration」。
+    然后点最下面的「保存配置」。
 
     注意：装好的程序里一个网址都没有，这是故意的。
     没填网址就去点开始，它会直接在页面上回一行红字：
-    「还没有起始网址：打开顶部 Config → Seeds 标签，填至少一个网址并点 Save Configuration…」
+    「还没有起始网址：打开顶部「配置」→「种子网址」，填至少一个网址并点「保存配置」…」
 
 第 3 步  开始抓
-    回到「Home」页，点「Start Crawler」。
+    回到「首页」，点「开始抓取」。
     页面上会记一行「已按配置启动，种子 N 条」。N 就是第 2 步填的网址条数。
 
 第 4 步  看结果
-    同一页往下滚，「Crawled URLs」列表里就是已抓到的页面。
+    同一页往下滚，「已抓取网址」列表里就是已抓到的页面。
     想直接看文件：工具栏「数据目录」按钮（桌面窗口），或打开
     %LOCALAPPDATA%\Programs\CrawlerFramework\crawler_data\content。
 
 第 5 步  停下来
-    点「Stop Crawler」。想临时停一下用「Pause」，再点「Resume」继续。
+    点「停止抓取」。想临时停一下用「暂停」，再点「继续」接着跑。
 
-    按钮都是英文，对照：
-        Start Crawler  开始
-        Pause          暂停
-        Resume         继续
-        Stop Crawler   停止
-        Save Configuration  保存配置（Config 页底部）
+    界面就是中文，按钮只有四个：开始抓取 / 暂停 / 继续 / 停止抓取。
+    （1.1.x 及更早版本界面是英文，那时的 Start Crawler 就是现在的「开始抓取」。）
 
 
 1. 两种启动方式（同一套服务，127.0.0.1:5180）
@@ -68,21 +64,23 @@
 2. 抓取范围怎么控制
 ----------------------------------------------------------------
 
-都在这几个地方，改完点「Save Configuration」：
+都在「配置」页里，改完点「保存配置」：
 
-    Config → Basic
-        Max Concurrent Tasks   同时抓几个页面
-        Max Depth              从起始网址往下跟几层链接
-        Max Pages              这一轮最多抓多少页
-        Request Delay (ms)     每两次请求之间至少隔多久（对同一站点）
-        Respect Robots.txt     是否遵守站点的 robots.txt（默认遵守）
+    配置 → 基础
+        最大并发任务数   同时抓几个页面
+        最大抓取深度     从起始网址往下跟几层链接（0 表示不限）
+        最大页数         这一轮最多抓多少页
+        请求间隔 (毫秒)  每两次请求之间至少隔多久（对同一站点）
+        超时 (秒)        单个请求最多等多久
+        遵守 robots.txt  是否遵守站点的 robots.txt（默认遵守）
+        跟随跳转         遇到 301/302 是否跟过去
 
-    Config → Domains
-        Allowed Domains        只允许这些站点进队列，一行一个；留空表示不限制
-        Blocked Patterns       含这些路径的网址不进队列，例如 /admin /login
+    配置 → 域名
+        允许的域名       只允许这些站点进队列，一行一个；留空表示不限制
+        排除的路径规则   含这些路径的网址不进队列，例如 /admin /login
 
-    Config → Seeds
-        Seed URLs              起始网址，第 0 节第 2 步填的就是这里
+    配置 → 种子网址
+        起始网址         第 0 节第 2 步填的就是这里
 
 这些值会真的生效：开始抓取时按当前配置执行，页面上是「按配置启动，种子 N 条」。
 
@@ -99,7 +97,7 @@
 备份就是整个 crawler_data 目录。注意 blobs 与 content 要一起备份：
 记录里只存相对路径，单独还原 content 会得到一堆指不到文件的引用。
 
-换存储位置：Config → Storage 的 File System Path，或直接编辑
+换存储位置：「配置」→「存储」里的文件系统目录，或直接编辑
 appsettings.json 的 crawlerConfig:Storage:fileSystemPath。
 
 
@@ -156,14 +154,14 @@ appsettings.json 的 crawlerConfig:Storage:fileSystemPath。
 
    急着用就直接切浏览器模式，功能完全一样。
 
-2) 点 Start Crawler 只有一行红字「还没有起始网址」
-   说明 Seeds 里没填网址。按第 0 节第 2 步填好并保存，再回来点开始。
+2) 点「开始抓取」只有一行红字「还没有起始网址」
+   说明「种子网址」里没填。按第 0 节第 2 步填好并保存，再回来点开始。
    这条提示是刻意做成红色的：以前这种情况会「启动成功但什么都不抓」，很难发现。
 
 3) 列表是空的，但确实点了开始
    先看日志目录（工具条「日志目录」）里的 desktop-backend.log。
-   常见原因：Allowed Domains 里填了别的域名，把目标挡在外面；
-   Max Depth 是 0；站点返回 403/503 被反爬拦住。
+   常见原因：「允许的域名」里填了别的域名，把目标挡在外面；
+   「最大抓取深度」是 0；站点返回 403/503 被反爬拦住。
 
 4) 端口被占用
    启动后报 "address already in use"。可能是另一个 CrawlerMonitor.exe 还在跑，

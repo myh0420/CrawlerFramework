@@ -1,6 +1,26 @@
 ﻿@{
-    ViewData["Title"] = "Privacy Policy";
+    ViewData["Title"] = "关于";
 }
-<h1>@ViewData["Title"]</h1>
+<h1>关于 CrawlerFramework</h1>
 
-<p>Use this page to detail your site's privacy policy.</p>
+<p>这是一个跑在你自己电脑上的抓取工具。抓下来的内容只留在本机，不上传任何服务器，也不需要联网登录。</p>
+
+<h2>界面在哪</h2>
+<ul>
+    <li>桌面窗口：开始菜单 →「CrawlerFramework」，监控页嵌在窗口里。</li>
+    <li>浏览器：开始菜单 →「CrawlerFramework（浏览器模式）」，再用浏览器打开 <code>http://127.0.0.1:5180</code>。</li>
+    <li>只监听本机回环地址（127.0.0.1），局域网里的其它设备访问不到。</li>
+</ul>
+
+<h2>数据在哪</h2>
+<ul>
+    <li>抓取结果：安装目录下的 <code>crawler_data</code>（<code>content</code> / <code>blobs</code> / <code>metadata</code>）。</li>
+    <li>日志：安装目录下的 <code>logs</code>。</li>
+    <li>卸载时默认保留 <code>crawler_data</code>；要一起删掉，用带 <code>/DELETEAPPDATA</code> 的静默卸载。</li>
+</ul>
+
+<h2>怎么开始抓</h2>
+<p>先在「配置」→「种子网址」里一行填一个起始网址，点「保存配置」，再回首页点「开始抓取」。一个网址都不填就点开始，页面会直接给出提示，不会假装启动成功。</p>
+
+<h2>许可</h2>
+<p>仅供学习与自用。抓取前请自行确认目标站点的 robots.txt 与使用条款，不要在未授权的情况下抓取他人数据。</p>

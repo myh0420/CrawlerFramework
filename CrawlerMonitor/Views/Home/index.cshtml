@@ -1,9 +1,9 @@
 @{
-    ViewData["Title"] = "Crawler Monitor";
+    ViewData["Title"] = "抓取监控";
 }
 
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -200,41 +200,41 @@
 </head>
 <body>
     <div class="container">
-        <h1>Crawler Monitor</h1>
+        <h1>抓取监控台</h1>
 
         <!-- 启动体检：能力缺失（如浏览器未装）只提示，不拦启动 -->
         <div id="capabilityBanner" style="display:none;background:#fff8e1;border-left:4px solid #ffb300;padding:12px 16px;margin:10px 0;border-radius:4px;font-size:14px;color:#5d4037;"></div>
         
         <!-- 控制面板 -->
         <div class="control-panel">
-            <button class="btn btn-start" onclick="startCrawler()">Start Crawler</button>
-            <button class="btn btn-pause" onclick="pauseCrawler()">Pause</button>
-            <button class="btn btn-resume" onclick="resumeCrawler()">Resume</button>
-            <button class="btn btn-stop" onclick="stopCrawler()">Stop Crawler</button>
+            <button class="btn btn-start" onclick="startCrawler()">开始抓取</button>
+            <button class="btn btn-pause" onclick="pauseCrawler()">暂停</button>
+            <button class="btn btn-resume" onclick="resumeCrawler()">继续</button>
+            <button class="btn btn-stop" onclick="stopCrawler()">停止抓取</button>
         </div>
 
         <!-- 状态显示 -->
         <div class="card">
-            <h2>Current Status</h2>
+            <h2>当前状态</h2>
             <div class="stats-grid">
                 <div class="stat-item">
                     <div class="stat-value">
                         <span class="status-indicator" id="statusIndicator"></span>
-                        <span id="statusText">Stopped</span>
+                        <span id="statusText">已停止</span>
                     </div>
-                    <div class="stat-label">Status</div>
+                    <div class="stat-label">状态</div>
                 </div>
                 <div class="stat-item">
                     <div class="stat-value" id="totalUrls">0</div>
-                    <div class="stat-label">Total URLs</div>
+                    <div class="stat-label">已抓取总数</div>
                 </div>
                 <div class="stat-item">
                     <div class="stat-value" id="memoryUsage">0</div>
-                    <div class="stat-label">Memory (MB)</div>
+                    <div class="stat-label">内存占用 (MB)</div>
                 </div>
                 <div class="stat-item">
                     <div class="stat-value" id="uptime">0</div>
-                    <div class="stat-label">Uptime (min)</div>
+                    <div class="stat-label">运行时长 (分钟)</div>
                 </div>
             </div>
         </div>
@@ -246,26 +246,26 @@
 
         <!-- 进度条 -->
         <div class="card">
-            <h2>Progress</h2>
+            <h2>抓取进度</h2>
             <div class="progress-bar">
                 <div class="progress-fill" id="progressFill" style="width: 0%"></div>
             </div>
             <div style="display: flex; justify-content: space-between; margin-top: 5px;">
-                <span>Processed: <span id="processedCount">0</span></span>
-                <span>Queued: <span id="queuedCount">0</span></span>
-                <span>Errors: <span id="errorCount">0</span></span>
+                <span>已处理：<span id="processedCount">0</span></span>
+                <span>队列中：<span id="queuedCount">0</span></span>
+                <span>错误：<span id="errorCount">0</span></span>
             </div>
         </div>
 
         <!-- 图表 -->
         <div class="card">
-            <h2>Performance</h2>
+            <h2>性能趋势</h2>
             <canvas id="performanceChart" width="400" height="200"></canvas>
         </div>
 
         <!-- 最近活动 -->
         <div class="card">
-            <h2>Recent Activity</h2>
+            <h2>最近活动</h2>
             <div class="log-container" id="activityLog">
                 <!-- Activity log will be populated by JavaScript -->
             </div>
@@ -273,16 +273,16 @@
 
         <!-- URL 列表 -->
         <div class="card">
-            <h2>Crawled URLs</h2>
+            <h2>已抓取网址</h2>
             <div id="urlListContainer">
                 <table class="url-table">
                     <thead>
                         <tr>
-                            <th>URL</th>
-                            <th>Status</th>
-                            <th>Content Type</th>
-                            <th>Size</th>
-                            <th>Time</th>
+                            <th>网址</th>
+                            <th>状态</th>
+                            <th>内容类型</th>
+                            <th>大小</th>
+                            <th>时间</th>
                         </tr>
                     </thead>
                     <tbody id="urlList">
@@ -325,6 +325,24 @@
         function statusName(value) {
             if (typeof value === 'number') return statusNames[value] || 'Unknown';
             return value || 'Unknown';
+        }
+
+        // 页面显示走中文标签；statusName 的英文值仍用于 CSS 类名匹配，两者别混用，
+        // 否则改了显示文案就把 .status-running 这类样式一起改没了
+        const statusLabels = {
+            'Idle': '空闲',
+            'Running': '运行中',
+            'Paused': '已暂停',
+            'Stopping': '正在停止',
+            'Stopped': '已停止',
+            'Completed': '已完成',
+            'Error': '错误',
+            'Unknown': '未知'
+        };
+
+        function statusLabel(value) {
+            const name = statusName(value);
+            return statusLabels[name] || name;
         }
 
         // SignalR 的匿名对象走 camelCase（实测 status / isRunning），
@@ -381,7 +399,7 @@
                     labels: statsData.timestamps,
                     datasets: [
                         {
-                            label: 'Memory Usage (MB)',
+                            label: '内存占用 (MB)',
                             data: statsData.memory,
                             borderColor: 'rgb(255, 99, 132)',
                             backgroundColor: 'rgba(255, 99, 132, 0.1)',
@@ -389,7 +407,7 @@
                             fill: true
                         },
                         {
-                            label: 'URLs Processed',
+                            label: '已抓取页面数',
                             data: statsData.urls,
                             borderColor: 'rgb(54, 162, 235)',
                             backgroundColor: 'rgba(54, 162, 235, 0.1)',
@@ -419,21 +437,21 @@
 
                 // 注册事件处理器（字段名必须和 CrawlerEventBroadcaster 发的一致）
                 connection.on('CrawlCompleted', (data) => {
-                    addLogEntry(`Completed: ${pick(data, 'url', 'Url')} · ${formatSize(pick(data, 'contentLength', 'ContentLength'))} · 发现 ${pick(data, 'discoveredUrlCount', 'DiscoveredUrlCount')} 个链接`, 'success');
+                    addLogEntry(`完成：${pick(data, 'url', 'Url')} · ${formatSize(pick(data, 'contentLength', 'ContentLength'))} · 发现 ${pick(data, 'discoveredUrlCount', 'DiscoveredUrlCount')} 个链接`, 'success');
                     updateUrlList(data);
                 });
 
                 connection.on('CrawlError', (data) => {
-                    addLogEntry(`Error[${pick(data, 'errorType', 'ErrorType') || 'Unknown'}]: ${pick(data, 'url', 'Url')} - ${pick(data, 'errorMessage', 'ErrorMessage')}`, 'error');
+                    addLogEntry(`错误[${pick(data, 'errorType', 'ErrorType') || '未知'}]：${pick(data, 'url', 'Url')} — ${pick(data, 'errorMessage', 'ErrorMessage')}`, 'error');
                 });
 
                 connection.on('UrlDiscovered', (data) => {
-                    addLogEntry(`Discovered: ${pick(data, 'sourceUrl', 'SourceUrl') || 'seed'} 新增 ${pick(data, 'addedUrls', 'AddedUrls')} 个链接（本条共 ${pick(data, 'discoveredUrlCount', 'DiscoveredUrlCount')} 个）`, 'info');
+                    addLogEntry(`发现：${pick(data, 'sourceUrl', 'SourceUrl') || '种子页'} 新增 ${pick(data, 'addedUrls', 'AddedUrls')} 个链接（本条共 ${pick(data, 'discoveredUrlCount', 'DiscoveredUrlCount')} 个）`, 'info');
                 });
 
                 connection.on('StatusChanged', (data) => {
                     updateStatusDisplay(data);
-                    addLogEntry(`Status: ${statusName(pick(data, 'previousStatus', 'PreviousStatus'))} → ${statusName(pick(data, 'status', 'Status'))}: ${pick(data, 'message', 'Message')}`, 'warning');
+                    addLogEntry(`状态：${statusLabel(pick(data, 'previousStatus', 'PreviousStatus'))} → ${statusLabel(pick(data, 'status', 'Status'))}：${pick(data, 'message', 'Message')}`, 'warning');
                 });
 
                 connection.on('CurrentStatus', (data) => {
@@ -442,9 +460,9 @@
 
                 connection.on('ControlResult', (data) => {
                     if (pick(data, 'success', 'Success')) {
-                        addLogEntry(`Control: ${pick(data, 'message', 'Message')}`, 'success');
+                        addLogEntry(`操作：${pick(data, 'message', 'Message')}`, 'success');
                     } else {
-                        addLogEntry(`Control Error: ${pick(data, 'message', 'Message')}`, 'error');
+                        addLogEntry(`操作失败：${pick(data, 'message', 'Message')}`, 'error');
                     }
                 });
 
@@ -602,7 +620,7 @@
             const statusIndicator = document.getElementById('statusIndicator');
             const currentStatus = statusName(pick(status, 'currentStatus', 'CurrentStatus') ?? pick(status, 'status', 'Status'));
 
-            statusText.textContent = currentStatus;
+            statusText.textContent = statusLabel(currentStatus);
 
             // CSS 里定义的是 .status-running / .status-paused / ...，整串加，别再 split 掉前缀
             statusIndicator.className = 'status-indicator';
@@ -662,7 +680,7 @@
             
             // URL列
             const urlCell = document.createElement('td');
-            urlCell.textContent = pick(data, 'url', 'Url') || 'Unknown';
+            urlCell.textContent = pick(data, 'url', 'Url') || '未知';
             urlCell.style.maxWidth = '300px';
             urlCell.style.overflow = 'hidden';
             urlCell.style.textOverflow = 'ellipsis';
@@ -671,12 +689,12 @@
             // 状态列：CrawlCompleted 事件里没有 StatusCode，用成功/失败标记，别再显示 "N/A"
             const statusCell = document.createElement('td');
             const failed = pick(data, 'isSuccess', 'IsSuccess') === false;
-            statusCell.textContent = failed ? 'Fail' : 'OK';
+            statusCell.textContent = failed ? '失败' : '成功';
             statusCell.style.color = failed ? '#dc3545' : '#28a745';
             
             // 内容类型列
             const typeCell = document.createElement('td');
-            typeCell.textContent = pick(data, 'contentType', 'ContentType') || 'Unknown';
+            typeCell.textContent = pick(data, 'contentType', 'ContentType') || '未知';
             
             // 大小列
             const sizeCell = document.createElement('td');
@@ -709,14 +727,14 @@
             try {
                 // 这里需要提供配置信息，简化处理
                 await connection.invoke('ControlCrawler', 'start').catch(err => {
-                    addLogEntry('Start action requires configuration. Please check server implementation.', 'error');
+                    addLogEntry('启动被拒：服务端要求先填起始网址（配置 → 种子网址）。', 'error');
                 });
 
                 // 开跑后再刷一次体检：把“这次抓取会缺什么”摆在眼前
                 await loadCapabilities();
             } catch (error) {
                 console.error('Failed to start crawler:', error);
-                addLogEntry('Error starting crawler: ' + error.message, 'error');
+                addLogEntry('启动失败：' + error.message, 'error');
             }
         }
 
@@ -725,7 +743,7 @@
                 await connection.invoke('ControlCrawler', 'stop');
             } catch (error) {
                 console.error('Failed to stop crawler:', error);
-                addLogEntry('Error stopping crawler: ' + error.message, 'error');
+                addLogEntry('停止失败：' + error.message, 'error');
             }
         }
 
@@ -734,7 +752,7 @@
                 await connection.invoke('ControlCrawler', 'pause');
             } catch (error) {
                 console.error('Failed to pause crawler:', error);
-                addLogEntry('Error pausing crawler: ' + error.message, 'error');
+                addLogEntry('暂停失败：' + error.message, 'error');
             }
         }
 
@@ -743,7 +761,7 @@
                 await connection.invoke('ControlCrawler', 'resume');
             } catch (error) {
                 console.error('Failed to resume crawler:', error);
-                addLogEntry('Error resuming crawler: ' + error.message, 'error');
+                addLogEntry('继续失败：' + error.message, 'error');
             }
         }
     </script>

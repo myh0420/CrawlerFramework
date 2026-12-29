@@ -138,7 +138,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
                 return this.Ok(new
                 {
                     success = true,
-                    message = "Configuration updated successfully",
+                    message = "配置已更新",
                     normalizedSections,
                 });
             }
@@ -161,7 +161,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             {
                 var defaultConfig = new AppCrawlerConfig();
                 await this.configService.SaveConfigAsync(defaultConfig);
-                return this.Ok(new { success = true, message = "Configuration reset to defaults" });
+                return this.Ok(new { success = true, message = "已恢复默认配置" });
             }
             catch (Exception ex)
             {
@@ -214,7 +214,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             try
             {
                 await this.configService.LoadConfigAsync();
-                return this.Ok(new { success = true, message = "Configuration reloaded from file" });
+                return this.Ok(new { success = true, message = "已从配置文件重新载入" });
             }
             catch (Exception ex)
             {

@@ -1,7 +1,7 @@
-@{ ViewData["Title"] = "Error Statistics"; }
+@{ ViewData["Title"] = "错误统计"; }
 
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -103,73 +103,73 @@
 </head>
 <body>
     <div class="container">
-        <h1>Error Statistics Dashboard</h1>
+        <h1>错误统计看板</h1>
         
         <!-- 刷新按钮 -->
         <div style="margin-bottom: 20px;">
-            <button class="btn" onclick="refreshData()">Refresh Data</button>
+            <button class="btn" onclick="refreshData()">刷新数据</button>
         </div>
 
         <!-- 存储降级提示：拿不到历史数据时不能把 0 当成"没有错误" -->
         <div id="degradedNotice" class="card" style="display:none; border-left: 4px solid #faad14;">
-            <h2 id="degradedTitle" style="margin-bottom:8px;">Storage data unavailable</h2>
+            <h2 id="degradedTitle" style="margin-bottom:8px;">存储数据不可用</h2>
             <div id="degradedBody" style="line-height:1.6;"></div>
         </div>
 
         <!-- 错误统计概览 -->
         <div class="card">
-            <h2>Error Overview</h2>
+            <h2>错误概览</h2>
             <div class="stats-grid">
                 <div class="stat-item">
                     <div class="stat-value" id="totalErrors">0</div>
-                    <div class="stat-label">Total Errors</div>
+                    <div class="stat-label">错误总数</div>
                 </div>
                 <div class="stat-item">
                     <div class="stat-value" id="networkErrors">0</div>
-                    <div class="stat-label">Network Errors</div>
+                    <div class="stat-label">网络错误</div>
                 </div>
                 <div class="stat-item">
                     <div class="stat-value" id="parseErrors">0</div>
-                    <div class="stat-label">Parse Errors</div>
+                    <div class="stat-label">解析错误</div>
                 </div>
                 <div class="stat-item">
                     <div class="stat-value" id="antiBotErrors">0</div>
-                    <div class="stat-label">Anti-Bot Errors</div>
+                    <div class="stat-label">反爬拦截</div>
                 </div>
                 <div class="stat-item">
                     <div class="stat-value" id="timeoutErrors">0</div>
-                    <div class="stat-label">Timeout Errors</div>
+                    <div class="stat-label">超时</div>
                 </div>
                 <div class="stat-item">
                     <div class="stat-value" id="shellOnlyPages">0</div>
-                    <div class="stat-label">Shell Pages (No Content)</div>
+                    <div class="stat-label">空壳页（无正文）</div>
                 </div>
                 <div class="stat-item">
                     <div class="stat-value" id="errorRate">0.00%</div>
-                    <div class="stat-label">Error Rate</div>
+                    <div class="stat-label">错误率</div>
                 </div>
             </div>
         </div>
 
         <!-- 错误类型分布 -->
         <div class="card">
-            <h2>Error Type Distribution</h2>
+            <h2>错误类型分布</h2>
             <canvas id="errorDistributionChart" width="400" height="200"></canvas>
         </div>
 
         <!-- 最近错误列表 -->
         <div class="card">
-            <h2>Recent Errors</h2>
+            <h2>最近错误</h2>
             <div id="recentErrorsContainer">
                 <table class="error-table">
                     <thead>
                         <tr>
-                            <th>URL</th>
-                            <th>Error Type</th>
-                            <th>Status Code</th>
-                            <th>Error Message</th>
-                            <th>Retry Count</th>
-                            <th>Timestamp</th>
+                            <th>网址</th>
+                            <th>错误类型</th>
+                            <th>状态码</th>
+                            <th>错误信息</th>
+                            <th>重试次数</th>
+                            <th>时间</th>
                         </tr>
                     </thead>
                     <tbody id="recentErrorsList">
@@ -297,7 +297,7 @@
 
             // 确定性故障（权限/路径/容量）重试不会恢复：红条 + 明确说"要人处理"
             card.style.borderLeftColor = retryable ? '#faad14' : '#ff4d4f';
-            title.textContent = retryable ? 'Storage data temporarily unavailable' : 'Storage data unavailable — action required';
+            title.textContent = retryable ? '存储数据暂时读不到' : '存储数据不可用——需要处理';
             title.style.color = retryable ? '#ad6800' : '#a8071a';
 
             const parts = [body?.error || body?.historyNote || fallbackText || '存储数据读不到'];
@@ -339,6 +339,26 @@
             return undefined;
         }
 
+        // 错误类型是后端枚举名（Network/Parse/AntiBot…），界面显示中文；
+        // 返回英文原名是为了让 CSS 类名（.error-type-network）继续匹配
+        const errorTypeLabels = {
+            'Network': '网络',
+            'Parse': '解析',
+            'AntiBot': '反爬',
+            'Timeout': '超时',
+            'Storage': '存储',
+            'Config': '配置',
+            'Concurrency': '并发',
+            'Http': 'HTTP',
+            'Other': '其它',
+            'Unknown': '未知'
+        };
+
+        function errorTypeLabelOf(value) {
+            if (!value) return '未知';
+            return errorTypeLabels[value] || value;
+        }
+
         // 更新错误概览
         function updateErrorOverview(stats) {
             document.getElementById('totalErrors').textContent = pick(stats, 'totalErrors', 'TotalErrors') ?? 0;
@@ -358,7 +378,7 @@
             const items = pick(distribution, 'distribution', 'Distribution');
             if (!items) return;
 
-            const labels = items.map(item => pick(item, 'errorType', 'ErrorType'));
+            const labels = items.map(item => errorTypeLabelOf(pick(item, 'errorType', 'ErrorType')));
             const data = items.map(item => pick(item, 'count', 'Count'));
 
             errorDistributionChart.data.labels = labels;
@@ -390,7 +410,7 @@
                 const errorType = pick(error, 'errorType', 'ErrorType') || 'Unknown';
                 const errorTypeSpan = document.createElement('span');
                 errorTypeSpan.className = `error-type error-type-${errorType.toLowerCase()}`;
-                errorTypeSpan.textContent = errorType;
+                errorTypeSpan.textContent = errorTypeLabelOf(errorType);
                 errorTypeCell.appendChild(errorTypeSpan);
 
                 // 状态码列
@@ -404,7 +424,7 @@
                 } else {
                     statusCodeSpan.className = 'status-code status-code-other';
                 }
-                statusCodeSpan.textContent = statusCode || 'N/A';
+                statusCodeSpan.textContent = statusCode || '—';
                 statusCodeCell.appendChild(statusCodeSpan);
 
                 // 错误消息列
