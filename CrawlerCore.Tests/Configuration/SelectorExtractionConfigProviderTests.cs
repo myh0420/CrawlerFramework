@@ -123,8 +123,7 @@ public class SelectorExtractionConfigProviderTests
     /// </summary>
     [Fact]
     public void Clone_IsIndependent()
-    {
-        var source = WithRules(("title", "h1.title"));
+    {        var source = WithRules(("title", "h1.title"));
 
         var clone = SelectorExtractionConfigProvider.Clone(source)!;
 
@@ -137,6 +136,61 @@ public class SelectorExtractionConfigProviderTests
 
         Assert.Equal("h1.title", clone.Rules[0].Css);
         Assert.Single(clone.Rules);
+    }
+
+    /// <summary>
+    /// 同一份规则的两条来源给出的"空"不是同一种空：IConfiguration 读出来是 ""，
+    /// JSON 反序列化则是 null。不归一就会被判成"规则变了"，每次回看配置都白重建一次。
+    /// </summary>
+    [Fact]
+    public void ConfigChanged_JsonStyleThenConfigurationStyle_KeepsReference()
+    {
+        var values = new Dictionary<string, string?>
+        {
+            [SelectorExtractionConfigProvider.SectionPath + ":Enabled"] = "true",
+            [SelectorExtractionConfigProvider.SectionPath + ":Rules:0:Name"] = "title",
+            [SelectorExtractionConfigProvider.SectionPath + ":Rules:0:Css"] = "h1.title",
+        };
+
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        var configService = new FakeConfigService();
+
+        // 先走"保存接口"那条源：对象来自 JSON 反序列化，XPath/Attribute 是 null
+        var provider = new SelectorExtractionConfigProvider(configuration, logger: null, configService);
+        configService.Raise(new SelectorExtractionConfig
+        {
+            Enabled = true,
+            Rules = { new SelectorFieldRule { Name = "title", Css = "h1.title", XPath = null, Attribute = null } },
+        });
+        var first = provider.Current;
+
+        // 再走"文件变更"那条源：同一份规则，但 XPath 读出来是 ""
+        configService.Raise(
+            SelectorExtractionConfigProvider.Read(
+                configuration.GetSection(SelectorExtractionConfigProvider.SectionPath))!);
+
+        Assert.Same(first, provider.Current);
+        Assert.Equal(string.Empty, provider.Current!.Rules[0].XPath);
+        Assert.Equal(string.Empty, provider.Current.Rules[0].Attribute);
+    }
+
+    /// <summary>
+    /// 边界：快照是只读的。原地改字段不会被发现（引用没变、也不会再比对），
+    /// 所以拿到的实例不许改——这条用例把"约定"钉住，免得以后有人当它是可变对象。
+    /// </summary>
+    [Fact]
+    public void Current_MutatedInPlace_IsNotDetected()
+    {
+        var configService = new FakeConfigService();
+        var provider = BuildProvider(new Dictionary<string, string?>(), configService);
+
+        configService.Raise(WithRules(("title", "h1.title")));
+        var snapshot = provider.Current!;
+
+        snapshot.Rules[0].Css = "h2.mutated";
+
+        Assert.Same(snapshot, provider.Current);
+        Assert.Equal("h2.mutated", provider.Current!.Rules[0].Css);
     }
 
     private static SelectorExtractionConfig WithRules(params (string Name, string Css)[] rules)

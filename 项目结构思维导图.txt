@@ -1431,3 +1431,17 @@ CrawlerMonitor
 11. 页面口径同步：配置页「字段抽取」标签的黄色提示条由「保存后要重启服务才生效」改为「保存后立即生效，不用重启」（alert-warning → alert-info）；README 7.10.5 边界①同步加"已在 7.10.6 修掉"。
 12. 边界：变更在"下一次解析"生效，正在跑的那一轮不中途换规则（在途页面仍按旧规则）；Current 是只读快照，约定不许拿到后原地改字段（改了不触发变更也逃过 IsEquivalent），要换就整体换实例；adaptive/minScore/validateRescuedText/fingerprintPath/maxFingerprints 仍只能手改文件，但其变化同样在下次解析生效（Clone 一并带走）。
 
+
+【第108项】热生效三条边界逐条验收 + 空值归一修复（2026-12-30，未发版）
+1. 起因：第 107 项交付时留了三条边界，其中"变更粒度"那条是读代码推的，没实测。这一批把它们逐条跑掉。
+2. 边界①（变更粒度）实测结论：原口径"正在跑的那一轮不会中途换规则"是错的。粒度是"页"：抓取进行中保存，保存前已解析完的页仍用旧规则，保存之后才解析的页立即用新规则，同一轮结果里新旧混着。
+3. 边界①证据（假站 :8160 首页挂 5 链接、每页延迟 600ms、maxPages=6、requestDelay=1.2s）：保存动作 20:38:53；写盘 20:38:50 的 / 与 20:38:52 的 /p4 无 author；20:38:53 的 /p3、20:38:56 的 /p1、20:38:57 的 /p2、20:38:59 的 /p5 都有 author。/p3 与保存同秒，是分界线。
+4. 边界②（Current 只读）结论：引用不变就不再比对，原地改字段没人知道。用单测 Current_MutatedInPlace_IsNotDetected 把这条约定钉住。
+5. 边界③（重载日志）结论：确认打印。provider 打 Field selector rules reloaded: enabled=…, rules=N；AdvancedParser 在真正重建时打 Field selector rules applied without restart: N rule(s)。之前"未验证"是因为只重定向了 stderr，ILogger 走 stdout。
+6. 顺带撞出的真缺陷：一次保存让变更被应用两遍（日志里同一秒两条 reloaded: rules=2）。
+7. 根因：两条变更源给的"空"不是同一种空。保存路径的 NewConfig 来自 JSON 反序列化，规则里没写的 XPath/Attribute 是 null；IConfiguration 那条源走 Read()，读出来是 string.Empty。IsEquivalent 用 string.Equals(Ordinal) 逐项比，null 与 "" 判为不同 → 第二次明明内容一样还是换引用、重建抽取器、多打一条日志，并且每次保存都来回翻两次。
+8. 修法：空值归一放到唯一快照入口 Clone（Name/XPath/Attribute 一律 ?? string.Empty），构造时第一份快照改成 Clone(Read(...))，让两路来源形状一致。Css 不归一（两源天然一致）。
+9. 修复效果实测：同一次保存只打一条 reloaded；mon4.out.log 里四次变更（rules=2 / 1 / 2 / 1）对应四条 reloaded 与四条 applied without restart，一一对上。
+10. 回归实测：修复后重跑"中途保存"，页级生效行为不变（/ 与 /p4 无 author，/p3 起都有）；手改 appsettings.json 换成单条 idx/h1.title 规则、等 8 秒再抓，ExtractedData 里 idx=Index Page 且 title 键消失，说明 reload token 那条源仍有效。
+11. 测试：ConfigChanged_JsonStyleThenConfigurationStyle_KeepsReference（两条源给同一份规则、null vs "" 不再换引用）、Current_MutatedInPlace_IsNotDetected，1177 → 1179 通过。第一例做过反向验证：撤掉 Clone 归一后立刻失败（Assert.Same 不成立），证明用例抓得住这个缺陷。
+12. 边界：归一让 XPath/Attribute 的空统一成 ""，取属性判断用 string.IsNullOrWhiteSpace，行为不变；Css 未归一，若将来出现 "" 与 null 混用需一并归一；"页级生效"意味着同一轮 crawler_data 里可能一半页面带新字段，别当成站点结构变化喂给改版检测。

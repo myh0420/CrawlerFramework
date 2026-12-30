@@ -75,7 +75,7 @@ namespace CrawlerFramework.CrawlerCore.Configuration
             this.logger = logger;
             this.configService = configService;
 
-            this.current = Read(configuration.GetSection(SectionPath));
+            this.current = Clone(Read(configuration.GetSection(SectionPath)));
 
             // 兜底源：手改 appsettings.json 时没有 ConfigChanged，只有 reload token
             this.reloadSubscription = ChangeToken.OnChange(
@@ -179,10 +179,13 @@ namespace CrawlerFramework.CrawlerCore.Configuration
             {
                 clone.Rules.Add(new SelectorFieldRule
                 {
-                    Name = rule.Name,
-                    XPath = rule.XPath,
+                    // 空值归一：两条变更源给同一份规则的"空"不是同一种空——
+                    // appsettings 走 IConfiguration 读出来是 ""，走 JSON 反序列化则是 null。
+                    // 不归一的话 IsEquivalent 会认为"规则变了"，每次回看配置都白重建一次提取器。
+                    Name = rule.Name ?? string.Empty,
+                    XPath = rule.XPath ?? string.Empty,
                     Css = rule.Css,
-                    Attribute = rule.Attribute,
+                    Attribute = rule.Attribute ?? string.Empty,
                     Multiple = rule.Multiple,
                 });
             }

@@ -1740,7 +1740,42 @@ CSS 选择器早在 `SelectorExtractor` 里支持了，但配置页一直没有�
 
 单测新增 9 例（`SelectorExtractionConfigProviderTests` 6：完整字段读取、缺节点返回 `null`、只填 CSS 保留、`ConfigChanged` 换引用、同内容不换引用、`Clone` 独立；`AdvancedParserSelectorRefreshTests` 3：加规则下一轮就抽到、清空后停止抽取、配置不变时连续 3 次稳定），全量 1168 → **1177 通过**。
 
-> **边界**：① 变更在**下一次解析**生效——正在跑的那一轮不会中途换规则（抓取中途保存，本条已入队/在途的页面仍按旧规则）。② `Current` 是只读快照，按约定不许拿到后原地改字段（改了不会触发变更，也不会被 `IsEquivalent` 发现）；要改就整体换一个实例。③ `adaptive` / `minScore` / `validateRescuedText` / `fingerprintPath` / `maxFingerprints` 仍只能手改文件，它们的变化同样会在下一次解析生效（`Clone` 时一并带走）。④ 页面黄色提示条已改成「保存后立即生效，不用重启」。
+> **边界**：① 变更在**下一次解析**生效，粒度是「页」而不是「轮」——抓取进行中保存，保存前已经解析完的页面仍按旧规则，保存之后才解析的页面立即用新规则（实测见 7.10.7，同一轮结果里会新旧混着，不要当成 bug）。② `Current` 是只读快照，按约定不许拿到后原地改字段（改了不会触发变更，也不会被 `IsEquivalent` 发现）；要改就整体换一个实例。③ `adaptive` / `minScore` / `validateRescuedText` / `fingerprintPath` / `maxFingerprints` 仍只能手改文件，它们的变化同样会在下一次解析生效（`Clone` 时一并带走）。④ 页面黄色提示条已改成「保存后立即生效，不用重启」。
+
+### 7.10.7 热生效的三条边界逐条验收，顺带修掉一处"白重建"
+
+7.10.6 交付时留了三条约定的边界（变更粒度、只读快照、日志），其中一条当时是按代码推断写的，没实测。这一节把它们逐条跑掉，结果第一条的口径要改，还撞出一个真缺陷。
+
+**验收结果**
+
+| 边界 | 原口径 | 实测结论 |
+| --- | --- | --- |
+| 变更粒度 | 「正在跑的那一轮不会中途换规则」 | **错**。粒度是「页」：抓取进行中保存，保存前已解析完的页仍用旧规则，保存之后才解析的页立即用新规则，同一轮结果里新旧混着 |
+| `Current` 只读 | 「原地改字段不会被发现」 | **确认**。引用没变就不会再比对，改了没人知道；已用单测把这条约定钉住 |
+| 重载日志 | 「未验证：日志走 stdout」 | **确认打印**。`Field selector rules reloaded: enabled=…, rules=N` 由 provider 打，`Field selector rules applied without restart: N rule(s)` 由 `AdvancedParser` 在真正重建时打 |
+
+粒度那条的实测（假站 `:8160` 首页挂 5 个链接、每页延迟 600 ms，`maxPages=6`、`requestDelay=1.2s`，一次抓取跨约 10 秒；保存动作发生在 `20:38:53`）：
+
+| 写盘时刻 | 页面 | `title` | `author`（保存时才加的规则） |
+| --- | --- | --- | --- |
+| 20:38:50 | `/` | 有 | **无** |
+| 20:38:52 | `/p4` | 有 | **无** |
+| 20:38:53 | `/p3` | 有 | 有 |
+| 20:38:56 | `/p1` | 有 | 有 |
+| 20:38:57 | `/p2` | 有 | 有 |
+| 20:38:59 | `/p5` | 有 | 有 |
+
+`/p3` 与保存落在同一秒，属于分界线上的一页，此后所有页都是新规则——所以正确的说法是「页级生效」，不是「整轮不换」。
+
+**顺带撞出的缺陷**：一次保存会让变更被应用两遍。日志里同一次保存打了两条 `reloaded: enabled=True, rules=2`，而不是一条。
+
+根因是「两条变更源给出的空值不是同一种空」：保存路径的 `NewConfig` 来自 JSON 反序列化，规则里没写的 `XPath` / `Attribute` 是 `null`；`IConfiguration` 那条源走 `Read()`，读出来是 `string.Empty`。`IsEquivalent` 用 `string.Equals(…, Ordinal)` 逐项比，`null` 与 `""` 判为不同 → 第二次（来自 `GetReloadToken`）明明内容一样，还是换了引用、重建了抽取器、多打一条日志。这类"看似有变更"的误判还会一直来回翻转：每次保存都先换一次、再换一次。
+
+修法是把空值归一放在唯一的快照入口 `Clone` 上——`Name` / `XPath` / `Attribute` 一律 `?? string.Empty`；构造时的第一份快照也改成 `Clone(Read(...))`，让两路来源拿到的对象形状一致。修复后同一次保存只打一条 `reloaded`（`mon4.out.log` 里四次变更对应四条，一一对上）。
+
+单测新增 2 例（`ConfigChanged_JsonStyleThenConfigurationStyle_KeepsReference`、`Current_MutatedInPlace_IsNotDetected`），全量 1177 → **1179 通过**。第一例做过反向验证：把 `Clone` 的归一撤掉后该用例立刻失败（`Assert.Same` 不成立），说明它确实抓得住这个缺陷，不是摆设。
+
+> **边界**：① 归一让 `XPath` / `Attribute` 的空值统一成 `""`，取属性判断用的是 `string.IsNullOrWhiteSpace`，行为不变。② `Css` 不归一（两条源天然一致：都是 JSON 里的字符串或 `null`）；若将来出现 `"Css": ""` 与 `null` 混用，需要把 `Css` 也加进归一。③ 「页级生效」意味着同一轮 `crawler_data` 里可能一半页面带新字段、一半不带，判断改版检测时别把它当成站点结构变化。
 
 ### 7.11 条件请求：304 让"没变"不再重下载
 
