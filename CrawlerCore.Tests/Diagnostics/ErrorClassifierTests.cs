@@ -87,11 +87,50 @@ public sealed class ErrorClassifierTests
     [InlineData("请求超时：2s 内没有收到响应头（本轮 timeoutSeconds）", "TimeoutHeader")]
     [InlineData("读取响应体超过 30s 没有收到数据", "TimeoutBody")]
     [InlineData("请求超时", "Timeout")]
-    [InlineData("由于目标计算机积极拒绝，无法连接。", "Network")]
+    // 第 105 项：端口没开从 Network 里拆出来，处置是"查服务/查代理"，不是"再重试一遍"
+    [InlineData("由于目标计算机积极拒绝，无法连接。", "ConnectError")]
     [InlineData(null, "Network")]
     public void Classify_NoResponse_UsesMessageToSplitTimeouts(string? message, string expected)
     {
         Assert.Equal(expected, ErrorClassifier.Classify(0, message));
+    }
+
+    /// <summary>
+    /// 域名解析、连接建立、TLS 握手三种"根本连不上"必须各成一桶.
+    /// </summary>
+    [Theory]
+    [InlineData("No such host is known. (no-such-host.invalid:80)", "DnsError")]
+    [InlineData("Name or service not known", "DnsError")]
+    [InlineData("不知道这样的主机。", "DnsError")]
+    [InlineData("Connection refused (127.0.0.1:9)", "ConnectError")]
+    [InlineData("远程主机强迫关闭了一个现有的连接。", "ConnectError")]
+    // 实测 8140 端口 accept 后立刻 close：Windows 给的是 ConnectionAborted + "你的主机中的软件中止了一个已建立的连接"
+    [InlineData("Unable to read data from the transport connection: 你的主机中的软件中止了一个已建立的连接。", "ConnectError")]
+    [InlineData("The SSL connection could not be established", "TlsError")]
+    [InlineData("The remote certificate is invalid according to the validation procedure.", "TlsError")]
+    public void Classify_TransportFailures_AreSplit(string message, string expected)
+    {
+        Assert.Equal(expected, ErrorClassifier.Classify(0, message));
+    }
+
+    /// <summary>
+    /// TLS 必须排在连接之前：Windows 上握手被对端关掉时，内层文案是"连接被重置"，外层才是 SSL.
+    /// </summary>
+    [Fact]
+    public void Classify_TlsWinsOverConnectionReset()
+    {
+        var message = "The SSL connection could not be established, see inner exception. 远程主机强迫关闭了一个现有的连接。";
+
+        Assert.Equal(ErrorClassifier.TlsError, ErrorClassifier.Classify(0, message));
+    }
+
+    /// <summary>
+    /// 下载器给了明确类型时，文案不能把它改回去（Network 是兜底名，会被覆盖，所以这里直接判空）.
+    /// </summary>
+    [Fact]
+    public void Classify_ExplicitDnsType_IsKept()
+    {
+        Assert.Equal(ErrorClassifier.DnsError, ErrorClassifier.Classify(0, "任意文案", ErrorClassifier.DnsError));
     }
 
     /// <summary>
@@ -116,5 +155,8 @@ public sealed class ErrorClassifierTests
         Assert.Contains(ErrorClassifier.TimeoutBody, ErrorClassifier.AllTypes);
         Assert.Contains(ErrorClassifier.RateLimited, ErrorClassifier.AllTypes);
         Assert.Contains(ErrorClassifier.AntiBot, ErrorClassifier.AllTypes);
+        Assert.Contains(ErrorClassifier.DnsError, ErrorClassifier.AllTypes);
+        Assert.Contains(ErrorClassifier.ConnectError, ErrorClassifier.AllTypes);
+        Assert.Contains(ErrorClassifier.TlsError, ErrorClassifier.AllTypes);
     }
 }

@@ -1301,6 +1301,9 @@ public class MonitorController : ControllerBase
                     Total = runtimeCounts.Values.Sum(),
                     ShellOnly = GetCount(runtimeCounts, "ContentInsufficient"),
                     Network = GetCount(runtimeCounts, "Network"),
+                    Dns = GetCount(runtimeCounts, "DnsError"),
+                    Connect = GetCount(runtimeCounts, "ConnectError"),
+                    Tls = GetCount(runtimeCounts, "TlsError"),
                     AntiBot = GetCount(runtimeCounts, "AntiBot"),
                     RateLimited = GetCount(runtimeCounts, "RateLimited"),
                     Timeout = GetCount(runtimeCounts, "Timeout")
@@ -1342,6 +1345,12 @@ public class MonitorController : ControllerBase
                 TotalErrors = summary?.TotalErrors ?? 0,
                 ShellOnlyPages = GetCount(byType, "ContentInsufficient"),
                 NetworkErrors = GetCount(byType, "Network"),
+
+                // 三种"根本没连上"从 Network 里拆出来：处置分别是查域名、查端口/服务、查证书，
+                // NetworkErrors 仍是合计口径（历史数据只有这个笼统类型），细分键用来回答"该改哪里"
+                DnsErrors = GetCount(byType, "DnsError"),
+                ConnectErrors = GetCount(byType, "ConnectError"),
+                TlsErrors = GetCount(byType, "TlsError"),
                 AntiBotErrors = GetCount(byType, "AntiBot"),
                 RateLimitedErrors = GetCount(byType, "RateLimited"),
                 TimeoutErrors = timeoutHistory,

@@ -126,7 +126,7 @@
                 </div>
                 <div class="stat-item">
                     <div class="stat-value" id="networkErrors">0</div>
-                    <div class="stat-label">网络错误</div>
+                    <div class="stat-label">网络错误（合计）</div>
                 </div>
                 <div class="stat-item">
                     <div class="stat-value" id="parseErrors">0</div>
@@ -167,6 +167,47 @@
         <div class="card">
             <h2>错误类型分布</h2>
             <canvas id="errorDistributionChart" width="400" height="200"></canvas>
+        </div>
+
+        <!-- 本进程死信账本：上面的概览读的是落库历史，而 HTTP/传输失败从来不落库，
+             只在本进程账本里。不给这块位置，"域名解析失败 / 连接被拒 / TLS 失败"永远没人看得见 -->
+        <div class="card">
+            <h2>本进程死信账本 <span style="font-size:0.8em;font-weight:normal;color:#666;">（重启归零；失败页不落库，故不在上面的历史概览里）</span></h2>
+            <div class="stats-grid" id="runtimeLedgerGrid">
+                <div class="stat-item">
+                    <div class="stat-value" id="rtTotal">0</div>
+                    <div class="stat-label">终局失败合计</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="rtDns">0</div>
+                    <div class="stat-label">域名解析失败</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="rtConnect">0</div>
+                    <div class="stat-label">连接被拒/重置</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="rtTls">0</div>
+                    <div class="stat-label">TLS/证书失败</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="rtNetwork">0</div>
+                    <div class="stat-label">其它网络错误</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="rtTimeoutHeader">0</div>
+                    <div class="stat-label">超时·等响应头</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="rtTimeoutBody">0</div>
+                    <div class="stat-label">超时·读正文</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="rtDeferredLive">0</div>
+                    <div class="stat-label">仍在重投（未终局）</div>
+                </div>
+            </div>
+            <div id="runtimeLedgerNote" style="margin-top:8px;color:#666;font-size:0.85em;"></div>
         </div>
 
         <!-- 最近错误列表 -->
@@ -248,6 +289,37 @@
             });
         }
 
+        // 本进程死信账本：上面的概览是落库历史，HTTP/传输失败从不落库，只在这里
+        function updateRuntimeLedger(stats) {
+            const runtime = pick(stats, 'runtime', 'Runtime');
+            const grid = document.getElementById('runtimeLedgerGrid');
+            const note = document.getElementById('runtimeLedgerNote');
+
+            // 后端没给 runtime（例如存储降级返回的说明体）时整块置灰，别留着上次的数字假装还在
+            if (!runtime) {
+                grid.style.opacity = '0.5';
+                note.textContent = '本进程账本读不到（接口未返回 runtime）。';
+                return;
+            }
+
+            grid.style.opacity = '1';
+            const map = [
+                ['rtTotal', 'total', 'Total'],
+                ['rtDns', 'dns', 'Dns'],
+                ['rtConnect', 'connect', 'Connect'],
+                ['rtTls', 'tls', 'Tls'],
+                ['rtNetwork', 'network', 'Network'],
+                ['rtTimeoutHeader', 'timeoutHeader', 'TimeoutHeader'],
+                ['rtTimeoutBody', 'timeoutBody', 'TimeoutBody'],
+                ['rtDeferredLive', 'deferredLive', 'DeferredLive']
+            ];
+            map.forEach(function (item) {
+                document.getElementById(item[0]).textContent = pick(runtime, item[1], item[2]) ?? 0;
+            });
+
+            const deferred = pick(runtime, 'deferredTotal', 'DeferredTotal') ?? 0;            note.textContent = '仍在重投的累计 ' + deferred + ' 条（其中未过期的算"当前在重投"，过期的只留在累计里）。';
+        }
+
         // 刷新数据
         async function refreshData() {
             try {
@@ -282,6 +354,9 @@
 
                 // 更新错误概览
                 updateErrorOverview(errorStats);
+
+                // 更新本进程死信账本（HTTP/传输失败只在这里）
+                updateRuntimeLedger(errorStats);
 
                 // 更新错误分布图表
                 updateErrorDistribution(errorDist);
@@ -356,6 +431,9 @@
         // 返回英文原名是为了让 CSS 类名（.error-type-network）继续匹配
         const errorTypeLabels = {
             'Network': '网络',
+            'DnsError': '域名解析失败',
+            'ConnectError': '连接被拒/重置',
+            'TlsError': 'TLS/证书失败',
             'Parse': '解析',
             'AntiBot': '反爬',
             'RateLimited': '限流 429',

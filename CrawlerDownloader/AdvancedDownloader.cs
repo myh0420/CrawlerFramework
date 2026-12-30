@@ -1728,6 +1728,21 @@ namespace CrawlerFramework.CrawlerDownloader
                 }
             }
 
+            // 拿不到响应时，IErrorHandlingService 只会给一个笼统的 Network：
+            // 域名解析不了、端口没开、证书对不上，三种处置完全不同，挤在一个桶里等于没有信息。
+            // 这里按异常链给出具体类型（.NET 8+ 的 HttpRequestError 最准，其次看内层 SocketException），
+            // 只覆盖 Network 与空值，403/429/超时这些已经认领过的类型不动
+            if (!failure.IsSuccess
+                && (string.IsNullOrEmpty(failure.ErrorType)
+                    || string.Equals(failure.ErrorType, ErrorClassifier.Network, StringComparison.OrdinalIgnoreCase)))
+            {
+                var transportType = ClassifyTransportFailure(lastException);
+                if (transportType != null)
+                {
+                    failure.ErrorType = transportType;
+                }
+            }
+
             // 重定向链被拒同样是确定失败：带上 ErrorType 让引擎不打重试队列，也让浏览器兜底跳过；
             // 状态码取真实那一跳（错误处理服务会给 CrawlerException 默认填 500，等于把 302 说成服务端崩了）
             if (!failure.IsSuccess
@@ -1741,6 +1756,72 @@ namespace CrawlerFramework.CrawlerDownloader
             }
 
             return failure;
+        }
+
+        /// <summary>
+        /// 按异常链判断"拿不到响应"的具体原因：域名解析、连接建立、TLS 握手.
+        /// </summary>
+        /// <param name="exception">最后一次异常（可空）.</param>
+        /// <returns><see cref="ErrorClassifier.DnsError"/> / <see cref="ErrorClassifier.ConnectError"/> / <see cref="ErrorClassifier.TlsError"/>，判不出来时 null.</returns>
+        /// <remarks>
+        /// 优先用 .NET 8+ 的 <see cref="HttpRequestException.HttpRequestError"/>：它由运行时归类，
+        /// 比自己匹配异常类型稳定；拿不到时再看内层 <c>SocketException</c> 的 SocketError，
+        /// 最后才退到文案匹配（代理层、旧路径可能只留一句中文）。
+        /// 顺序上 TLS 必须排在连接之前：Windows 上握手被对端关掉时，外层是 SSL 失败、内层偏是"连接被重置"。
+        /// </remarks>
+        private static string? ClassifyTransportFailure(Exception? exception)
+        {
+            for (var current = exception; current != null; current = current.InnerException)
+            {
+                if (current is HttpRequestException httpFailure)
+                {
+                    switch (httpFailure.HttpRequestError)
+                    {
+                        case HttpRequestError.NameResolutionError:
+                            return ErrorClassifier.DnsError;
+                        case HttpRequestError.SecureConnectionError:
+                            return ErrorClassifier.TlsError;
+                        case HttpRequestError.ConnectionError:
+                            return ErrorClassifier.ConnectError;
+                    }
+                }
+
+                if (current is System.Security.Authentication.AuthenticationException)
+                {
+                    return ErrorClassifier.TlsError;
+                }
+
+                if (current is System.Net.Sockets.SocketException socketFailure)
+                {
+                    if (socketFailure.SocketErrorCode is System.Net.Sockets.SocketError.HostNotFound
+                        or System.Net.Sockets.SocketError.NoData)
+                    {
+                        return ErrorClassifier.DnsError;
+                    }
+
+                    if (socketFailure.SocketErrorCode is System.Net.Sockets.SocketError.ConnectionRefused
+                        or System.Net.Sockets.SocketError.ConnectionReset
+                        or System.Net.Sockets.SocketError.ConnectionAborted
+                        or System.Net.Sockets.SocketError.HostUnreachable
+                        or System.Net.Sockets.SocketError.NetworkUnreachable)
+                    {
+                        return ErrorClassifier.ConnectError;
+                    }
+                }
+            }
+
+            var text = exception?.Message;
+            if (ErrorClassifier.IsDnsMessage(text))
+            {
+                return ErrorClassifier.DnsError;
+            }
+
+            if (ErrorClassifier.IsTlsMessage(text))
+            {
+                return ErrorClassifier.TlsError;
+            }
+
+            return ErrorClassifier.IsConnectMessage(text) ? ErrorClassifier.ConnectError : null;
         }
 
         /// <summary>

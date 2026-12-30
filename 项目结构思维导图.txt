@@ -1388,3 +1388,17 @@ CrawlerMonitor
 8. 实测（同进程连点两次开始，timeoutSeconds=2、并发1、maxRetries=0）：修复前第一轮 acceptedSeeds=2 且 /slow-header 被点 4 次、第二轮 acceptedSeeds=0 且站点零新请求；修复后第一轮 acceptedSeeds=2、/slow-header 仅 1 次，20s 后 isRunning 仍为 true，第二轮 acceptedSeeds=2 且站点 /ok 与 /slow-header 各新增 1 次。
 9. recentUrls 复验：127.0.0.1:8130/ok 的 processedAt 推进到最新一轮，证明它以前「看着没抓」是因为真的没抓。
 10. 边界：跨轮去重仍按轮清零，第二轮同内容页面完整重存不判重复（既有语义，未动）；enableAutoStop 不保证一轮抓完就 isRunning=false，所以「先停再起」是常态路径；失败页不进 recentUrls。
+
+【第105项】网络错误拆成三种：域名解析 / 连接 / TLS，并把账本搬到页面上（2026-12-30，未发版）
+1. 起因：用户转来的四条改进建议里，第 4 条是「429 与 连接超时/读取超时 分类型记录」。实测审计发现 429 与超时两阶段早在第 100/101 项已分桶，真正没做的是更底层那半：DNS 失败、端口没开、证书错误全部挤在 Network。
+2. 影响：面板显示「网络错误 120」时，看不出该改域名、该查服务还是该换证书——三种处置里错了就白改。
+3. 分类口径：ErrorClassifier 新增 DnsError / ConnectError / TlsError 三个常量并进 AllTypes（不进白名单会被账本归 Unknown）；文案兜底分中英文（"不知道这样的主机"/"No such host is known"/"Name or service not known"、"积极拒绝"/"Connection refused"/"中止了一个已建立的连接"、SSL/certificate/证书）。
+4. 判定顺序（关键）：TlsError 必须排在 ConnectError 之前。Windows 上 TLS 握手被对端关掉时，外层是 "The SSL connection could not be established"、内层却是"远程主机强迫关闭了一个现有的连接"，先判连接就会把证书问题记成端口问题（有单测锁这条）。
+5. 下载器侧：AdvancedDownloader 新增私有 ClassifyTransportFailure(exception)，沿异常链先看 .NET 8+ 的 HttpRequestException.HttpRequestError（NameResolutionError/ConnectionError/SecureConnectionError），再看内层 SocketException.SocketErrorCode（HostNotFound/NoData；ConnectionRefused/ConnectionReset/ConnectionAborted/HostUnreachable/NetworkUnreachable），最后才用文案兜底。
+6. 覆盖范围收紧：只覆盖 ErrorType 为空的或等于 Network 的失败；403/429/超时阶段这些已认领的类型不动，避免把"限流"改写成"连接失败"。
+7. 实测踩到的第一个坑：向本机 9 端口发请求，Windows 上不返回 RST 而是静默丢包，最终表现为 TimeoutHeader，看起来像"连接失败没生效"。改用 python 起 8140、accept 后立刻 close，才稳定拿到 ConnectionAborted → ConnectError。
+8. 实测（同一轮四个种子：.invalid 域名、8140 RST、https 打到明文 8130、正常 /ok）：runtime.total=3、dns=1、connect=1、tls=1、network=0，死信明细逐条对上 DnsError/ConnectError/TlsError。
+9. 顺带发现的假指标：错误统计页的「错误概览」读的是落库历史，而 HTTP/传输失败从来不落库（只有 ContentInsufficient 这类"HTTP 成功但内容不合格"会进历史）。原计划把三项细分加进概览，按此口径会永远显示 0 —— 已回退，改为在错误统计页新增「本进程死信账本」卡片，读 errorStats.runtime，标题直接写明「重启归零；失败页不落库」。
+10. 页面截图验收：账本卡片显示 终局失败合计 3 / 域名解析失败 1 / 连接被拒重置 1 / TLS证书失败 1 / 其它网络错误 0 / 超时两阶段 0 / 仍在重投 0，与接口数字一致。
+11. 测试：ErrorClassifierTests 加 9 例（三类文案、TLS 优先于连接、明确类型不被文案改回、AllTypes 含新三类），其中原有一条"积极拒绝 → Network"的断言按新口径改为 ConnectError；CrawlerCore.Tests 1143 → 1153 通过。
+12. 边界：概览（历史口径）与账本（内存口径）不能相加；账本重启归零；只对 statusCode=0 判传输类型；代理返回 407/502 这类有状态码的失败仍进 Http/AntiBot；HttpRequestError 是 .NET 8+ 属性，老运行时靠 SocketError 与文案兜底。

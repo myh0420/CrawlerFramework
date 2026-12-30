@@ -1644,6 +1644,34 @@ Invoke-RestMethod 'http://127.0.0.1:5391/api/Monitor/diagnostics/thin?top=20'
 
 > **边界**：① 两层的账仍是两份预算，`maxRetries=3` 时最坏 16 次请求（现状如此，本次只让数字可见、让 0 真的等于 0；要不要把两层合并成"总次数"是另一个产品决定）；② 失败页不会出现在 `recentUrls`（进的是错误统计），不能拿它判断"这一页抓没抓"；③ 跨轮去重仍按轮清零，第二轮同内容页面会完整重存，不会被判重复——那是既有语义，本次没动；④ 自动停止（`enableAutoStop`）不保证一轮抓完就 `isRunning=false`，所以"再点开始"必须先停再起这条路是常态而非边角。
 
+### 7.10.4 网络错误拆成三种：域名解析 / 连接 / TLS
+
+以前所有"拿不到响应"都是 `Network` 一个桶。DNS 查不到、端口没开、证书过期三种处置完全不同：
+
+| 类型 | 什么情况 | 该怎么办 |
+| --- | --- | --- |
+| `DnsError` | 域名解析不了（NXDOMAIN、本机 DNS 挂了） | 查域名拼写、查 DNS/代理；**重试没有意义** |
+| `ConnectError` | 端口没开、连接被拒/重置 | 查服务是否在跑、端口对不对、代理是否可达 |
+| `TlsError` | 握手失败、证书过期/域名不符、协议版本对不上 | 查证书、查是否把 http 打到了 https 端口 |
+| `Network` | 其余拿不到响应（含代理层怪错） | 兜底桶，仍然是它 |
+
+判定顺序固定为：`.NET 8+` 的 `HttpRequestException.HttpRequestError`（`NameResolutionError` / `ConnectionError` / `SecureConnectionError`）→ 内层 `SocketException.SocketErrorCode` → 文案兜底（中英文都认）。**TLS 必须排在连接之前**：Windows 上握手被对端关掉时，外层文案是 "The SSL connection could not be established"，内层偏偏是"远程主机强迫关闭了一个现有的连接"，先判连接就会把 TLS 问题记成端口问题。
+
+实测（假站 `:8130` 明文、`:8140` 只 accept 后立刻 close；`maxRetries=0`、`Headless=false`，同一轮四个种子）：
+
+| 种子 | 分类 | 说明 |
+| --- | --- | --- |
+| `http://no-such-host-cf105.invalid/` | `DnsError` | `.invalid` 是保留 TLD，必然 NXDOMAIN |
+| `http://127.0.0.1:8140/rst` | `ConnectError` | accept 后立刻 close → `ConnectionAborted`（"你的主机中的软件中止了一个已建立的连接"） |
+| `https://127.0.0.1:8130/` | `TlsError` | 把 https 打到明文 HTTP 端口 |
+| `http://127.0.0.1:8130/ok` | 成功 | 对照组 |
+
+同一轮账本：`runtime.total=3`、`dns=1`、`connect=1`、`tls=1`、`network=0`。
+
+**顺带发现（本项一并处理）**：错误统计页的"错误概览"读的是**落库历史**，而 HTTP/传输失败从不落库（只有"空壳页"这类 HTTP 成功但内容不合格的记录会进历史）。所以三个细分数字如果只加在概览里，正常使用下永远是 0——那是个假指标。改为在错误统计页新增「本进程死信账本」卡片，直接读 `errorStats.runtime`，标签写明"重启归零、失败页不落库"。
+
+> **边界**：① 概览仍是历史口径（`networkErrors` 等），细分在"本进程死信账本"里，两处口径不同、不能相加；② 账本是内存态，重启归零；③ 只有"没拿到响应"（`statusCode=0`）才判传输类型，4xx/5xx 仍走状态码分类；④ 代理返回 407/502 这类**有状态码**的失败进 `Http`/`AntiBot`，不会被算成 `ConnectError`；⑤ `HttpRequestError` 是 .NET 8+ 的属性，老运行时靠 SocketError 与文案兜底。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。

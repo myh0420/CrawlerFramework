@@ -71,6 +71,15 @@ public static class ErrorClassifier
     /// <summary>读正文超时：响应头到了、正文发一半卡住（空闲超时）。</summary>
     public const string TimeoutBody = "TimeoutBody";
 
+    /// <summary>域名解析失败：本地 DNS 查不到这个名字，重试多少遍都一样。</summary>
+    public const string DnsError = "DnsError";
+
+    /// <summary>连接建立失败：端口没开、被拒、被重置。</summary>
+    public const string ConnectError = "ConnectError";
+
+    /// <summary>TLS 握手失败：证书过期/域名不符、协议版本对不上。</summary>
+    public const string TlsError = "TlsError";
+
     /// <summary>
     /// 分类。
     /// </summary>
@@ -147,6 +156,27 @@ public static class ErrorClassifier
                 {
                     return Timeout;
                 }
+
+                // 这里以前一律 Network：DNS 查不到、端口没开、证书过期三种处置完全不同
+                // （DNS/TLS 重试无意义，端口没开多半是站点挂了或代理没起），却挤在一个桶里，
+                // 面板上"网络错误 120"看不出该去改哪里
+                if (IsDnsMessage(errorMessage))
+                {
+                    return DnsError;
+                }
+
+                // TLS 必须排在连接失败之前：Windows 上握手被对端关掉时，
+                // 外层是 "The SSL connection could not be established"、内层偏偏是
+                // "远程主机强迫关闭了一个现有的连接" —— 先判连接就会把 TLS 问题记成端口问题
+                if (IsTlsMessage(errorMessage))
+                {
+                    return TlsError;
+                }
+
+                if (IsConnectMessage(errorMessage))
+                {
+                    return ConnectError;
+                }
             }
 
             return Network;
@@ -179,6 +209,75 @@ public static class ErrorClassifier
     public const string Redirect = "Redirect";
 
     /// <summary>
+    /// 文案是否是域名解析失败.
+    /// </summary>
+    /// <param name="message">错误文案.</param>
+    /// <returns>是 DNS 失败时返回 true.</returns>
+    /// <remarks>
+    /// 中英文都要认：.NET 的 SocketException 在中文 Windows 上给"不知道这样的主机"，
+    /// 容器里多半是 "No such host is known"，Linux 上还有 "Name or service not known"。
+    /// </remarks>
+    public static bool IsDnsMessage(string? message)
+    {
+        if (string.IsNullOrEmpty(message))
+        {
+            return false;
+        }
+
+        return message.Contains("No such host", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Name or service not known", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("nodename nor servname", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("不知道这样的主机", StringComparison.Ordinal)
+            || message.Contains("远程名称无法解析", StringComparison.Ordinal)
+            || message.Contains("域名解析失败", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 文案是否是连接建立失败（端口没开/被拒/被重置）.
+    /// </summary>
+    /// <param name="message">错误文案.</param>
+    /// <returns>是连接失败时返回 true.</returns>
+    public static bool IsConnectMessage(string? message)
+    {
+        if (string.IsNullOrEmpty(message))
+        {
+            return false;
+        }
+
+        return message.Contains("Connection refused", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Connection reset", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("aborted", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("actively refused", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("由于目标计算机积极拒绝", StringComparison.Ordinal)
+            || message.Contains("连接被拒绝", StringComparison.Ordinal)
+            || message.Contains("中止了一个已建立的连接", StringComparison.Ordinal)
+            || message.Contains("远程主机强迫关闭", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 文案是否是 TLS 握手/证书失败.
+    /// </summary>
+    /// <param name="message">错误文案.</param>
+    /// <returns>是 TLS 失败时返回 true.</returns>
+    /// <remarks>
+    /// "SSL" 会命中 .NET 的 "The SSL connection could not be established"；
+    /// 证书类错误单独列，避免只认 SSL 三个字母。
+    /// </remarks>
+    public static bool IsTlsMessage(string? message)
+    {
+        if (string.IsNullOrEmpty(message))
+        {
+            return false;
+        }
+
+        return message.Contains("SSL", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("TLS", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("certificate", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("证书", StringComparison.Ordinal)
+            || message.Contains("AuthenticationException", StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// 所有可能的错误类型（用于分布表补零，保证前端图例稳定）.
     /// </summary>
     /// <remarks>
@@ -191,10 +290,13 @@ public static class ErrorClassifier
     /// Redirect 是下载器拒绝跟随重定向链时给的明确类型：不放进白名单，
     /// 账本会把它归 Unknown —— "不许跟的跳转"看起来像"不知道哪来的错"。
     /// Storage 是存储阶段失败的类型名（磁盘/句柄/后端超时），同样必须能露出来。
+    /// DnsError / ConnectError / TlsError 是从 Network 里拆出来的三种"拿不到响应"：
+    /// 前两者是"根本没连上"、后者是"连上了但握不上手"，处置分别是查域名、查端口/服务、查证书。
     /// </remarks>
     public static readonly string[] AllTypes =
     [
         Network, AntiBot, RateLimited, Timeout, TimeoutHeader, TimeoutBody, Redirect,
+        DnsError, ConnectError, TlsError,
         "Http", "Parse", "Unknown", "ContentInsufficient", "Storage",
     ];
 }
