@@ -1439,6 +1439,49 @@ CSS 由 `CssSelectorTranslator` 翻译成 XPath 再交给 HtmlAgilityPack，翻�
 
 > **边界**：① 只做粗筛，不做语义匹配——"救到另一个同样带数字、长度相近的价格元素"仍会放过，这种情况只能靠人工核对；② 历史指纹没存 `textPrefix`（早期版本生成的文件）时一律放行，避免升级把老指纹全判死；③ 不把页面文本写进日志或统计，只记长度和数字个数，避免内容进日志；④ 关掉校验等于回到旧行为，自愈命中率会立刻变好看，但那只说明"救回来了"，不说明"救对了"。
 
+### 7.9.4 SOCKS 代理：写 `socks5://` 才真走 SOCKS，凭据不再被吞
+
+之前的代理只有"加个协议名"的表面支持，实际有两处会让人排查一整晚：
+
+1. `ProxyServer.ToWebProxy()` 一律 `new WebProxy(host, port)`，即**默认按 HTTP 代理发 `CONNECT` 明文**。对着一个 SOCKS5 端口这么干，现象是"代理连上了，但每个请求都失败"，报错都在代理端，看不出是协议不匹配。
+2. `ProxyManager.ParseProxyString` 只把 `http://`、`https://` 前缀切掉再按冒号分列，`socks5://127.0.0.1:1080` 会被当成主机名为 `socks5` 的地址；而配置页教用户写的 `host:port:user:pass` 格式，**凭据部分被静默丢弃**——看着配了账号密码，实际是空密码连。
+
+现在所有代理串只有一个解析口径 `ProxyAddress`（`CrawlerEntity/Configuration/ProxyAddress.cs`），配置校验、代理池、下载器三处共用它，支持 `http` / `https` / `socks4` / `socks4a` / `socks5`：
+
+```
+proxy.example.com:8080                  → http://proxy.example.com:8080（不写协议头按 http）
+proxy.example.com:8080:alice:secret     → http://proxy.example.com:8080 + 凭据（密码可含冒号）
+socks5://127.0.0.1:1080                 → SOCKS5，走 SOCKS 握手而不是 HTTP CONNECT
+socks5://alice:p%40ss@127.0.0.1:1080    → SOCKS5 + 凭据（userinfo 会做 URL 解码）
+http://[::1]:8080                       → IPv6 保留方括号
+```
+
+配合 `crawlerConfig:Proxy` 使用：
+
+```json
+"Proxy": {
+  "enabled": true,
+  "proxyUrls": [ "socks5://127.0.0.1:1080" ],
+  "allowDirectFallback": false,          // 关掉直连兜底，避免暴露真实出口 IP
+  "testUrl": "https://example.com",
+  "testTimeoutSeconds": 8
+}
+```
+
+两处行为变化值得记：
+
+- **配置里能过校验 ≠ 进池子能用。** 以前校验只看冒号段数（`parts.Length < 2`），`ftp://host:21` 能过校验、进池子时被丢弃；`host:port:user:pass` 能过校验、凭据丢失。现在校验直接调 `ProxyAddress.TryParse`，非法串在保存时就报错，错误文案带上原因（如 `Unsupported scheme 'ftp'`、`Port must be between 1 and 65535`）。
+- **改配置不再抹掉凭据。** `SyncProxies` 以前先归一化（丢凭据）再重建池子，界面上新加的带密码代理会变成"地址对、密码空"。现在按 `Address` 复用已有实例、新加入的按原始串重建，凭据跟着代理对象走。
+
+实测口径（本地最小 SOCKS5 服务端 + 4 页静态站，`allowDirectFallback=false`）：
+
+| 场景 | SOCKS 服务端日志 | 源站访问日志 | 抓取结果 |
+| --- | --- | --- | --- |
+| SOCKS5 在线 | `CONNECT 127.0.0.1:8126` ×8 | 4 页各 `200` | 4/4 成功，`statusCode=200` |
+| SOCKS5 停掉 | 无新连接 | **0 次**（没有直连泄漏） | 每次尝试都失败于 `127.0.0.1:1080`，`SocketException 10061` |
+
+> **边界**：① 只支持无认证与用户名/密码认证，不实现 SOCKS5 的 GSSAPI / 自定义子协商；② 域名解析交给代理端（`socks5` 一律远端解析），本地不做 DNS 预解析，避免污染与泄漏；③ `socks4` 只支持 IPv4，`socks4a` 才走远端域名解析；④ 代理健康巡检仍按 `testUrl` 发真实请求，SOCKS 挂掉时巡检会把代理标死，此时 `allowDirectFallback=false` 的抓取会一直失败——这是有意行为，不是 bug。
+
 ### 7.10 薄正文诊断：`minContentLength` 终于有人读了
 
 `minContentLength` 以前只有配置类、校验器和映射三处引用，**没有任何代码读它判断内容**——配了、校验了、能改，运行时不生效。现在解析成功后按阈值判一次：正文短于阈值就打标 `thinContent=true` + `contentChars=N`，并按域名计数。

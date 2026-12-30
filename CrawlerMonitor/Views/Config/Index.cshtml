@@ -185,9 +185,13 @@
                 
                 <div class="mb-3">
                     <label class="form-label">代理地址</label>
-                    <textarea class="form-control" name="Proxy.ProxyUrlsText" rows="4"
-                              placeholder="proxy.example.com:8080&#10;proxy2.example.com:8080:user:pass&#10;http://proxy.example.com:8080"></textarea>
-                    <div class="form-text">一行一个代理，格式：主机:端口 或 主机:端口:用户名:密码</div>
+                    <textarea class="form-control" name="Proxy.ProxyUrlsText" rows="5"
+                              placeholder="proxy.example.com:8080&#10;proxy2.example.com:8080:user:pass&#10;http://proxy.example.com:8080&#10;socks5://127.0.0.1:1080&#10;socks5://user:pass@127.0.0.1:1080"></textarea>
+                    <div class="form-text">
+                        一行一个代理，支持 http / https / socks4 / socks4a / socks5。<br>
+                        写法二选一：<code>主机:端口</code>、<code>主机:端口:用户名:密码</code>；或带协议头 <code>协议://主机:端口</code>、<code>协议://用户名:密码@主机:端口</code>。<br>
+                        不写协议头按 http 处理；socks 必须写 <code>socks5://</code> 这类协议头，否则会当普通 http 代理去发 CONNECT。
+                    </div>
                 </div>
                 
                 <div class="mb-3">

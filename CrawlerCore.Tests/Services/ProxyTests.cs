@@ -175,6 +175,43 @@ public sealed class ProxyTests : IDisposable
         Assert.Equal("10.0.0.9", manager.GetNextProxy()!.Host);
     }
 
+    /// <summary>
+    /// SOCKS 代理必须按 URI 构造 WebProxy：用 (host, port) 那版重载会被当成 HTTP 代理，
+    /// 对 SOCKS 端口发 CONNECT 明文，表现是"代理连上了但每个请求都失败".
+    /// </summary>
+    [Fact]
+    public void SocksProxy_BuildsWebProxyFromUri()
+    {
+        var manager = new ProxyManager(null);
+        manager.AddProxyFromString("socks5://10.0.0.1:1080");
+
+        var proxy = manager.GetNextProxy();
+        Assert.NotNull(proxy);
+        Assert.True(proxy!.IsSocks);
+
+        // HttpProxy 的地址一律是 http，SOCKS 才能保留原协议
+        var webProxy = proxy.ToWebProxy();
+        Assert.Equal("socks5", webProxy.Address!.Scheme);
+        Assert.Equal(1080, webProxy.Address.Port);
+    }
+
+    /// <summary>
+    /// 配置里写的 host:port:user:pass 在进池子时凭据不许丢（以前 SyncProxies 按归一化地址重建会抹掉）.
+    /// </summary>
+    [Fact]
+    public void SyncProxies_KeepsCredentialsFromInlineUserPass()
+    {
+        var manager = new ProxyManager(null);
+
+        var result = manager.SyncProxies(["10.0.0.1:8080:alice:secret"]);
+
+        Assert.Equal(1, result.Added);
+        var proxy = Assert.Single(manager.GetAllProxies());
+        Assert.Equal("alice", proxy.Username);
+        Assert.Equal("secret", proxy.Password);
+        Assert.Equal("http://10.0.0.1:8080", proxy.Address);
+    }
+
     [Fact]
     public async Task ProxyEnabledButNoneConfigured_ThrowsInsteadOfDirectRequest()
     {

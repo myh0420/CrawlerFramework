@@ -145,7 +145,9 @@ public static class ProxyOptionsBinder
 
         if (!desired.SequenceEqual(current, StringComparer.OrdinalIgnoreCase))
         {
-            manager.SyncProxies(desired);
+            // 比对用归一化地址，重建时给原始字符串：SyncProxies 自己会解析，
+            // 传归一化值会把 host:port:user:pass 里的凭据抹掉
+            manager.SyncProxies(options.ProxyUrls.Concat(manager.SupplierAddresses));
         }
 
         return manager.GetAllProxies().Count;

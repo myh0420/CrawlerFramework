@@ -19,8 +19,14 @@ namespace CrawlerFramework.CrawlerEntity.Configuration
         public bool Enabled { get; set; } = false;
 
         /// <summary>
-        /// Gets or sets 可用代理服务器的URL列表，格式为"http://ip:port"或"https://ip:port".
+        /// Gets or sets 可用代理服务器的URL列表.
         /// </summary>
+        /// <remarks>
+        /// 支持 <c>http://ip:port</c>、<c>https://ip:port</c>、<c>socks5://ip:port</c>、
+        /// <c>socks4://</c> / <c>socks4a://</c>，也接受不带协议的 <c>host:port</c> 与
+        /// 带凭据的 <c>host:port:user:pass</c>、<c>socks5://user:pass@host:port</c>。
+        /// 解析口径统一在 <see cref="ProxyAddress"/>，校验器与代理池共用同一份实现。
+        /// </remarks>
         public string[] ProxyUrls { get; set; } = [];
 
         /// <summary>

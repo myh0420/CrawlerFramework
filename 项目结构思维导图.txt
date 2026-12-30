@@ -1326,3 +1326,13 @@ CrawlerMonitor
 - 单测: 1074 → 1083（ElementFingerprintMatcherTests 5 例 + SelectorExtractor suspect 3 例）
 - 实测: 本机静态站 8 页（首屏有 .price，其余只剩 .label），串行抓取 → price attempts=8、exact=0、suspects=8、consecutiveMisses=8、hitRate=0，structureAlertCount=1，首页横幅照常弹出「连续 8 页没取到」；同一批数据里 suspect 页的 extractedData 只有 price__match=suspect、没有 price 字段
 - 边界: 只做粗筛不做语义匹配（救到另一个同样带数字且长度相近的价格仍会放过）；老指纹无 TextPrefix 时一律放行；日志只记长度与数字个数，不记页面文本；关掉校验即回到旧行为
+【第100项】socks5 代理支持 + 代理地址解析口径统一（2026-12-30，未发版）
+1. 新增 CrawlerEntity/Configuration/ProxyAddress.cs 作为代理地址唯一解析口径：记录 Scheme/Host/Port/UserName/Password，支持 http/https/socks4/socks4a/socks5，含 TryParse/Normalize/IsSocks/Address。
+2. 解析规则：带 :// 走 Uri.TryCreate（保留 IPv6 方括号、端口 1-65535、socks5://host 缺端口被拒）；不带协议头按冒号分列，支持 host:port 与 host:port:user:pass（第 4 段起并入密码，密码可含冒号）。
+3. ProxyServer.ToWebProxy() 改为 socks 走 new WebProxy(new Uri(Address))、其余仍 new WebProxy(Host, Port)；新增 IsSocks 判定。以前一律按 HTTP 发 CONNECT，对 SOCKS 端口表现为"连上了但每个请求都失败"。
+4. ParseProxyString 委托 ProxyAddress.TryParse，协议名前缀不再被 Replace 掉；显式传入的 username/password 优先于地址内凭据。
+5. SyncProxies 不再先归一化再重建（会把凭据丢掉），改为逐条解析、按 Address 复用已有实例；ProxyOptionsBinder.ApplyToManager 改为传原始串。
+6. ConfigValidator 代理校验改为 ProxyAddress.TryParse，ftp://host:21 与缺端口串在保存时就报错，文案带原因。
+7. ProxyConfig.ProxyUrls 注释与配置页代理文案同步：说明支持五种协议、两种写法、socks 必须写协议头。
+8. 测试：新增 ProxyAddressTests（7 类 13 例）+ ProxyTests 增 2 例（SOCKS 建 WebProxy、内联凭据复用），代理相关 33 例通过。
+9. 实测：本地最小 SOCKS5 服务端 + 4 页静态站。SOCKS 在线 → socks 日志 CONNECT ×8、4 页全 200；SOCKS 停掉 → 源站访问 0 次（无直连泄漏）、每次尝试失败于 127.0.0.1:1080。

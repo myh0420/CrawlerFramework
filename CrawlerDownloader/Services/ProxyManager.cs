@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using CrawlerFramework.CrawlerEntity.Configuration;
 using Microsoft.Extensions.Logging;
 
 namespace CrawlerFramework.CrawlerDownloader.Services
@@ -209,6 +210,11 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         public string Address => $"{Protocol}://{Host}:{Port}";
 
         /// <summary>
+        /// 是否是 SOCKS 代理（socks4 / socks4a / socks5）
+        /// </summary>
+        public bool IsSocks => Protocol.StartsWith("socks", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
         /// 成功率
         /// </summary>
         /// <returns>成功率，范围为0到1</returns>
@@ -227,7 +233,11 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         /// <returns>配置好的 WebProxy 对象</returns>
         public WebProxy ToWebProxy()
         {
-            var proxy = new WebProxy(Host, Port);
+            // SOCKS 只能从 URI 构造：WebProxy(host, port) 一律按 HTTP 代理处理，
+            // 用它会对着 SOCKS 端口发 CONNECT 明文，表现是"代理连上了但每个请求都失败"
+            var proxy = this.IsSocks
+                ? new WebProxy(new Uri(this.Address))
+                : new WebProxy(this.Host, this.Port);
 
             if (!string.IsNullOrEmpty(Username) && !string.IsNullOrEmpty(Password))
             {
@@ -400,7 +410,21 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         {
             ArgumentNullException.ThrowIfNull(desiredUrls);
 
-            var desired = NormalizeDistinct(desiredUrls);
+            // 按完整地址（含协议与凭据）解析，再按"协议://主机:端口"去重：
+            // 只拿归一化字符串去重会把 host:port:user:pass 里的凭据丢掉，
+            // 池子里于是多出一个"看着对、其实没密码"的代理
+            var desired = new List<ProxyServer>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var url in desiredUrls)
+            {
+                var parsed = ParseProxyString(url, null, null);
+                if (parsed == null || !seen.Add(parsed.Address))
+                {
+                    continue;
+                }
+
+                desired.Add(parsed);
+            }
 
             lock (_lockObject)
             {
@@ -412,21 +436,15 @@ namespace CrawlerFramework.CrawlerDownloader.Services
 
                 var ordered = new List<ProxyServer>(desired.Count);
                 var added = 0;
-                foreach (var address in desired)
+                foreach (var candidate in desired)
                 {
-                    if (existing.Remove(address, out var proxy))
+                    if (existing.Remove(candidate.Address, out var proxy))
                     {
                         ordered.Add(proxy);
                         continue;
                     }
 
-                    var created = ParseProxyString(address, null, null);
-                    if (created == null)
-                    {
-                        continue;
-                    }
-
-                    ordered.Add(created);
+                    ordered.Add(candidate);
                     added++;
                 }
 
@@ -817,30 +835,21 @@ namespace CrawlerFramework.CrawlerDownloader.Services
         /// </summary>
         internal static ProxyServer? ParseProxyString(string proxyString, string? username, string? password)
         {
-            if (string.IsNullOrWhiteSpace(proxyString))
+            // 解析口径统一在 ProxyAddress（配置校验器也用同一份），
+            // 免得"校验器认、池子不认"或者反过来
+            if (!ProxyAddress.TryParse(proxyString, out var parsed, out _) || parsed == null)
+            {
                 return null;
+            }
 
-            // 移除协议前缀（如果有）
-            var cleanString = proxyString.Replace("http://", "").Replace("https://", "");
-
-            var parts = cleanString.Split(':');
-            if (parts.Length < 2)
-                return null;
-
-            var host = parts[0];
-            if (!int.TryParse(parts[1], out int port))
-                return null;
-
-            // 检测协议
-            var protocol = proxyString.StartsWith("https://") ? "https" : "http";
-
+            // 显式传入的账号优先于地址里夹带的凭据
             return new ProxyServer
             {
-                Host = host,
-                Port = port,
-                Username = username ?? string.Empty,
-                Password = password ?? string.Empty,
-                Protocol = protocol
+                Host = parsed.Host,
+                Port = parsed.Port,
+                Username = string.IsNullOrEmpty(username) ? parsed.UserName : username,
+                Password = string.IsNullOrEmpty(password) ? parsed.Password : password,
+                Protocol = parsed.Scheme,
             };
         }
 

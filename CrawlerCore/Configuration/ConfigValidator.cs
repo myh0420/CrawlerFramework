@@ -107,6 +107,8 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
             }
 
             // 代理配置验证
+            // 用 ProxyAddress 的同一套解析口径：以前只数冒号段数，"ftp://host:21" 能过校验、
+            // 进池子却被丢弃，"host:port:user:pass" 能过校验、凭据却被静默丢掉
             if (crawlerConfig.Proxy.Enabled && crawlerConfig.Proxy.ProxyUrls != null)
             {
                 foreach (var proxy in crawlerConfig.Proxy.ProxyUrls)
@@ -117,10 +119,9 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
                         continue;
                     }
 
-                    var parts = proxy.Split(':');
-                    if (parts.Length < 2)
+                    if (!ProxyAddress.TryParse(proxy, out _, out var proxyError))
                     {
-                        result.Errors.Add($"Invalid proxy format: {proxy}");
+                        result.Errors.Add($"Invalid proxy address '{proxy}': {proxyError}");
                     }
                 }
             }
