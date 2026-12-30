@@ -47,5 +47,14 @@ namespace CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration
         /// 本次读取时磁盘上那份配置的版本号（失败时同样是文件现状，用于让页面判断"内容过期了"）.
         /// </summary>
         public string Revision { get; init; } = MissingRevision;
+
+        /// <summary>
+        /// 破坏性操作（恢复默认、覆盖坏文件）之前留下的原文件备份路径；没做备份时为 <see langword="null"/>.
+        /// </summary>
+        /// <remarks>
+        /// "恢复默认"一次就把用户几十条字段规则、域名白名单、代理配置一起抹掉，而它其实是一次普通点击。
+        /// 备份路径要回到调用方，页面能据此告诉用户"原文在哪、怎么撤回"。
+        /// </remarks>
+        public string? BackupPath { get; init; }
     }
 }

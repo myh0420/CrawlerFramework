@@ -285,21 +285,79 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
         /// 重置配置.
         /// </summary>
         /// <returns>重置结果.</returns>
+        /// <remarks>
+        /// 恢复默认前会先把现有文件原样备份，并把备份路径回给页面：这一次点击会抹掉字段抽取规则、
+        /// 域名白名单、代理列表和种子网址，而这些控件都在别的标签页上——用户在「基础」页点它时看不见。
+        /// 备份失败时不执行恢复（见 <c>JsonConfigService.ResetToDefaultAsync</c>）。
+        /// </remarks>
         [HttpPost("reset")]
         [Route("/api/config/reset")]
         [LoopbackOnly]
         public async Task<IActionResult> ResetConfig()
         {
-            try
+            var result = await this.configService.ResetToDefaultAsync().ConfigureAwait(false);
+
+            if (!result.Success)
             {
-                var defaultConfig = new AppCrawlerConfig();
-                await this.configService.SaveConfigAsync(defaultConfig);
-                return this.Ok(new { success = true, message = "已恢复默认配置" });
+                return this.BadRequest(new
+                {
+                    success = false,
+                    keptPreviousConfig = result.KeptPreviousConfig,
+                    errors = result.Errors,
+                    resetBackupPath = result.BackupPath,
+                    revision = result.Revision,
+                    message = result.Errors.Count > 0 ? result.Errors[0] : "恢复默认失败",
+                });
             }
-            catch (Exception ex)
+
+            this.Response.Headers[ConfigRevisionHeader] = result.Revision;
+
+            return this.Ok(new
             {
-                return ErrorResponses.Fail(this, ex, includeSuccess: true);
+                success = true,
+                message = "已恢复默认配置",
+                resetBackupPath = result.BackupPath,
+                revision = result.Revision,
+            });
+        }
+
+        /// <summary>
+        /// 撤回上一次"恢复默认"，把当时留下的备份还原回去.
+        /// </summary>
+        /// <returns>撤回结果.</returns>
+        /// <remarks>
+        /// 用 <c>LastResetBackupPath</c> 记下的那份备份，不接收调用方传路径——
+        /// 否则这个接口就成了"把本机任意文件拷成配置文件"。
+        /// </remarks>
+        [HttpPost("restore-reset")]
+        [Route("/api/config/restore-reset")]
+        [LoopbackOnly]
+        public async Task<IActionResult> RestoreFromResetBackup()
+        {
+            var backupPath = this.configService.LastResetBackupPath;
+            var result = await this.configService.RestoreFromResetBackupAsync().ConfigureAwait(false);
+
+            if (!result.Success)
+            {
+                return this.BadRequest(new
+                {
+                    success = false,
+                    keptPreviousConfig = result.KeptPreviousConfig,
+                    errors = result.Errors,
+                    revision = result.Revision,
+                    message = result.Errors.Count > 0 ? result.Errors[0] : "撤回失败",
+                });
             }
+
+            this.Response.Headers[ConfigRevisionHeader] = result.Revision;
+
+            return this.Ok(new
+            {
+                success = true,
+                message = "已撤回，配置还原到恢复默认之前",
+                restoredFrom = string.IsNullOrEmpty(backupPath) ? null : Path.GetFileName(backupPath),
+                revision = result.Revision,
+            });
         }
 
         /// <summary>

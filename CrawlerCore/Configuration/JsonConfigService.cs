@@ -112,6 +112,11 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         private string? lastBrokenBackupPath;
 
         /// <summary>
+        /// 上一次"恢复默认"之前留下的备份路径；撤回成功后清空.
+        /// </summary>
+        private string? lastResetBackupPath;
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="JsonConfigService"/> class.
         /// 初始化 <see cref="JsonConfigService"/> 类的新实例.
         /// </summary>
@@ -362,6 +367,156 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         }
 
         /// <summary>
+        /// 把配置恢复成出厂默认，恢复前先原样备份现有文件.
+        /// </summary>
+        /// <returns>恢复结果，<see cref="ConfigReloadResult.BackupPath"/> 为恢复之前的原文备份.</returns>
+        /// <remarks>
+        /// <para>"恢复默认"是页面底下一个灰色按钮，点下去却会一次抹掉字段抽取规则、域名白名单、
+        /// 代理列表、种子网址——这些都在别的标签页里，用户在「基础」页点它时根本想不到。
+        /// 备份失败时**不执行恢复**：宁可他这次点不成，也不能让原文件没了还继续写。</para>
+        /// <para>写回走 <see cref="SaveConfigAsync"/>，所以 <c>Monitor.ApiToken</c> 与 <c>Logging:File</c>
+        /// 这些不在 <see cref="AppCrawlerConfig"/> 里的键照旧被保留，点和令牌都不会被恢复默认抹掉。</para>
+        /// </remarks>
+        public async Task<ConfigReloadResult> ResetToDefaultAsync()
+        {
+            var path = this.defaultConfigPath;
+            string? backupPath = null;
+
+            try
+            {
+                if (File.Exists(path))
+                {
+                    backupPath = BuildBackupPath(path, "reset");
+                    File.Copy(path, backupPath, overwrite: false);
+
+                    this.logger.LogInformation("恢复默认前已备份现有配置到 {Backup}", backupPath);
+                }
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogError(ex, "恢复默认前备份失败，已中止");
+
+                return new ConfigReloadResult
+                {
+                    Success = false,
+                    KeptPreviousConfig = true,
+                    Errors = [$"备份现有配置失败，已中止恢复默认（当前配置没有改动）：{ex.Message}"],
+                    Revision = ConfigFileRevision.Compute(Path.GetFullPath(path)),
+                };
+            }
+
+            try
+            {
+                await this.SaveConfigAsync(new AppCrawlerConfig()).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                return new ConfigReloadResult
+                {
+                    Success = false,
+                    KeptPreviousConfig = true,
+                    Errors = [$"恢复默认写入失败：{ex.Message}"],
+                    Revision = ConfigFileRevision.Compute(Path.GetFullPath(path)),
+                    BackupPath = backupPath,
+                };
+            }
+
+            this.lastResetBackupPath = backupPath;
+
+            return new ConfigReloadResult
+            {
+                Success = true,
+                Revision = ConfigFileRevision.Compute(Path.GetFullPath(path)),
+                BackupPath = backupPath,
+            };
+        }
+
+        /// <summary>
+        /// 撤回上一次"恢复默认"：把当时的备份原样写回去并重新加载.
+        /// </summary>
+        /// <returns>撤回结果.</returns>
+        /// <remarks>
+        /// 只认服务端自己记下的那份备份（<see cref="LastResetBackupPath"/>），不接受调用方传路径：
+        /// 一个能"把任意路径拷成配置文件"的接口等于让本机任意文件都能被当成配置读进来。
+        /// 撤回成功后把这个记录清空——备份还留在磁盘上，但同一个按钮不该能点第二次却没有新备份。
+        /// </remarks>
+        public async Task<ConfigReloadResult> RestoreFromResetBackupAsync()
+        {
+            var backupPath = this.lastResetBackupPath;
+
+            if (string.IsNullOrEmpty(backupPath))
+            {
+                return new ConfigReloadResult
+                {
+                    Success = false,
+                    KeptPreviousConfig = true,
+                    Errors = ["没有可撤回的恢复默认：本进程还没执行过恢复默认，或上一次撤回已经完成"],
+                    Revision = ConfigFileRevision.Compute(Path.GetFullPath(this.defaultConfigPath)),
+                };
+            }
+
+            if (!File.Exists(backupPath))
+            {
+                return new ConfigReloadResult
+                {
+                    Success = false,
+                    KeptPreviousConfig = true,
+                    Errors = [$"备份文件已不存在，无法撤回：{Path.GetFileName(backupPath)}"],
+                    Revision = ConfigFileRevision.Compute(Path.GetFullPath(this.defaultConfigPath)),
+                };
+            }
+
+            try
+            {
+                File.Copy(backupPath, this.defaultConfigPath, overwrite: true);
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogError(ex, "撤回恢复默认时写入失败");
+
+                return new ConfigReloadResult
+                {
+                    Success = false,
+                    KeptPreviousConfig = true,
+                    Errors = [$"撤回失败，写入配置时出错：{ex.Message}"],
+                    Revision = ConfigFileRevision.Compute(Path.GetFullPath(this.defaultConfigPath)),
+                    BackupPath = backupPath,
+                };
+            }
+
+            var result = await this.TryReloadAsync().ConfigureAwait(false);
+
+            if (result.Success)
+            {
+                this.lastResetBackupPath = null;
+                this.logger.LogInformation("已用备份 {Backup} 撤回恢复默认", backupPath);
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// 生成"同目录 + 原名 + 标签 + 秒级时间戳"的备份路径，冲突时加序号.
+        /// </summary>
+        /// <remarks>
+        /// 时间戳只精确到秒：同一秒内连点两次"恢复默认"会撞名。撞名时 <see cref="File.Copy(string, string, bool)"/>
+        /// 传 <c>overwrite: false</c> 会直接抛，于是用户在第二次点的时候得到"备份失败、已中止"——
+        /// 与其这样，不如加一个序号把两次备份都留下来。
+        /// </remarks>
+        private static string BuildBackupPath(string path, string tag)
+        {
+            var stamp = DateTime.Now.ToString("yyyyMMddHHmmss");
+            var candidate = path + "." + tag + "-" + stamp;
+
+            for (var i = 1; File.Exists(candidate) && i < 100; i++)
+            {
+                candidate = path + "." + tag + "-" + stamp + "-" + i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+
+            return candidate;
+        }
+
+        /// <summary>
         /// 异步保存配置文件.
         /// </summary>
         /// <param name="config">应用爬虫配置.</param>
@@ -480,6 +635,11 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         /// Gets 上一次保存时因原文件不是合法 JSON 而做的备份路径；没有备份则为 null.
         /// </summary>
         public string? LastBrokenBackupPath => this.lastBrokenBackupPath;
+
+        /// <summary>
+        /// Gets 上一次"恢复默认"留下的备份路径；撤回成功后为 null.
+        /// </summary>
+        public string? LastResetBackupPath => this.lastResetBackupPath;
 
         /// <summary>
         /// 监视配置文件变化，当文件发生修改时自动重新加载配置.

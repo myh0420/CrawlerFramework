@@ -87,5 +87,40 @@ namespace  CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration
         /// 所以保存会把原文备份一份再整份写入；这个值让接口能告诉用户备份去了哪里。
         /// </remarks>
         string? LastBrokenBackupPath => null;
+
+        /// <summary>
+        /// 把配置恢复成出厂默认.
+        /// </summary>
+        /// <returns>恢复结果（<see cref="ConfigReloadResult.BackupPath"/> 是恢复之前的原文备份）.</returns>
+        /// <remarks>
+        /// 默认实现只报不支持、不写任何东西。"恢复默认"要一次抹掉用户全部手工配置，
+        /// 一个实现如果没法先备份再写，就不该假装做了。
+        /// </remarks>
+        Task<ConfigReloadResult> ResetToDefaultAsync() => Task.FromResult(new ConfigReloadResult
+        {
+            Success = false,
+            KeptPreviousConfig = true,
+            Errors = ["当前配置实现不支持恢复默认"],
+        });
+
+        /// <summary>
+        /// 撤回上一次"恢复默认"：把当时留下的备份原样写回去并重新加载.
+        /// </summary>
+        /// <returns>撤回结果.</returns>
+        /// <remarks>
+        /// 恢复默认没有撤回按钮的话，用户点错一次就得自己翻文件历史——而多数人手上没有历史。
+        /// 只认服务端自己记下的备份路径（不接受调用方传路径），避免被指到任意文件上去。
+        /// </remarks>
+        Task<ConfigReloadResult> RestoreFromResetBackupAsync() => Task.FromResult(new ConfigReloadResult
+        {
+            Success = false,
+            KeptPreviousConfig = true,
+            Errors = ["当前配置实现不支持撤回恢复默认"],
+        });
+
+        /// <summary>
+        /// 上一次"恢复默认"留下的备份路径；撤回成功后清空，没有则为 null.
+        /// </summary>
+        string? LastResetBackupPath => null;
     }
 }

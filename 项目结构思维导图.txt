@@ -1493,3 +1493,21 @@ CrawlerMonitor
 13. 页面：坏文件状态显示黄条「配置文件当前读不出来…页面显示的是上一次成功加载的那一份」；重载失败红框给出行列号 + "（当前配置没有变，仍是上一份能用的）"；保存成功但做过备份时黄条写明备份文件名。
 14. 测试：新增 JsonConfigServiceReloadTests 5 例（成功替换并通知 / 坏文件保留配置且不通知 / SyncWithDiskAsync 坏文件不重置 / 修好后成功清错 / 坏文件上保存会备份）；改 ConfigWritePathTests 一条口径（拒绝覆盖 → 备份后写入）并新增"根是数组仍拒绝"；1193 → 1199 通过。反向验证：失败分支注入"退回默认"，两条立刻失败。
 15. 边界：启动路径仍是"退回默认"（合理语义，只改运行期）；坏文件时页面保存会覆盖该文件但原文在备份里；备份不自动清理；备份名精确到秒，同秒两次会覆盖；X-Config-Load-Error 只回 1 不回头文本（头里不放中文路径）。
+
+【第112项】「恢复默认」先备份、说清会丢什么、并且能撤回（2026-12-30，未发版）
+1. 起因：这个按钮是灰色 secondary、长在「基础」页最底下，却会一次抹掉字段抽取规则、域名白名单、代理列表、种子网址——它们都在别的标签页上。修前只有一句 confirm 加整份覆盖，没有备份、没有撤回。
+2. 修前风险清单：不列举会丢什么；不留备份；点错了只能翻文件历史；旧实现连 Monitor.ApiToken 都会一起清（那次是整份覆盖，后来才改成合并写）。
+3. 改法一：新增 JsonConfigService.ResetToDefaultAsync——先 File.Copy 备份，再 SaveConfigAsync(new AppCrawlerConfig())；备份失败或写入失败都回失败且不动原配置。
+4. 改法二：新增 RestoreFromResetBackupAsync——用服务端记下的备份 File.Copy 回原路径，再 TryReloadAsync；成功后清空记录（一次撤回一次）。
+5. 改法三：ConfigReloadResult 加 BackupPath 属性，让接口能告诉页面"原文在哪"。
+6. 改法四：IConfigService 加 ResetToDefaultAsync / RestoreFromResetBackupAsync / LastResetBackupPath 三个默认成员，其它实现只报不支持、不写任何东西。
+7. 改法五：POST /api/config/reset 改用新方法，成功回 resetBackupPath + revision，失败回 400 + 具体原因；新增 POST /api/config/restore-reset 做撤回，只认服务端记的路径，不接收调用方传路径（否则就是"把任意文件拷成配置"的接口）。
+8. 改法六：页面把 confirm() 换成红色确认块，点数后列清单：2 条字段抽取规则、2 个域名白名单、1 条代理、1 个种子网址；完成后蓝色条写备份文件名 + 「撤回恢复默认」按钮；撤回后蓝条改文案、按钮藏起；下一次恢复默认时按钮必须回来（showResetNotice 里显式重置 display）。
+9. 实测（5199，maxTasks=7 + 2 规则 + 2 域名 + 1 代理 + 1 种子）：确认块清单逐项正确；确认后表单 7→10、蓝条给出 appsettings.json.reset-20261230224232；备份 4622B 且与恢复前文件逐字节相同；文件 rules=0 allowedDomains=0 seedUrls=0。
+10. 实测令牌保留：把 Monitor.ApiToken 手改成 e2e-token-112 后再恢复默认，令牌仍在；Logging.File 也在（不进 AppCrawlerConfig 的键靠合并写保留）。
+11. 实测撤回：点「撤回恢复默认」→ 表单回 7、蓝条变"已撤回，配置还原到恢复默认之前（备份文件还留在磁盘上，不需要的话可以删）"、撤回按钮消失。
+12. 接口层实测：restore-reset 200 且 restoredFrom 点名 appsettings.json.reset-20261230224305、revision 回新版本；再撤一次 400"没有可撤回的恢复默认：本进程还没执行过恢复默认，或上一次撤回已经完成"。
+13. 连做两次恢复默认：两个备份都在（…224232 4622B、…224305 4635B），第二次的备份是那份默认配置；BuildBackupPath 的序号后缀防的是同一秒撞名。
+14. 测试：新增 JsonConfigServiceResetTests 7 例（备份生成且内容一致 / 保留 Monitor 与 Logging:File / 文件不存在时无备份仍成功 / 撤回还原并清记录 / 没有可撤回时报错 / 备份被删时报错且不弄坏当前配置 / 两次连做两个备份都在）；1199→1206 通过。
+15. 反向验证：把 File.Copy 从 ResetToDefaultAsync 里删掉，3 条用例立刻失败，还原后通过。
+16. 边界：备份不自动清理（文案已写明）；撤回只在本次进程内有效（LastResetBackupPath 是内存字段，重启后要手动拷回备份再点「从文件重载」）；"备份失败则中止恢复"这条分支没有实测（Windows 难稳定伪造"目录可写但建文件失败"），只做代码路径审查 + 文件不存在时不备份仍成功这一侧的覆盖；恢复默认会触发 ConfigChanged 当场生效。
