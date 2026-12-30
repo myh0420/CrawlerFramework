@@ -363,7 +363,10 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
                     continue;
                 }
 
-                var type = ErrorClassifier.Classify(result.DownloadResult.StatusCode, result.DownloadResult.ErrorMessage);
+                var type = ErrorClassifier.Classify(
+                    result.DownloadResult.StatusCode,
+                    result.DownloadResult.ErrorMessage,
+                    result.DownloadResult.ErrorType);
                 allBuckets[type] = allBuckets.TryGetValue(type, out var existing) ? existing + 1 : 1;
             }
 
@@ -386,7 +389,8 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
 
             var type = ErrorClassifier.Classify(
                 state.StatusCode,
-                string.IsNullOrEmpty(state.ErrorMessage) ? null : state.ErrorMessage);
+                string.IsNullOrEmpty(state.ErrorMessage) ? null : state.ErrorMessage,
+                state.ErrorType);
             buckets[type] = buckets.TryGetValue(type, out var existing) ? existing + 1 : 1;
         }
 
@@ -714,6 +718,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
         IsSuccess = result.DownloadResult.IsSuccess,
         IsContentInsufficient = result.DownloadResult.ContentQuality == ContentQuality.ShellOnly,
         ErrorMessage = result.DownloadResult.ErrorMessage,
+        ErrorType = result.DownloadResult.ErrorType,
         IsTruncated = result.DownloadResult.IsTruncated,
 
         // 条件请求的两个校验器：原样存服务端给的值（ETag 可能带 W/ 前缀，不能改写）
@@ -841,6 +846,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
                             IsSuccess = content.Metadata.IsSuccess,
                             IsContentInsufficient = content.Metadata.IsContentInsufficient,
                             ErrorMessage = content.Metadata.ErrorMessage ?? string.Empty,
+                            ErrorType = content.Metadata.ErrorType,
                         };
                     }
                     catch (Exception ex)
@@ -1834,6 +1840,7 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
                 IsSuccess = result.DownloadResult.IsSuccess,
                 IsContentInsufficient = result.DownloadResult.ContentQuality == ContentQuality.ShellOnly,
                 ErrorMessage = result.DownloadResult.ErrorMessage,
+                ErrorType = result.DownloadResult.ErrorType,
                 FinalUrl = result.DownloadResult.FinalUrl,
             },
             Content = new ContentPayload
@@ -2136,6 +2143,15 @@ public class FileSystemStorage : IStorageProvider, IMetadataStore, IApiResponseI
         /// Gets or sets 失败原因.
         /// </summary>
         public string? ErrorMessage { get; set; }
+
+        /// <summary>
+        /// Gets or sets 下载器给出的错误类型（可空）.
+        /// </summary>
+        /// <remarks>
+        /// 旧数据没有这个键，反序列化得到 null，读侧回落按状态码分类，
+        /// 行为与升级前一致 —— 不会把老记录归错类。
+        /// </remarks>
+        public string? ErrorType { get; set; }
 
         /// <summary>
         /// Gets or sets 跟随重定向后实际落地的地址.

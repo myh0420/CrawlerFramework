@@ -1336,3 +1336,16 @@ CrawlerMonitor
 7. ProxyConfig.ProxyUrls 注释与配置页代理文案同步：说明支持五种协议、两种写法、socks 必须写协议头。
 8. 测试：新增 ProxyAddressTests（7 类 13 例）+ ProxyTests 增 2 例（SOCKS 建 WebProxy、内联凭据复用），代理相关 33 例通过。
 9. 实测：本地最小 SOCKS5 服务端 + 4 页静态站。SOCKS 在线 → socks 日志 CONNECT ×8、4 页全 200；SOCKS 停掉 → 源站访问 0 次（无直连泄漏）、每次尝试失败于 127.0.0.1:1080。
+
+【第101项】429 与超时阶段分开计数（2026-12-30，未发版）
+1. ErrorClassifier 增加常量（Network/AntiBot/RateLimited/Timeout/TimeoutHeader/TimeoutBody/Redirect）与三参 Classify(status, msg, errorType)：明确类型优先，未知或 HttpStatus 回落状态码。
+2. 429 从 AntiBot 拆出归 RateLimited；403 仍 AntiBot；408/504 归 Timeout 合计；错误类型表 AllTypes 追加 TimeoutHeader/TimeoutBody/Redirect。
+3. HttpStatus 视为占位（IsStatusCodePlaceholder）：以前账本归 Unknown、分布归 AntiBot，同一件事三个名字。RunFailureLedger.NormalizeType 同步跳过占位。
+4. AdvancedDownloader 按文案认领超时阶段：含"没有收到响应头"→TimeoutHeader，TimeoutException+"读取响应体超过"→TimeoutBody，含"请求超时"→Timeout。不能只在 ErrorType 为空时认领（错误处理服务会把无状态码 DownloadException 判成 Network）。
+5. HeadlessFallbackDownloader 的"别再拿浏览器重试"判据补上两个新超时类型。
+6. UrlState 与 FileSystemStorage.ContentMetadata 各加可空 ErrorType，写入存下载器类型、读回优先用它；两处 GetErrorSummary 分类传 errorType；老数据缺键回落按状态码，归类不变。
+7. /api/Monitor/errors/statistics 新增 rateLimitedErrors/headerTimeoutErrors/bodyTimeoutErrors，timeoutErrors 保持三者之和；runtime 增 timeoutHeader/timeoutBody。
+8. ErrorStats 页面新增三块：限流（429）、超时·等响应头、超时·读正文卡住；超时改标"合计"；错误类型中文化补三键。
+9. 测试：新增 ErrorClassifierTests 13 例（429/403/明确类型优先/HttpStatus 占位/文案分阶段/Redirect）；FileSystemStorageQueryTests 增 2 例（429 不混 AntiBot、两阶段各占一桶，含重启重建）；RunFailureLedgerTests 改 1 例（Redirect 不再归 Unknown）+增 1 例（HttpStatus 按状态码）。
+10. 实测：403→AntiBot、429→RateLimited、6s 迟回响应头→TimeoutHeader、发一半挂住→TimeoutBody；账本 unknown=0、network=0。
+11. 实测发现的既有行为：start 请求体不给 timeoutSeconds 时，本轮超时取 30s 默认值，不读 appsettings 的 Basic:timeoutSeconds（另项待确认，不在本项改）。

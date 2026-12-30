@@ -53,23 +53,130 @@ public sealed class CrawlErrorSummary
 /// </summary>
 public static class ErrorClassifier
 {
+    /// <summary>网络层失败（拿不到响应）。</summary>
+    public const string Network = "Network";
+
+    /// <summary>反爬拦截（403、JS 挑战等）。</summary>
+    public const string AntiBot = "AntiBot";
+
+    /// <summary>限流（429）：域名在限我们，和 403 不是一回事。</summary>
+    public const string RateLimited = "RateLimited";
+
+    /// <summary>超时合计口径（历史数据与分不清阶段的旧记录）。</summary>
+    public const string Timeout = "Timeout";
+
+    /// <summary>等响应头超时：请求发出去了，服务端迟迟不给响应头。</summary>
+    public const string TimeoutHeader = "TimeoutHeader";
+
+    /// <summary>读正文超时：响应头到了、正文发一半卡住（空闲超时）。</summary>
+    public const string TimeoutBody = "TimeoutBody";
+
     /// <summary>
     /// 分类。
     /// </summary>
     /// <param name="statusCode">HTTP 状态码，0 表示没拿到响应.</param>
     /// <param name="errorMessage">错误信息（可空）.</param>
     /// <returns>错误类型.</returns>
-    public static string Classify(int statusCode, string? errorMessage)
+    /// <remarks>
+    /// 429 单独归 <see cref="RateLimited"/>：它和 403 的处置完全相反 —— 403 要换 UA/代理，
+    /// 429 是"你太快了、等着"，混在一个桶里会让人照着反爬去调参数，越调越坏。
+    /// </remarks>
+    public static string Classify(int statusCode, string? errorMessage) =>
+        Classify(statusCode, errorMessage, errorType: null);
+
+    /// <summary>
+    /// 判断这个类型名是否只是"看状态码"的占位（<c>HttpStatus</c>）.
+    /// </summary>
+    /// <param name="errorType">错误类型名.</param>
+    /// <returns>是占位符时返回 true.</returns>
+    /// <remarks>
+    /// <c>ErrorType</c> 枚举里的 <c>HttpStatus</c> 只说明"这是 HTTP 状态类失败"，
+    /// 具体是反爬、限流还是普通 4xx 得看状态码。把它当明确类型，账本会归 Unknown、
+    /// 分布会归 AntiBot —— 同一件事三个名字。所以各处都按"没给类型"处理。
+    /// </remarks>
+    public static bool IsStatusCodePlaceholder(string? errorType) =>
+        string.Equals(errorType, "HttpStatus", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 分类（带下载器给出的明确类型时优先采用）.
+    /// </summary>
+    /// <param name="statusCode">HTTP 状态码，0 表示没拿到响应.</param>
+    /// <param name="errorMessage">错误信息（可空）.</param>
+    /// <param name="errorType">下载器给出的明确错误类型（可空）.</param>
+    /// <returns>错误类型.</returns>
+    /// <remarks>
+    /// 以前落库只按状态码归类，于是 429 被算成 <c>AntiBot</c>、<c>TimeoutHeader</c> 与
+    /// <c>TimeoutBody</c> 被算成同一个 <c>Timeout</c> —— 下载器明明已经给了
+    /// <c>ErrorType=RateLimited</c>，存进去却变了味。现在明确类型优先，
+    /// 只有在类型为空或不在 <see cref="AllTypes"/> 里才回落到状态码/文案推断。
+    /// <para>
+    /// <c>HttpStatus</c> 是 <c>ErrorType</c> 枚举的兜底名，按"没给类型"处理。
+    /// </para>
+    /// </remarks>
+    public static string Classify(int statusCode, string? errorMessage, string? errorType)
     {
-        return statusCode switch
+        if (!string.IsNullOrWhiteSpace(errorType) && !IsStatusCodePlaceholder(errorType))
         {
-            0 => "Network",
-            403 or 429 => "AntiBot",
-            408 or 504 => "Timeout",
-            >= 400 => "Http",
-            _ => string.IsNullOrEmpty(errorMessage) ? "Unknown" : "Parse",
-        };
+            foreach (var known in AllTypes)
+            {
+                if (string.Equals(known, errorType, StringComparison.OrdinalIgnoreCase))
+                {
+                    return known;
+                }
+            }
+        }
+
+        if (statusCode == 0)
+        {
+            // 没拿到响应也可能是超时：下载器对超时会给明确类型，但旧数据、
+            // 以及另建结果对象的地方（IErrorHandlingService）只有中文文案。
+            // 以前这里一律算 Network —— 超时被记成"网络错误"，于是没人去调 timeoutSeconds。
+            if (!string.IsNullOrEmpty(errorMessage))
+            {
+                if (errorMessage.Contains("没有收到响应头", StringComparison.Ordinal))
+                {
+                    return TimeoutHeader;
+                }
+
+                if (errorMessage.Contains("读取响应体超过", StringComparison.Ordinal))
+                {
+                    return TimeoutBody;
+                }
+
+                if (errorMessage.Contains("请求超时", StringComparison.Ordinal))
+                {
+                    return Timeout;
+                }
+            }
+
+            return Network;
+        }
+
+        if (statusCode == 429)
+        {
+            return RateLimited;
+        }
+
+        if (statusCode == 403)
+        {
+            return AntiBot;
+        }
+
+        if (statusCode is 408 or 504)
+        {
+            return Timeout;
+        }
+
+        if (statusCode >= 400)
+        {
+            return "Http";
+        }
+
+        return string.IsNullOrEmpty(errorMessage) ? "Unknown" : "Parse";
     }
+
+    /// <summary>重定向链被拒（跳数超限、跨主机降级、重定向环）。</summary>
+    public const string Redirect = "Redirect";
 
     /// <summary>
     /// 所有可能的错误类型（用于分布表补零，保证前端图例稳定）.
@@ -79,8 +186,15 @@ public static class ErrorClassifier
     /// 放在这里是为了让它出现在分布图里，而不是被算成成功内容。
     /// RateLimited 是下载器对 429 给出的明确类型（AdvancedDownloader 里写死），
     /// 不放进来就会被归成 Unknown —— 429 在统计里显示“未知”等于没做可见化。
+    /// TimeoutHeader / TimeoutBody 是超时的两个阶段（等响应头 / 读正文卡住）：
+    /// 前者该调 timeoutSeconds 或降并发，后者说明服务端发一半撂挑子，处置不同。
+    /// Redirect 是下载器拒绝跟随重定向链时给的明确类型：不放进白名单，
+    /// 账本会把它归 Unknown —— "不许跟的跳转"看起来像"不知道哪来的错"。
     /// Storage 是存储阶段失败的类型名（磁盘/句柄/后端超时），同样必须能露出来。
     /// </remarks>
     public static readonly string[] AllTypes =
-        ["Network", "AntiBot", "Timeout", "Http", "Parse", "Unknown", "ContentInsufficient", "RateLimited", "Storage"];
+    [
+        Network, AntiBot, RateLimited, Timeout, TimeoutHeader, TimeoutBody, Redirect,
+        "Http", "Parse", "Unknown", "ContentInsufficient", "Storage",
+    ];
 }

@@ -1505,6 +1505,46 @@ Invoke-RestMethod 'http://127.0.0.1:5391/api/Monitor/diagnostics/thin?top=20'
 
 > **边界**：① 只在解析成功后判，下载失败或不经高级解析器的内容类型不记；② 只统计"短于阈值"，不统计长正文分布（回答不了"这个站平均多长"）；③ 内存态、重启归零，每域名上限 200；④ 诊断只帮忙定位，**不改阈值、不做按站点覆盖**。
 
+### 7.10.1 429 不是反爬，超时也分"等响应头"和"读正文"
+
+以前统计里只有两个桶装这些事，而且都装错了：
+
+| 实际发生 | 以前的归类 | 该做什么 |
+| --- | --- | --- |
+| 429 Too Many Requests | `AntiBot`（和 403 同一个桶） | 什么都别改，等 |
+| 403 / JS 挑战 | `AntiBot` | 换 UA、换代理 |
+| 2s 内没等到响应头 | `Timeout`（或者干脆 `Network`） | 调 `timeoutSeconds` 或降并发 |
+| 响应头到了、正文发一半卡住 | 同上，混在 `Timeout` | 服务端的问题，重试或跳过 |
+| 302 跳转链被拒 | `Unknown` | 查跳转环/降级 |
+
+三处口径现在统一了：
+
+1. **429 单独归 `RateLimited`**。它和 403 的处置完全相反——403 要"换身份"，429 是"你太快了、等着"，混一起会让人照着反爬去调参数，越调越坏。
+2. **超时拆成 `TimeoutHeader`（等响应头）与 `TimeoutBody`（读正文卡住）**，老的、分不出阶段的记录仍留在 `Timeout`；对外汇总口径 `timeoutErrors` = 三者之和，历史页与外部消费者不用改。
+3. **`HttpStatus` 当"没给类型"处理**。它是 `ErrorType` 枚举的占位名（"这是 HTTP 状态类失败"），以前被当明确类型：账本归 `Unknown`、分布归 `AntiBot`，同一件事三个名字。`Redirect` 则补进分类表，不再落成 `Unknown`。
+
+面板新增三块：`限流（429）`、`超时·等响应头`、`超时·读正文卡住`；`超时（合计）` 保留，方便对旧数据。
+
+```json
+{ "antiBotErrors": 1, "rateLimitedErrors": 1,
+  "timeoutErrors": 1, "headerTimeoutErrors": 1, "bodyTimeoutErrors": 0,
+  "runtime": { "antiBot": 1, "rateLimited": 1, "timeout": 1,
+               "timeoutHeader": 1, "timeoutBody": 0, "unknown": 0 } }
+```
+
+要让历史计数也分得开，落盘得带上类型：`UrlState` 与内容元信息各加一个可空 `ErrorType`，写入时存下载器给的值，读回时优先用它、缺失（老数据）就回落按状态码分类——**升级不改变老记录的归类**。
+
+实测（四条假页面，`maxConcurrentTasks=1`、`timeoutSeconds=2`、`allowDirectFallback` 无关）：
+
+| 页面 | 服务端行为 | 账本终局类型 | 是否落进 Network/Unknown |
+| --- | --- | --- | --- |
+| `/forbidden` | 403 | `AntiBot` | 否 |
+| `/limited` | 429 + `Retry-After: 1` | `RateLimited` | 否 |
+| `/slow-header` | 睡 6s 再回响应头 | `TimeoutHeader` | 否 |
+| `/slow-body` | 回 200、发 200 字节后挂 20s | `TimeoutBody`（重投记录里可见） | 否 |
+
+> **边界**：① 阶段靠下载器写的中文文案认领（"没有收到响应头" / "读取响应体超过"），不是从异常类型推断——`DownloadException` 无状态码时会被错误处理服务判成 `Network`，只认异常类型就永远看不到超时；② 408/504 仍归 `Timeout` 合计口径（服务端明说的超时，但分不出阶段）；③ 老记录只有状态码与文案，分不出阶段的就留在 `Timeout`，不做回溯重算；④ 超时仍属"可自动恢复"，会先进重投队列，账本上先看到 `deferredByType` 再看到终局数——那不是漏记。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。

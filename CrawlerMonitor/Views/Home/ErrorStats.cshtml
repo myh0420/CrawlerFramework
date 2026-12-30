@@ -134,11 +134,23 @@
                 </div>
                 <div class="stat-item">
                     <div class="stat-value" id="antiBotErrors">0</div>
-                    <div class="stat-label">反爬拦截</div>
+                    <div class="stat-label">反爬拦截（403 等）</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="rateLimitedErrors">0</div>
+                    <div class="stat-label">限流（429）</div>
                 </div>
                 <div class="stat-item">
                     <div class="stat-value" id="timeoutErrors">0</div>
-                    <div class="stat-label">超时</div>
+                    <div class="stat-label">超时（合计）</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="headerTimeoutErrors">0</div>
+                    <div class="stat-label">超时·等响应头</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="bodyTimeoutErrors">0</div>
+                    <div class="stat-label">超时·读正文卡住</div>
                 </div>
                 <div class="stat-item">
                     <div class="stat-value" id="shellOnlyPages">0</div>
@@ -316,7 +328,8 @@
             card.style.display = 'block';
 
             // 数字区不能留 0：那是假数据
-            ['totalErrors', 'networkErrors', 'parseErrors', 'antiBotErrors', 'timeoutErrors', 'shellOnlyPages', 'errorRate']
+            ['totalErrors', 'networkErrors', 'parseErrors', 'antiBotErrors', 'rateLimitedErrors',
+                'timeoutErrors', 'headerTimeoutErrors', 'bodyTimeoutErrors', 'shellOnlyPages', 'errorRate']
                 .forEach(id => {
                     const el = document.getElementById(id);
                     if (el) el.textContent = '—';
@@ -345,7 +358,10 @@
             'Network': '网络',
             'Parse': '解析',
             'AntiBot': '反爬',
+            'RateLimited': '限流 429',
             'Timeout': '超时',
+            'TimeoutHeader': '超时·等响应头',
+            'TimeoutBody': '超时·读正文',
             'Storage': '存储',
             'Config': '配置',
             'Concurrency': '并发',
@@ -367,7 +383,12 @@
             // 空壳页：HTTP 成功但没内容，别让“0 失败”把它盖过去
             document.getElementById('shellOnlyPages').textContent = pick(stats, 'shellOnlyPages', 'ShellOnlyPages') ?? 0;
             document.getElementById('antiBotErrors').textContent = pick(stats, 'antiBotErrors', 'AntiBotErrors') ?? 0;
+            // 429 与 403 处置相反：403 换 UA/代理，429 只能等。分开显示，别让人照着反爬去调参数
+            document.getElementById('rateLimitedErrors').textContent = pick(stats, 'rateLimitedErrors', 'RateLimitedErrors') ?? 0;
             document.getElementById('timeoutErrors').textContent = pick(stats, 'timeoutErrors', 'TimeoutErrors') ?? 0;
+            // 超时的两个阶段：等响应头（调 timeoutSeconds / 降并发）、读正文卡住（服务端发一半撂挑子）
+            document.getElementById('headerTimeoutErrors').textContent = pick(stats, 'headerTimeoutErrors', 'HeaderTimeoutErrors') ?? 0;
+            document.getElementById('bodyTimeoutErrors').textContent = pick(stats, 'bodyTimeoutErrors', 'BodyTimeoutErrors') ?? 0;
 
             const rate = pick(stats, 'errorRate', 'ErrorRate');
             document.getElementById('errorRate').textContent = rate ? Number(rate).toFixed(2) + '%' : '0.00%';

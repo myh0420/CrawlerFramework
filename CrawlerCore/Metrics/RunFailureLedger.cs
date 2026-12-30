@@ -246,11 +246,12 @@ public sealed class RunFailureLedger
     /// <returns>归一化后的类型名.</returns>
     /// <remarks>
     /// 不能用"推断"去顶掉一个明确的类型：`ErrorType=Redirect`（跳转链被拒）配 302 会被
-    /// <see cref="ErrorClassifier.Classify"/> 推成 Parse，那是把"不许跟的跳转"记成"解析失败"。
+    /// <c>ErrorClassifier.Classify</c> 推成 Parse，那是把"不许跟的跳转"记成"解析失败"。
     /// </remarks>
     internal static string NormalizeType(int statusCode, string? errorType, string? errorMessage)
     {
-        if (!string.IsNullOrWhiteSpace(errorType))
+        // HttpStatus 只是"看状态码"的占位：当成明确类型会把 403 记成 Unknown
+        if (!string.IsNullOrWhiteSpace(errorType) && !ErrorClassifier.IsStatusCodePlaceholder(errorType))
         {
             foreach (var known in KnownTypes)
             {

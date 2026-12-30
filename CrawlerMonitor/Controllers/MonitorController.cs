@@ -1212,6 +1212,13 @@ public class MonitorController : ControllerBase
             var deferredAge = this.failureLedger?.CountDeferredByAge() ?? (Live: 0, Stale: 0);
             var rateLimitWaits = this.rateLimitWaitRegistry?.Snapshot();
 
+            // 超时分三个阶段计数：TimeoutHeader（等响应头）、TimeoutBody（读正文卡住），
+            // 以及分不出阶段的旧记录 Timeout。对外汇总口径 TimeoutErrors 仍是三者之和，
+            // 历史页与外部消费者不用改；细分两个键用来回答"到底该调超时还是查服务端"。
+            var timeoutHistory = GetCount(byType, "Timeout")
+                + GetCount(byType, "TimeoutHeader")
+                + GetCount(byType, "TimeoutBody");
+
             var runtime = runtimeCounts == null
                 ? null
                 : new
@@ -1223,7 +1230,11 @@ public class MonitorController : ControllerBase
                     Network = GetCount(runtimeCounts, "Network"),
                     AntiBot = GetCount(runtimeCounts, "AntiBot"),
                     RateLimited = GetCount(runtimeCounts, "RateLimited"),
-                    Timeout = GetCount(runtimeCounts, "Timeout"),
+                    Timeout = GetCount(runtimeCounts, "Timeout")
+                        + GetCount(runtimeCounts, "TimeoutHeader")
+                        + GetCount(runtimeCounts, "TimeoutBody"),
+                    TimeoutHeader = GetCount(runtimeCounts, "TimeoutHeader"),
+                    TimeoutBody = GetCount(runtimeCounts, "TimeoutBody"),
                     Http = GetCount(runtimeCounts, "Http"),
                     Parse = GetCount(runtimeCounts, "Parse"),
                     Storage = GetCount(runtimeCounts, "Storage"),
@@ -1259,7 +1270,10 @@ public class MonitorController : ControllerBase
                 ShellOnlyPages = GetCount(byType, "ContentInsufficient"),
                 NetworkErrors = GetCount(byType, "Network"),
                 AntiBotErrors = GetCount(byType, "AntiBot"),
-                TimeoutErrors = GetCount(byType, "Timeout"),
+                RateLimitedErrors = GetCount(byType, "RateLimited"),
+                TimeoutErrors = timeoutHistory,
+                HeaderTimeoutErrors = GetCount(byType, "TimeoutHeader"),
+                BodyTimeoutErrors = GetCount(byType, "TimeoutBody"),
                 HttpErrors = GetCount(byType, "Http"),
                 ParseErrors = GetCount(byType, "Parse"),
                 OtherErrors = GetCount(byType, "Unknown"),
@@ -1867,7 +1881,8 @@ public class MonitorController : ControllerBase
                     Url = r.Request?.Url ?? string.Empty,
                     ErrorType = ErrorClassifier.Classify(
                         r.DownloadResult?.StatusCode ?? 0,
-                        r.DownloadResult?.ErrorMessage),
+                        r.DownloadResult?.ErrorMessage,
+                        r.DownloadResult?.ErrorType),
                     ErrorMessage = r.DownloadResult?.ErrorMessage ?? string.Empty,
                     Timestamp = r.ProcessedAt,
                     StatusCode = r.DownloadResult?.StatusCode ?? 0,

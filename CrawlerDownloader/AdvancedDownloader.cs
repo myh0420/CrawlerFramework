@@ -1704,12 +1704,28 @@ namespace CrawlerFramework.CrawlerDownloader
 
             // 响应头预算用完必须自己认领一个 ErrorType：统计的 timeoutErrors 和
             // HeadlessFallbackDownloader 的"别再拿浏览器重试一遍"都靠这个标记，
-            // 留给调用方从中文文案里正则捞等于没接线
-            if (!failure.IsSuccess
-                && string.IsNullOrEmpty(failure.ErrorType)
-                && (lastException?.Message.Contains("请求超时", StringComparison.Ordinal) ?? false))
+            // 留给调用方从中文文案里正则捞等于没接线。
+            // 第 101 项：超时还分两个阶段 —— 等响应头（header）与读正文卡住（body）。
+            // 两者处置完全不同：前者说明服务端慢或并发太高，后者是服务端发一半撂挑子。
+            // 注意不能只在 ErrorType 为空时认领：IErrorHandlingService 会把没有状态码的
+            // DownloadException 判成 Network，于是"等响应头超时"带着 Network 出去，
+            // 面板上永远看不到超时。这里按文案覆盖，且只覆盖超时文案，不会碰到 403/429。
+            if (!failure.IsSuccess)
             {
-                failure.ErrorType = "Timeout";
+                var failureText = lastException?.Message ?? string.Empty;
+                if (failureText.Contains("没有收到响应头", StringComparison.Ordinal))
+                {
+                    failure.ErrorType = ErrorClassifier.TimeoutHeader;
+                }
+                else if (lastException is TimeoutException
+                    && failureText.Contains("读取响应体超过", StringComparison.Ordinal))
+                {
+                    failure.ErrorType = ErrorClassifier.TimeoutBody;
+                }
+                else if (failureText.Contains("请求超时", StringComparison.Ordinal))
+                {
+                    failure.ErrorType = ErrorClassifier.Timeout;
+                }
             }
 
             // 重定向链被拒同样是确定失败：带上 ErrorType 让引擎不打重试队列，也让浏览器兜底跳过；

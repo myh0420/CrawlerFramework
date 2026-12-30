@@ -700,6 +700,8 @@ public class HeadlessFallbackDownloader : IDownloader, IRobotsPolicySink, IReque
         }
 
         return string.Equals(result.ErrorType, "Timeout", StringComparison.OrdinalIgnoreCase)
+               || string.Equals(result.ErrorType, "TimeoutHeader", StringComparison.OrdinalIgnoreCase)
+               || string.Equals(result.ErrorType, "TimeoutBody", StringComparison.OrdinalIgnoreCase)
                || (result.ErrorMessage?.Contains("请求超时", StringComparison.Ordinal) ?? false);
     }
 

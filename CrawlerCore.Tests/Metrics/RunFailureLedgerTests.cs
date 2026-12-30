@@ -60,11 +60,26 @@ public sealed class RunFailureLedgerTests
     {
         var ledger = new RunFailureLedger();
 
-        // 跳转链被拒是明确的 Redirect，302 若按状态码硬猜会变成 Parse —— 那是把"不许跟"记成"解析失败"
+        // 跳转链被拒是明确的 Redirect，302 若按状态码硬猜会变成 Parse —— 那是把"不许跟"记成"解析失败"。
+        // 第 101 项把 Redirect 收进分类表：它本来就是明确类型，记 Unknown 等于把"不许跟的跳转"说成"不知道哪来的错"。
         ledger.Record("http://a.test/1", 302, "Redirect", "Redirect chain rejected");
 
-        Assert.Equal(1, ledger.GetCounts()["Unknown"]);
+        Assert.Equal(1, ledger.GetCounts()["Redirect"]);
         Assert.False(ledger.GetCounts().ContainsKey("Parse"));
+        Assert.False(ledger.GetCounts().ContainsKey("Unknown"));
+    }
+
+    [Fact]
+    public void Record_HttpStatusPlaceholder_IsClassifiedByStatusCode()
+    {
+        var ledger = new RunFailureLedger();
+
+        // HttpStatus 是 ErrorType 枚举的占位名（"这是 HTTP 状态类失败"），不是分类。
+        // 以前把它当明确类型，403 会被记成 Unknown —— 账本和分布对同一件事给两个名字。
+        ledger.Record("http://a.test/1", 403, "HttpStatus", null);
+
+        Assert.Equal(1, ledger.GetCounts()["AntiBot"]);
+        Assert.False(ledger.GetCounts().ContainsKey("Unknown"));
     }
 
     [Fact]

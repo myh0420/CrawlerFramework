@@ -201,6 +201,58 @@ public sealed class FileSystemStorageQueryTests : IDisposable
     }
 
     /// <summary>
+    /// 429 带着 RateLimited 落库后必须留在限流桶里，不能被算成反爬（重启重建索引也不能变味）.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task GetErrorSummaryAsync_KeepsRateLimitedOutOfAntiBot()
+    {
+        await this.storage.SaveAsync(Result("https://a.test/forbidden", 403, false, DateTime.UtcNow));
+
+        var limited = Result("https://a.test/limited", 429, false, DateTime.UtcNow.AddSeconds(1));
+        limited.DownloadResult.ErrorType = "RateLimited";
+        limited.DownloadResult.ErrorMessage = "Too Many Requests";
+        await this.storage.SaveAsync(limited);
+
+        var summary = await this.storage.GetErrorSummaryAsync();
+        var byType = summary.Distribution.ToDictionary(b => b.ErrorType, b => b.Count);
+        Assert.Equal(1, byType["AntiBot"]);
+        Assert.Equal(1, byType["RateLimited"]);
+        Assert.False(byType.ContainsKey("Unknown"));
+
+        // 重启：状态文件与内容元信息都要把 ErrorType 带回来
+        var reopened = new FileSystemStorage(this.tempDir, NullLogger<FileSystemStorage>.Instance);
+        var reopenedByType = (await reopened.GetErrorSummaryAsync()).Distribution
+            .ToDictionary(b => b.ErrorType, b => b.Count);
+        Assert.Equal(1, reopenedByType["AntiBot"]);
+        Assert.Equal(1, reopenedByType["RateLimited"]);
+    }
+
+    /// <summary>
+    /// 超时的两个阶段各占一个桶，合计口径由调用方相加.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task GetErrorSummaryAsync_SplitsTimeoutPhases()
+    {
+        var header = Result("https://a.test/slow-header", 0, false, DateTime.UtcNow);
+        header.DownloadResult.ErrorType = "TimeoutHeader";
+        header.DownloadResult.ErrorMessage = "请求超时：2s 内没有收到响应头";
+        await this.storage.SaveAsync(header);
+
+        var body = Result("https://a.test/slow-body", 0, false, DateTime.UtcNow.AddSeconds(1));
+        body.DownloadResult.ErrorType = "TimeoutBody";
+        body.DownloadResult.ErrorMessage = "读取响应体超过 30s 没有收到数据";
+        await this.storage.SaveAsync(body);
+
+        var byType = (await this.storage.GetErrorSummaryAsync()).Distribution
+            .ToDictionary(b => b.ErrorType, b => b.Count);
+        Assert.Equal(1, byType["TimeoutHeader"]);
+        Assert.Equal(1, byType["TimeoutBody"]);
+        Assert.False(byType.ContainsKey("Network"));
+    }
+
+    /// <summary>
     /// 释放临时目录.
     /// </summary>
     public void Dispose()

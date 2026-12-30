@@ -58,6 +58,16 @@ namespace  CrawlerFramework.CrawlerEntity.Models
         public string ErrorMessage { get; set; } = string.Empty;
 
         /// <summary>
+        /// Gets or sets 下载器给出的错误类型（可空，老数据没有该字段）.
+        /// </summary>
+        /// <remarks>
+        /// 落盘它是为了让"429 限流"和"403 反爬"、"等响应头超时"和"读正文超时"
+        /// 在读回来之后仍然分得开：只靠状态码 + 文案，429 会被算成反爬，
+        /// 两种超时会被算成同一个桶。
+        /// </remarks>
+        public string? ErrorType { get; set; }
+
+        /// <summary>
         /// Gets or sets a value indicating whether 本次抓取是否成功；老数据没有该字段时为 null.
         /// </summary>
         public bool? IsSuccess { get; set; }
