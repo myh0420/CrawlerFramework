@@ -338,6 +338,8 @@
         <button type="button" class="btn btn-outline-info" onclick="reloadConfig()">从文件重载</button>
         
         <div class="float-end">
+            <!-- 脏标记：改了没保存时一直亮着，别让"改动还在内存里"这件事只存在于用户记忆里 -->
+            <span id="dirtyBadge" class="badge bg-warning text-dark me-1" style="display: none;">有未保存的改动</span>
             <span id="saveStatus" class="badge bg-success" style="display: none;">已保存</span>
         </div>
     </div>
@@ -347,6 +349,18 @@
 
     <!-- 配置文件本身读不出来（手改写错了）时的提示：内存里用的仍是上一份能跑的配置 -->
     <div id="loadWarning" class="alert alert-warning mt-3 py-2" style="display: none;"></div>
+
+    <!-- 「从文件重载」会整份覆盖表单：改了没保存时先拦一下，别让改动无声消失 -->
+    <div id="reloadConfirm" class="alert alert-danger mt-3" style="display: none;">
+        <div id="reloadConfirmText"></div>
+        <div class="mt-2">
+            <button type="button" class="btn btn-sm btn-danger" onclick="confirmReload()">丢掉改动，仍要重载</button>
+            <button type="button" class="btn btn-sm btn-outline-secondary" onclick="cancelReload()">取消</button>
+        </div>
+    </div>
+
+    <!-- 重载成功后的结果条：说清这次到底变了哪几节，或者一点没变 -->
+    <div id="reloadResult" class="alert alert-info mt-3 py-2" style="display: none;"></div>
 
     <!-- 「恢复默认」的二次确认：列清会丢掉什么再让人点，别用一个 confirm() 一句话糊过去 -->
     <div id="resetConfirm" class="alert alert-danger mt-3" style="display: none;">
@@ -399,6 +413,9 @@
                 showLoadWarning(response.headers.get('X-Config-Load-Error')
                     ? '配置文件当前读不出来（可能是手改写错了），页面显示的是上一次成功加载的那一份。点「从文件重载」查看具体原因。'
                     : '');
+
+                // 表单刚被文件内容覆盖过，脏标记归零
+                markSaved();
             } catch (error) {
                 console.error('Failed to load config:', error);
                 showError('读取配置失败');
@@ -566,6 +583,9 @@
                     }
 
                     showSuccess('配置已保存');
+
+                    // 服务端已经吃下这份内容，快照跟着更新，脏标记消失
+                    markSaved();
                 } else if (result.conflict) {
                     // 409：别的入口（桌面壳/网页/另一个标签页）已经存过，或有人手改了文件。
                     // 这里不能自动 loadConfig()——那会把用户刚填的东西抹掉，只能提示他自己决定
@@ -748,6 +768,51 @@
             return `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
         }
 
+        // ---- 表单"脏"检测 ----
+        // 保存时给整份表单拍一份快照，之后任何改动都与它比较。
+        // 重载、恢复默认都会整份覆盖表单，改完没保存就去点它们，改动静默消失——之前一个提示都没有。
+        let savedSnapshot = null;
+
+        function snapshotForm() {
+            try {
+                return JSON.stringify(collectFormData());
+            } catch (error) {
+                // 快照算不出来就当"没脏"：宁可漏一次提示，也不能让按钮因为比较失败卡住
+                return null;
+            }
+        }
+
+        function markSaved() {
+            savedSnapshot = snapshotForm();
+            updateDirtyBadge();
+        }
+
+        function isFormDirty() {
+            if (savedSnapshot === null) return false;
+            const now = snapshotForm();
+            return now !== null && now !== savedSnapshot;
+        }
+
+        function updateDirtyBadge() {
+            const badge = document.getElementById('dirtyBadge');
+            if (badge) {
+                badge.style.display = isFormDirty() ? 'inline-block' : 'none';
+            }
+        }
+
+        // 节名对照：接口给的是 C# 节名（Basic/Parsing），页面标签是中文，两者都给出来
+        const sectionLabels = {
+            Basic: '基础', Domains: '域名', Performance: '性能', AntiBot: '反爬', Proxy: '代理',
+            Session: '会话', Storage: '存储', Monitoring: '监控', DataProcessing: '数据处理',
+            Seeds: '种子网址', Parsing: '字段抽取', Headless: '动态渲染', AI: 'AI 抽取',
+            downloads: '下载', Logging: '日志', AllowedHosts: '允许的主机'
+        };
+
+        function sectionLabel(name) {
+            const zh = sectionLabels[name];
+            return zh ? `${zh}（${name}）` : name;
+        }
+
         function showSuccess(message) {
             const status = document.getElementById('saveStatus');
             status.textContent = message;
@@ -885,17 +950,62 @@
         }
 
         async function reloadConfig() {
+            // 改了没保存就来重载：先拦一下。重载覆盖的只是表单，文件不会动，
+            // 但用户辛苦填的东西会没，而他很可能只是想"确认一下文件里现在是什么"
+            if (isFormDirty()) {
+                document.getElementById('reloadConfirmText').textContent =
+                    '表单里有还没保存的改动，从文件重载会整份覆盖它们（覆盖的是表单，配置文件本身不会变）。'
+                    + '要重载就先丢掉这些改动；想留住改动就先点「保存配置」。';
+                document.getElementById('errorStatus').style.display = 'none';
+                document.getElementById('reloadConfirm').style.display = 'block';
+                return;
+            }
+
+            await doReload();
+        }
+
+        function cancelReload() {
+            document.getElementById('reloadConfirm').style.display = 'none';
+        }
+
+        async function confirmReload() {
+            cancelReload();
+            await doReload();
+        }
+
+        function showReloadResult(sections) {
+            const box = document.getElementById('reloadResult');
+
+            if (!Array.isArray(sections)) {
+                box.style.display = 'none';
+                return;
+            }
+
+            if (sections.length === 0) {
+                box.textContent = '已重新载入：文件里的配置和进程里正在用的那份完全一样，没有任何节发生变化。';
+            } else {
+                box.textContent = `已重新载入：这次变了 ${sections.length} 处——`
+                    + sections.map(sectionLabel).join('、') + '。';
+            }
+
+            box.style.display = 'block';
+        }
+
+        async function doReload() {
             try {
                 const response = await fetch('/api/config/reload', { method: 'POST' });
                 const result = await response.json();
 
                 if (result.success) {
                     showLoadWarning('');
+                    showReloadResult(result.changedSections);
                     showSuccess('已从配置文件重新载入');
+                    // loadConfig 会重新填表单并重拍快照，脏标记随之归零
                     await loadConfig();
                 } else {
                     // 读失败时后端会回 400 + 原因，并且内存里的配置没动。
                     // 这里不调 loadConfig()：用户可能正在编辑，不该被重填
+                    document.getElementById('reloadResult').style.display = 'none';
                     const detail = (result.errors && result.errors.length > 0)
                         ? result.errors.join('；')
                         : (result.error || '未知原因');
@@ -947,5 +1057,17 @@
 
         // 初始化
         document.addEventListener('DOMContentLoaded', loadConfig);
+
+        // 表单里任何输入都重新判一次脏：用事件委托，动态加出来的规则行也能被带上
+        document.addEventListener('input', updateDirtyBadge);
+        document.addEventListener('change', updateDirtyBadge);
+
+        // 关窗/刷新前提醒一次：配置页的改动只存在这个页面的内存里，关掉就没了
+        window.addEventListener('beforeunload', (event) => {
+            if (isFormDirty()) {
+                event.preventDefault();
+                event.returnValue = '';
+            }
+        });
     </script>
 }

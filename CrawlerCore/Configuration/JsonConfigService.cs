@@ -272,7 +272,13 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
             this.lastFileRevision = revision;
             this.lastReloadError = null;
 
-            this.logger.LogInformation("配置已从 {Path} 重新加载（版本 {Revision}）", fullPath, revision);
+            var changedSections = BuildChangedSections(oldConfig, parsed.Config);
+
+            this.logger.LogInformation(
+                "配置已从 {Path} 重新加载（版本 {Revision}，变化节点：{Sections}）",
+                fullPath,
+                revision,
+                changedSections.Count > 0 ? string.Join("、", changedSections) : "无");
 
             this.ConfigChanged?.Invoke(this, new ConfigChangedEventArgs
             {
@@ -286,7 +292,90 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
                 KeptPreviousConfig = false,
                 Warnings = parsed.Warnings,
                 Revision = revision,
+                ChangedSections = changedSections,
             };
+        }
+
+        /// <summary>
+        /// 比较两份配置，指出哪些节真的变了（用于"从文件重载"之后告诉用户改动了什么）.
+        /// </summary>
+        /// <remarks>
+        /// <para>以前重载成功只回一句"已从配置文件重新载入"：用户改完文件点一下，不知道到底生效了没有，
+        /// 也不知道是不是只改了一处、别处是不是也被顺带改了。逐节比较给的就是这个答案。</para>
+        /// <para>粒度按配置页的标签页来分（Basic/Domains/Performance/…），用户能直接对上"是哪一页"。</para>
+        /// <para>只比节不比字段：字段级 diff 在页面上没法消化，节级已经足够回答"我这次改的东西进去了吗"。</para>
+        /// </remarks>
+        /// <param name="before">重载前的配置；为 null 时不做比较.</param>
+        /// <param name="after">重载后的配置.</param>
+        /// <returns>发生变化的节名列表，没变化时为空.</returns>
+        private static IReadOnlyList<string> BuildChangedSections(AppCrawlerConfig? before, AppCrawlerConfig after)
+        {
+            if (before == null)
+            {
+                return [];
+            }
+
+            var sections = new List<string>();
+            var b = before.CrawlerConfig;
+            var a = after.CrawlerConfig;
+
+            void Compare(string name, object? left, object? right)
+            {
+                if (!JsonEquals(left, right))
+                {
+                    sections.Add(name);
+                }
+            }
+
+            Compare("Basic", b?.Basic, a?.Basic);
+            Compare("Domains", b?.Domains, a?.Domains);
+            Compare("Performance", b?.Performance, a?.Performance);
+            Compare("AntiBot", b?.AntiBot, a?.AntiBot);
+            Compare("Proxy", b?.Proxy, a?.Proxy);
+            Compare("Storage", b?.Storage, a?.Storage);
+            Compare("Monitoring", b?.Monitoring, a?.Monitoring);
+            Compare("DataProcessing", b?.DataProcessing, a?.DataProcessing);
+            Compare("Seeds", b?.Seeds, a?.Seeds);
+            Compare("Parsing", b?.Parsing, a?.Parsing);
+            Compare("downloads", b?.Downloads, a?.Downloads);
+
+            // 顶层还有两节不在 CrawlerConfig 里，但它们也会被重载改掉（日志级别、白名单主机）
+            Compare("Logging", before.Logging, after.Logging);
+            Compare("AllowedHosts", before.AllowedHosts, after.AllowedHosts);
+
+            // Session / Headless / AI 三节在配置文件里存在，但没有建模进 CrawlerConfigSection
+            //（它们由运行期的高级配置对象管），所以这里没有可比的字段——别假装能报出它们的变化
+
+            return sections;
+        }
+
+        /// <summary>
+        /// 用 JSON 序列化结果比较两个对象是否等价.
+        /// </summary>
+        /// <param name="left">左值.</param>
+        /// <param name="right">右值.</param>
+        /// <returns>等价为 true.</returns>
+        /// <remarks>
+        /// 不用 <c>Equals</c>：这些配置类是引用类型、没重写 Equals，直接比永远是 false。
+        /// 也不用反射逐属性比：配置里含集合与中文字符串，序列化比较更省心；
+        /// 两份对象都是刚读出来的，不含时间戳之类会自己变的值。
+        /// </remarks>
+        private static bool JsonEquals(object? left, object? right)
+        {
+            if (ReferenceEquals(left, right))
+            {
+                return true;
+            }
+
+            if (left == null || right == null)
+            {
+                return false;
+            }
+
+            var leftJson = JsonSerializer.Serialize(left);
+            var rightJson = JsonSerializer.Serialize(right);
+
+            return string.Equals(leftJson, rightJson, StringComparison.Ordinal);
         }
 
         /// <summary>
@@ -405,11 +494,12 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
                 };
             }
 
+            var oldConfig = this.currentConfig;
+
             try
             {
                 await this.SaveConfigAsync(new AppCrawlerConfig()).ConfigureAwait(false);
-            }
-            catch (Exception ex)
+            }            catch (Exception ex)
             {
                 return new ConfigReloadResult
                 {
@@ -423,11 +513,17 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
 
             this.lastResetBackupPath = backupPath;
 
+            // SaveConfigAsync 已经把 currentConfig 换成默认值，这里比较的是"恢复前 vs 恢复后"
+            var changedSections = BuildChangedSections(oldConfig, this.currentConfig);
+
             return new ConfigReloadResult
             {
                 Success = true,
                 Revision = ConfigFileRevision.Compute(Path.GetFullPath(path)),
                 BackupPath = backupPath,
+
+                // 一并给出"哪些节被清掉了"：页面上没必要再自己算一遍
+                ChangedSections = changedSections,
             };
         }
 

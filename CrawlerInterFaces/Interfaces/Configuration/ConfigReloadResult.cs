@@ -56,5 +56,14 @@ namespace CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration
         /// 备份路径要回到调用方，页面能据此告诉用户"原文在哪、怎么撤回"。
         /// </remarks>
         public string? BackupPath { get; init; }
+
+        /// <summary>
+        /// 本次重载真正改变了的配置节名（Basic、Parsing、Seeds…）；没变化时为空.
+        /// </summary>
+        /// <remarks>
+        /// 重载以前只回"已重新载入"：用户手改完文件点一下，看不出到底生效了什么。
+        /// 节级清单让页面能直接说"这次变的是 Basic 和 Parsing"，也顺手暴露"我只想改一处，结果别处也变了"。
+        /// </remarks>
+        public IReadOnlyList<string> ChangedSections { get; init; } = [];
     }
 }

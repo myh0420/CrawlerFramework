@@ -318,6 +318,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
                 message = "已恢复默认配置",
                 resetBackupPath = result.BackupPath,
                 revision = result.Revision,
+                changedSections = result.ChangedSections,
             });
         }
 
@@ -357,6 +358,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
                 message = "已撤回，配置还原到恢复默认之前",
                 restoredFrom = string.IsNullOrEmpty(backupPath) ? null : Path.GetFileName(backupPath),
                 revision = result.Revision,
+                changedSections = result.ChangedSections,
             });
         }
 
@@ -439,6 +441,7 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
                     message = "已从配置文件重新载入",
                     warnings = result.Warnings,
                     revision = result.Revision,
+                    changedSections = result.ChangedSections,
                 });
             }
             catch (Exception ex)

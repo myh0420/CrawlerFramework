@@ -1511,3 +1511,27 @@ CrawlerMonitor
 14. 测试：新增 JsonConfigServiceResetTests 7 例（备份生成且内容一致 / 保留 Monitor 与 Logging:File / 文件不存在时无备份仍成功 / 撤回还原并清记录 / 没有可撤回时报错 / 备份被删时报错且不弄坏当前配置 / 两次连做两个备份都在）；1199→1206 通过。
 15. 反向验证：把 File.Copy 从 ResetToDefaultAsync 里删掉，3 条用例立刻失败，还原后通过。
 16. 边界：备份不自动清理（文案已写明）；撤回只在本次进程内有效（LastResetBackupPath 是内存字段，重启后要手动拷回备份再点「从文件重载」）；"备份失败则中止恢复"这条分支没有实测（Windows 难稳定伪造"目录可写但建文件失败"），只做代码路径审查 + 文件不存在时不备份仍成功这一侧的覆盖；恢复默认会触发 ConfigChanged 当场生效。
+
+【第113项】配置表单"脏"检测 + 重载前拦截 + 重载返回 changedSections（修前：改 6 不保存点重载，值静默回 10，一句提示都没有）
+1. 起因实证：修前把 maxConcurrentTasks 改成 6 不保存 → 点「从文件重载」→ 值回 10、脏字没有、无任何提示，用户改动无声消失。
+2. 修前接口只回 {"success":true,"message":"已从配置文件重新载入","warnings":[],"revision":"e880e6b31ff1e10c"}，看不出文件里到底改了什么。
+3. ConfigReloadResult 新增 ChangedSections 属性，节级变化清单。
+4. JsonConfigService 新增 BuildChangedSections(before, after) + JsonEquals：逐节 JSON 序列化比较。
+5. 比较的节：Basic/Domains/Performance/AntiBot/Proxy/Storage/Monitoring/DataProcessing/Seeds/Parsing/downloads + 顶层 Logging/AllowedHosts。
+6. 踩坑：Session/Headless/AI 三节不在 CrawlerConfigSection 里（该类型只有 11 个属性），编译报 CS1061，已删并在代码注释写明"这三节没建模进来，别假装能报出它们的变化"。
+7. TryReloadAsync 成功分支填 ChangedSections 并在日志打"变化节点：…"；ResetToDefaultAsync 用 SaveConfigAsync 前后比较也填 ChangedSections。
+8. ConfigController：reload / reset / restore-reset 三处成功响应都加 changedSections。
+9. 页面：savedSnapshot（保存时 JSON.stringify(collectFormData())）、isFormDirty()、updateDirtyBadge()（#dirtyBadge 黄色"有未保存的改动"，document 上委托 input/change）、markSaved()（loadConfig 与 saveConfig 成功都调）。
+10. 页面：sectionLabels 中英对照 + sectionLabel()；reloadConfig() 脏则弹 #reloadConfirm（"丢掉改动，仍要重载"/"取消"）；confirmReload()/cancelReload()/doReload()；showReloadResult(sections)；beforeunload 脏时 preventDefault。
+11. 新文案：已重新载入：这次变了 ${sections.length} 处——中文节名。无变化为"文件里的配置和进程里正在用的那份完全一样，没有任何节发生变化。"（旧文案"这次变了的是 基础（Basic）（共 1 处）。"已替换）。
+12. 实测脏 badge：改 maxConcurrentTasks 为 6，按钮行右侧出现黄色「有未保存的改动」。
+13. 实测拦截：点「从文件重载」→ 红色拦截块 + 两个按钮；点「取消」表单仍是 6（改动未丢）。
+14. 实测丢弃：点「丢掉改动，仍要重载」→ 值回 10、脏 badge 消失、绿 badge + 蓝条"完全一样，没有任何节发生变化"。
+15. 实测单节：手改文件 maxPages 1000→1500 后点重载 → "已重新载入：这次变了 1 处——基础（Basic）。"，表单 1500。
+16. 实测多节：再改 maxPages→2000 且 allowedDomains []→["a.com"] → "已重新载入：这次变了 2 处——基础（Basic）、域名（Domains）。"
+17. 实测接口：改 Basic 后立刻 reload → changedSections:["Basic"]；watcher 抢先重载后 reload → []；同一版再 reload → []。
+18. 实测 watcher：日志"配置已从 …\appsettings.json 重新加载（版本 397ec04caa2177f7，变化节点：Basic）"，紧接着一次"变化节点：无"（同一次写入触发两次 Changed，第二次比较无变化，反证比较逻辑正确）。
+19. 工具踩坑：tab.evaluate 在隔离世界执行，typeof window.loadConfig 恒为 undefined，不能用 evaluate 调页面函数验证渲染，只能真实 UI 操作 + getState 观察。
+20. 为拿"文件变了但 watcher 还没重载"的窗口，把 watcher 的 Task.Delay 临时改 8000，验证后已改回 500（复原后实测：改文件 3 秒内 1000→1234，watcher 自动生效）。
+21. 测试：新增 ConfigChangedSectionsTests 6 例（只改 Basic 只报 Basic / 同内容重写报空 / 改规则报 Parsing / 改顶层 Logging 报 Logging / 多节改动报 Basic,Domains,Seeds / 恢复默认报清了哪些节）；1206→1212 通过。
+22. 边界：Session/Headless/AI 三节没建模进 CrawlerConfigSection，永远报不出它们的变化（注释已写明）；beforeunload 原生提示文案不可定制且无法在无头浏览器验证；脏检测靠 input/change 委托，纯 JS 改值不派发事件时 badge 不会亮。

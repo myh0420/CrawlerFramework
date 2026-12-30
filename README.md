@@ -1967,6 +1967,43 @@ CSS 选择器早在 `SelectorExtractor` 里支持了，但配置页一直没有�
 
 > **边界**：① **备份不会自动清理**，`appsettings.json.reset-*` 要用户自己删，页面文案已写明。② 撤回**只在本次进程内有效**：`LastResetBackupPath` 是内存字段，重启后不能再撤（备份文件还在磁盘上，可以手动拷回去再点「从文件重载」）。③ `BuildBackupPath` 的序号逻辑防的是同一秒内连点两次撞名，跨秒本来就不会撞。④ **"备份失败则中止恢复"这条分支没有实测**：Windows 上很难稳定伪造"目录可写但无法创建文件"，只做了代码路径审查与单测层面的间接覆盖（文件不存在→不备份→仍成功）。⑤ 恢复默认会触发 `ConfigChanged`，字段抽取等消费方立刻拿到默认配置——这是有意的，"恢复默认"必须当场生效。
 
+### 7.10.12 重载前拦住未保存的改动，重载后说清变了哪几节
+
+「从文件重载」原来是个盲操作，两头都不告诉人：
+
+| 场景 | 修前 | 修后 |
+| --- | --- | --- |
+| 把最大并发数改成 `6` 没保存，直接点重载 | 值静默回到 `10`，**一个提示都没有**，改动无声消失 | 弹红色拦截块：`丢掉改动，仍要重载` / `取消`；点取消表单仍是 `6` |
+| 重载本身 | 只回 `{"success":true,"message":"已从配置文件重新载入"}`，看不出文件里到底改了什么 | `changedSections:["Basic"]`，页面蓝条：`已重新载入：这次变了 1 处——基础（Basic）。` |
+| 没变化的空重载 | 和"改了 5 处"长得一模一样 | 明确写：`文件里的配置和进程里正在用的那份完全一样，没有任何节发生变化。` |
+| 改到一半去点别的链接 | 浏览器直接走人 | `beforeunload` 拦一下（浏览器原生提示，文案不可定制） |
+
+**改法**
+
+| 位置 | 改动 |
+| --- | --- |
+| `ConfigReloadResult.ChangedSections`（新属性） | 节级变化清单，如 `["Basic","Domains","Seeds"]` |
+| `JsonConfigService.BuildChangedSections(before, after)` + `JsonEquals`（新） | 逐节 JSON 序列化比较；比较 `Basic/Domains/Performance/AntiBot/Proxy/Storage/Monitoring/DataProcessing/Seeds/Parsing/downloads` 与顶层 `Logging/AllowedHosts` |
+| `TryReloadAsync` / `ResetToDefaultAsync` | 成功分支填入 `ChangedSections`，日志同时打 `变化节点：…` |
+| `ConfigController` | reload / reset / restore-reset 三处成功响应都加 `changedSections` |
+| `Index.cshtml` | `savedSnapshot` + `isFormDirty()` + 黄色 badge「有未保存的改动」；`reloadConfig()` 脏则弹 `#reloadConfirm`；`showReloadResult()` 渲染节名 |
+
+**实测（5199）**
+
+| 步骤 | 结果 |
+| --- | --- |
+| 改 `maxConcurrentTasks` 为 `6` 不保存 | 按钮行右侧出现黄色 `有未保存的改动` |
+| 点「从文件重载」 | 红色拦截块 + 两个按钮；点「取消」表单**仍是 `6`** |
+| 点「丢掉改动，仍要重载」 | 值回 `10`，脏 badge 消失，绿 badge `已从配置文件重新载入` + 蓝条 `…完全一样，没有任何节发生变化` |
+| 手改文件 `maxPages: 1000→1500` 后点重载 | `已重新载入：这次变了 1 处——基础（Basic）。`，表单 `1500` |
+| 再改 `maxPages→2000` 且 `allowedDomains: []→["a.com"]` | `已重新载入：这次变了 2 处——基础（Basic）、域名（Domains）。` |
+| 接口层（改 Basic 后立刻 reload） | `changedSections:["Basic"]`；watcher 抢先重载后再 reload 回 `[]`；同一版再 reload 回 `[]` |
+| watcher 日志 | `配置已从 …\appsettings.json 重新加载（版本 397ec04caa2177f7，变化节点：Basic）`，紧接着一次 `变化节点：无` |
+
+单测新增 `ConfigChangedSectionsTests` 6 例（只改 Basic 只报 Basic / 同内容重写报空 / 改规则报 Parsing / 改顶层 Logging 报 Logging / 多节改动报 `Basic,Domains,Seeds` / 恢复默认报清了哪些节）。1206 → **1212 通过**。
+
+> **边界**：① `Session` / `Headless` / `AI` 三节**没有**建模进 `CrawlerConfigSection`（该类型只有 11 个属性），所以"从文件重载"永远报不出它们的变化——代码注释里已写明，不要假装能报。② `beforeunload` 的原生提示文案由浏览器决定，且**无法在无头浏览器里验证**，只做了代码审查。③ 脏检测靠 `input`/`change` 事件委托，如果将来加了纯 JS 改值又不派发事件，badge 不会亮。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。
