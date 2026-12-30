@@ -53,5 +53,39 @@ namespace  CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration
         /// 拿不到"别人改过"这个信号，宁可明说拿不到（版本号 missing），也不要编一个假版本号让冲突检测失效。
         /// </remarks>
         Task<string> SyncWithDiskAsync() => Task.FromResult(ConfigFileRevision.Missing);
+
+        /// <summary>
+        /// 从权威来源重新加载一次，失败时保留当前配置.
+        /// </summary>
+        /// <returns>加载结果.</returns>
+        /// <remarks>
+        /// 默认实现什么都不读、直接报"不支持"，并声明保留了当前配置：
+        /// 调用方拿到 <see cref="ConfigReloadResult.Success"/> 为 false 时不该继续往下写，
+        /// 而报成功却什么都没做是更坏的结果。
+        /// </remarks>
+        Task<ConfigReloadResult> TryReloadAsync() => Task.FromResult(new ConfigReloadResult
+        {
+            Success = false,
+            KeptPreviousConfig = true,
+            Errors = ["当前配置实现不支持从来源重新加载"],
+        });
+
+        /// <summary>
+        /// 上一次重载失败的原因；没有失败时为 null.
+        /// </summary>
+        /// <remarks>
+        /// 给"页面该不该提示配置有问题"用：文件被手改坏之后，内存里保留的是上一份好配置，
+        /// 但界面上看不出任何异常，用户会以为"我改的还是生效的"。
+        /// </remarks>
+        string? LastReloadError => null;
+
+        /// <summary>
+        /// 上一次保存时，因原文件不是合法 JSON 而留下的备份路径；没有备份则为 null.
+        /// </summary>
+        /// <remarks>
+        /// 文件被手改坏时不允许保存会让用户走进死路（既读不出来也写不回去），
+        /// 所以保存会把原文备份一份再整份写入；这个值让接口能告诉用户备份去了哪里。
+        /// </remarks>
+        string? LastBrokenBackupPath => null;
     }
 }

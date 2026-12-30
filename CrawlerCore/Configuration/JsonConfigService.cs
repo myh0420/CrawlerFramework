@@ -102,6 +102,16 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         private string lastFileRevision;
 
         /// <summary>
+        /// 上一次重载失败的原因；成功后清空.
+        /// </summary>
+        private string? lastReloadError;
+
+        /// <summary>
+        /// 上一次保存时，因为原文件不是合法 JSON 而做过的备份路径；没有备份则为 null.
+        /// </summary>
+        private string? lastBrokenBackupPath;
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="JsonConfigService"/> class.
         /// 初始化 <see cref="JsonConfigService"/> 类的新实例.
         /// </summary>
@@ -143,6 +153,10 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         /// </summary>
         /// <param name="configPath">配置文件路径（可选）.</param>
         /// <returns>应用爬虫配置.</returns>
+        /// <remarks>
+        /// 启动路径的语义：读不出来就退回默认配置，好让进程能跑起来。
+        /// 运行期要的是另一套语义（保留上一份好配置），那条路走 <see cref="TryReloadAsync"/>。
+        /// </remarks>
         public async Task<AppCrawlerConfig> LoadConfigAsync(string? configPath = null)
         {
             var path = configPath ?? this.defaultConfigPath;
@@ -157,49 +171,23 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
                     return this.currentConfig;
                 }
 
-                var json = await File.ReadAllTextAsync(path);
+                var parsed = await this.ParseConfigFileAsync(path);
 
-                // 先把 null 属性摘掉：System.Text.Json 对 int/bool 属性的 null 会抛 JsonException，
-                // 而下面的 catch 会把"一个键写成 null"当成"整个文件坏了"退回默认配置，
-                // 于是用户写的所有值一起丢失（见 JsonNullTolerance 的注释）
-                json = JsonNullTolerance.StripNulls(json, out var nullKeys);
-                if (nullKeys.Count > 0)
-                {
-                    this.logger.LogWarning(
-                        "配置 {Path} 里 {Count} 个键为 null，按“未配置”处理（走默认值）：{Keys}",
-                        path,
-                        nullKeys.Count,
-                        string.Join("、", nullKeys));
-                }
-
-                var config = JsonSerializer.Deserialize<AppCrawlerConfig>(json, this.deserializeOptions);
-
-                if (config == null)
-                {
-                    this.logger.LogError("Failed to deserialize config, creating default config");
-                    this.currentConfig = CreateDefaultConfig();
-                    return this.currentConfig;
-                }
-
-                // 验证配置
-                var validationResult = this.validator.Validate(config);
-                if (!validationResult.IsValid)
-                {
-                    this.logger.LogError("Config validation failed: {Errors}", string.Join(", ", validationResult.Errors));
-                    this.currentConfig = CreateDefaultConfig();
-                    return this.currentConfig;
-                }
-
-                // 记录警告
-                foreach (var warning in validationResult.Warnings)
+                foreach (var warning in parsed.Warnings)
                 {
                     this.logger.LogWarning("Config warning: {Warning}", warning);
                 }
 
-                // 解密敏感数据
-                await this.DecryptSensitiveDataAsync(config);
+                if (parsed.Config == null)
+                {
+                    this.logger.LogError(
+                        "Failed to load config, creating default config: {Errors}",
+                        string.Join("; ", parsed.Errors));
+                    this.currentConfig = CreateDefaultConfig();
+                    return this.currentConfig;
+                }
 
-                this.currentConfig = config;
+                this.currentConfig = parsed.Config;
                 this.logger.LogInformation("Config loaded and validated successfully from {Path}", path);
 
                 return this.currentConfig;
@@ -216,6 +204,161 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
                 // 不记的话下一次 SyncWithDiskAsync 会重复读同一个文件
                 this.lastFileRevision = ConfigFileRevision.Compute(Path.GetFullPath(path));
             }
+        }
+
+        /// <summary>
+        /// 从磁盘重新加载一次，读不出来就继续用当前这份.
+        /// </summary>
+        /// <returns>加载结果；失败时 <see cref="ConfigReloadResult.KeptPreviousConfig"/> 为 true.</returns>
+        /// <remarks>
+        /// <para>这是运行期唯一该用的重载入口。以前所有重载都走 <see cref="LoadConfigAsync"/>，而它是"读不出来就退回默认"，
+        /// 于是：用户手改 appsettings.json 少写一个逗号 → 文件监听触发重载 → 内存里的配置被换成默认值（字段抽取规则全没了）
+        /// → 页面点「从文件重载」还回 <c>200 已重新载入</c> → 用户再点保存，默认值就写回文件，原来那份彻底没了。</para>
+        /// <para>现在读失败一律保留当前配置，并把原因带回去；<see cref="LastReloadError"/> 让页面能显示"文件当前是坏的"。</para>
+        /// </remarks>
+        public async Task<ConfigReloadResult> TryReloadAsync()
+        {
+            var fullPath = Path.GetFullPath(this.defaultConfigPath);
+            var revision = ConfigFileRevision.Compute(fullPath);
+
+            ParsedConfigFile parsed;
+            try
+            {
+                parsed = await this.ParseConfigFileAsync(this.defaultConfigPath).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                this.logger.LogError(ex, "重新加载配置失败（文件读不了），继续使用当前配置");
+                this.lastFileRevision = revision;
+                this.lastReloadError = $"配置文件读不了：{ex.Message}";
+                return new ConfigReloadResult
+                {
+                    Success = false,
+                    KeptPreviousConfig = true,
+                    Errors = [this.lastReloadError],
+                    Revision = revision,
+                };
+            }
+
+            if (parsed.Config == null)
+            {
+                var errors = parsed.Errors.Count > 0 ? parsed.Errors : (IReadOnlyList<string>)["配置文件里读不出有效配置"];
+
+                // 关键：这里不动 this.currentConfig。文件是坏的，手上这份才是能跑的
+                this.lastFileRevision = revision; // 记住"这一版坏了"，别让每次 GET 都重读同一个坏文件
+                this.lastReloadError = string.Join("；", errors);
+
+                this.logger.LogError(
+                    "配置重新加载失败，继续使用当前配置（可能是手改文件写错了）：{Errors}",
+                    this.lastReloadError);
+
+                return new ConfigReloadResult
+                {
+                    Success = false,
+                    KeptPreviousConfig = true,
+                    Errors = errors,
+                    Warnings = parsed.Warnings,
+                    Revision = revision,
+                };
+            }
+
+            var oldConfig = this.currentConfig;
+            this.currentConfig = parsed.Config;
+            this.lastFileRevision = revision;
+            this.lastReloadError = null;
+
+            this.logger.LogInformation("配置已从 {Path} 重新加载（版本 {Revision}）", fullPath, revision);
+
+            this.ConfigChanged?.Invoke(this, new ConfigChangedEventArgs
+            {
+                OldConfig = oldConfig,
+                NewConfig = this.currentConfig,
+            });
+
+            return new ConfigReloadResult
+            {
+                Success = true,
+                KeptPreviousConfig = false,
+                Warnings = parsed.Warnings,
+                Revision = revision,
+            };
+        }
+
+        /// <summary>
+        /// 读出并校验配置文件；读不出来时 <see cref="ParsedConfigFile.Config"/> 为 null，原因在 <see cref="ParsedConfigFile.Errors"/>.
+        /// </summary>
+        /// <param name="path">配置文件路径.</param>
+        /// <returns>解析结果.</returns>
+        private async Task<ParsedConfigFile> ParseConfigFileAsync(string path)
+        {
+            var result = new ParsedConfigFile();
+
+            var json = await File.ReadAllTextAsync(path);
+
+            AppCrawlerConfig? config;
+            try
+            {
+                // 先把 null 属性摘掉：System.Text.Json 对 int/bool 属性的 null 会抛 JsonException，
+                // 而调用方会把"一个键写成 null"当成"整个文件坏了"，于是用户写的所有值一起丢失
+                // （见 JsonNullTolerance 的注释）。
+                // 注意 StripNulls 自身在 JSON 语法错时会抛 JsonReaderException，所以它必须在 try 里——
+                // 放外面的话"少一个逗号"会绕过这里的错误收集，直接冒到调用方
+                json = JsonNullTolerance.StripNulls(json, out var nullKeys);
+                if (nullKeys.Count > 0)
+                {
+                    result.Warnings.Add(
+                        $"配置 {path} 里 {nullKeys.Count} 个键为 null，按“未配置”处理（走默认值）：{string.Join("、", nullKeys)}");
+                }
+
+                config = JsonSerializer.Deserialize<AppCrawlerConfig>(json, this.deserializeOptions);
+            }
+            catch (JsonException ex)
+            {
+                result.Errors.Add($"JSON 解析失败（{path}）：{ex.Message}");
+                return result;
+            }
+
+            if (config == null)
+            {
+                result.Errors.Add($"JSON 解析结果为空（{path}）");
+                return result;
+            }
+
+            var validationResult = this.validator.Validate(config);
+            result.Warnings.AddRange(validationResult.Warnings);
+
+            if (!validationResult.IsValid)
+            {
+                result.Errors.AddRange(validationResult.Errors);
+                return result;
+            }
+
+            // 解密敏感数据
+            await this.DecryptSensitiveDataAsync(config).ConfigureAwait(false);
+
+            result.Config = config;
+            return result;
+        }
+
+        /// <summary>
+        /// 单个配置文件的解析结果.
+        /// </summary>
+        internal sealed class ParsedConfigFile
+        {
+            /// <summary>
+            /// Gets or sets 解析成功时的配置；失败时为 null.
+            /// </summary>
+            public AppCrawlerConfig? Config { get; set; }
+
+            /// <summary>
+            /// Gets 失败原因.
+            /// </summary>
+            public List<string> Errors { get; } = [];
+
+            /// <summary>
+            /// Gets 提示（校验警告、null 键等）.
+            /// </summary>
+            public List<string> Warnings { get; } = [];
         }
 
         /// <summary>
@@ -251,7 +394,11 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
                 var configToSave = this.CloneConfig(config);
                 await this.EncryptSensitiveDataAsync(configToSave);
 
-                await this.WriteConfigFileAsync(path, configToSave);
+                var brokenBackupPath = await this.WriteConfigFileAsync(path, configToSave).ConfigureAwait(false);
+                this.lastBrokenBackupPath = brokenBackupPath;
+
+                // 写成功了：之前"文件读不出来"的状态随之解除
+                this.lastReloadError = null;
 
                 this.logger.LogInformation("Config saved successfully to {Path}", path);
 
@@ -287,6 +434,8 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         /// 再让调用方拿版本号去和提交值比对，对不上就拒绝这次保存（而不是静默覆盖）。</para>
         /// <para>重载会触发 <see cref="ConfigChanged"/>：别的入口改的配置对解析器也要立刻生效，
         /// 不能让"界面看到了新值、抓取还用着旧值"。</para>
+        /// <para>重载用的是 <see cref="TryReloadAsync"/> 而不是 <see cref="LoadConfigAsync"/>：文件被手改坏时
+        /// 必须保留当前配置，不能把用户配好的东西换成默认值。</para>
         /// </remarks>
         public async Task<string> SyncWithDiskAsync()
         {
@@ -298,24 +447,15 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
                 return current;
             }
 
-            var oldConfig = this.currentConfig;
-            await this.LoadConfigAsync(this.defaultConfigPath).ConfigureAwait(false);
-
-            // LoadConfigAsync 的 finally 已经把 lastFileRevision 设成它读到的那个版本，
-            // 但两次计算之间文件可能又被写了一次，所以这里以"重载之后"的现状为准
-            this.lastFileRevision = current;
-
             this.logger.LogInformation(
-                "配置在磁盘上被改动，已重新加载（版本 {Revision}）：可能是另一个入口保存的，也可能是手改的文件",
+                "配置在磁盘上被改动，尝试重新加载（版本 {Revision}）：可能是另一个入口保存的，也可能是手改的文件",
                 current);
 
-            this.ConfigChanged?.Invoke(this, new ConfigChangedEventArgs
-            {
-                OldConfig = oldConfig,
-                NewConfig = this.currentConfig,
-            });
+            var result = await this.TryReloadAsync().ConfigureAwait(false);
 
-            return current;
+            // 失败时也返回文件现状：页面拿着这个版本号去保存会得到 409，
+            // 这样"文件是坏的"这件事不会被悄悄绕过（而不是让页面用旧配置把它覆盖掉）
+            return result.Revision;
         }
 
         /// <summary>
@@ -326,6 +466,20 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         {
             return this.currentConfig ?? CreateDefaultConfig();
         }
+
+        /// <summary>
+        /// Gets 上一次重载失败的原因；没有失败时为 null.
+        /// </summary>
+        /// <remarks>
+        /// 文件被手改坏之后内存里保留的是上一份好配置，界面上却看不出异常；
+        /// 这个值让配置页能显示"文件当前是坏的，页面显示的是上次成功加载的那一份"。
+        /// </remarks>
+        public string? LastReloadError => this.lastReloadError;
+
+        /// <summary>
+        /// Gets 上一次保存时因原文件不是合法 JSON 而做的备份路径；没有备份则为 null.
+        /// </summary>
+        public string? LastBrokenBackupPath => this.lastBrokenBackupPath;
 
         /// <summary>
         /// 监视配置文件变化，当文件发生修改时自动重新加载配置.
@@ -363,7 +517,10 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
                 {
                     this.logger.LogInformation("Config file changed, reloading...");
                     await Task.Delay(500); // 等待文件写入完成
-                    await this.LoadConfigAsync(fullPath);
+
+                    // 用 TryReloadAsync 而不是 LoadConfigAsync：手改文件写错时保留当前配置，
+                    // 否则一次"少写一个逗号"就会把用户配好的规则全换成默认值
+                    await this.TryReloadAsync();
                 };
 
                 watcher.EnableRaisingEvents = true;
@@ -395,7 +552,7 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         /// </summary>
         /// <param name="path">配置文件路径.</param>
         /// <param name="config">要写入的配置（已加密敏感字段）.</param>
-        /// <returns>任务.</returns>
+        /// <returns>原文件不是合法 JSON 时的备份路径；没有备份则为 null.</returns>
         /// <remarks>
         /// <para>不能整份覆盖：appsettings.json 里还有 <c>Monitor</c>（<c>ApiToken</c>，写接口的令牌）和
         /// <c>Logging:File</c>（滚动日志），它们不在 <see cref="AppCrawlerConfig"/> 里。以前这里
@@ -403,20 +560,39 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         /// 一次"保存配置"就把 API 令牌和文件日志配置抹掉了——令牌没了等于鉴权静默关闭。</para>
         /// <para><c>Logging</c> 只建模了 <c>LogLevel</c>，所以按对象递归合并，<c>File</c> 段跟着留下。</para>
         /// <para>先写 <c>.tmp</c> 再改名：中途失败不会留下半份 appsettings（那会被下一次启动当成"文件坏了"退回默认）。</para>
-        /// <para>读不懂的旧文件（根不是对象 / 不是合法 JSON）直接拒绝写：覆盖一份我们看不懂的配置，
-        /// 等于替用户删东西。</para>
+        /// <para>根不是对象的旧文件（例如被改成了数组）仍然拒绝写：覆盖一份看不懂结构的配置等于替用户删东西。</para>
+        /// <para>但"根本不是合法 JSON"要区别对待：那通常是用户手改写错了，而他此刻很可能正想用页面把配置救回来。
+        /// 硬拒会把人锁死——文件坏着不能重载、也不能保存。所以先把原文件原样备份成
+        /// <c>appsettings.json.broken-时间戳</c>，再按当前配置整份写入，并把备份路径返回给调用方。</para>
         /// </remarks>
-        private async Task WriteConfigFileAsync(string path, AppCrawlerConfig config)
+        private async Task<string?> WriteConfigFileAsync(string path, AppCrawlerConfig config)
         {
             var root = new JsonObject();
+            string? brokenBackupPath = null;
 
             if (File.Exists(path))
             {
                 var existingText = await File.ReadAllTextAsync(path);
                 if (!string.IsNullOrWhiteSpace(existingText))
                 {
-                    root = JsonNode.Parse(existingText) as JsonObject
-                        ?? throw new InvalidOperationException($"配置文件 {path} 的根不是 JSON 对象，拒绝覆盖");
+                    try
+                    {
+                        root = JsonNode.Parse(existingText) as JsonObject
+                            ?? throw new InvalidOperationException($"配置文件 {path} 的根不是 JSON 对象，拒绝覆盖");
+                    }
+                    catch (JsonException ex)
+                    {
+                        brokenBackupPath = path + ".broken-" + DateTime.Now.ToString("yyyyMMddHHmmss");
+
+                        // 备份失败就不写：宁可让用户继续看到错误，也不能把原文丢掉
+                        File.Copy(path, brokenBackupPath, overwrite: true);
+                        this.logger.LogWarning(
+                            ex,
+                            "现有配置文件不是合法 JSON，已原样备份到 {Backup}，本次按当前配置整份写入",
+                            brokenBackupPath);
+
+                        root = new JsonObject();
+                    }
                 }
             }
 
@@ -430,6 +606,8 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
             var tempPath = path + ".tmp";
             await File.WriteAllTextAsync(tempPath, root.ToJsonString(this.indentedOptions));
             File.Move(tempPath, path, overwrite: true);
+
+            return brokenBackupPath;
         }
 
         /// <summary>

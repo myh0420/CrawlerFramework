@@ -345,6 +345,9 @@
     <!-- 失败提示放成独立一块：409 冲突的文案有两句，塞进 float-end 的 badge 里会撑出容器、贴到页面边缘 -->
     <div id="errorStatus" class="alert alert-danger mt-3 py-2" style="display: none;"></div>
 
+    <!-- 配置文件本身读不出来（手改写错了）时的提示：内存里用的仍是上一份能跑的配置 -->
+    <div id="loadWarning" class="alert alert-warning mt-3 py-2" style="display: none;"></div>
+
     <!-- 验证结果 -->
     <div id="validationResult" class="mt-3" style="display: none;">
         <div class="card">
@@ -375,10 +378,28 @@
                 loadedConfig = config;
                 loadedRevision = response.headers.get('X-Config-Revision') || loadedRevision;
                 populateForms(config);
+
+                // 文件当前读不出来时服务端会带这个标记：不提示的话，用户改完自认为生效着，
+                // 而进程用的其实是上一份配置（改一版写错的文件，界面却看起来一切正常）
+                showLoadWarning(response.headers.get('X-Config-Load-Error')
+                    ? '配置文件当前读不出来（可能是手改写错了），页面显示的是上一次成功加载的那一份。点「从文件重载」查看具体原因。'
+                    : '');
             } catch (error) {
                 console.error('Failed to load config:', error);
                 showError('读取配置失败');
             }
+        }
+
+        function showLoadWarning(message) {
+            const box = document.getElementById('loadWarning');
+            if (!message) {
+                box.style.display = 'none';
+                box.textContent = '';
+                return;
+            }
+
+            box.textContent = message;
+            box.style.display = 'block';
         }
 
         // 填充表单
@@ -519,6 +540,16 @@
                     // 保存成功后服务端会给新版本号：不更新的话，
                     // 这一次刚写下的内容会让"下一次保存"被自己判成冲突
                     loadedRevision = response.headers.get('X-Config-Revision') || loadedRevision;
+
+                    // 原文件不是合法 JSON 时后端把原文备份了一份再整份写入：说清备份在哪，
+                    // 别让用户以为自己的手改被程序悄悄吃掉了
+                    if (result.brokenConfigBackupedTo) {
+                        showLoadWarning('配置已保存，但原文件不是合法 JSON，原文已备份为 ' +
+                            result.brokenConfigBackupedTo + '（确认没问题后可以删掉这个备份）。');
+                    } else {
+                        showLoadWarning('');
+                    }
+
                     showSuccess('配置已保存');
                 } else if (result.conflict) {
                     // 409：别的入口（桌面壳/网页/另一个标签页）已经存过，或有人手改了文件。
@@ -763,12 +794,20 @@
             try {
                 const response = await fetch('/api/config/reload', { method: 'POST' });
                 const result = await response.json();
-                
+
                 if (result.success) {
+                    showLoadWarning('');
                     showSuccess('已从配置文件重新载入');
                     await loadConfig();
                 } else {
-                    showError('从文件重载失败');
+                    // 读失败时后端会回 400 + 原因，并且内存里的配置没动。
+                    // 这里不调 loadConfig()：用户可能正在编辑，不该被重填
+                    const detail = (result.errors && result.errors.length > 0)
+                        ? result.errors.join('；')
+                        : (result.error || '未知原因');
+                    const kept = result.keptPreviousConfig ? '（当前配置没有变，仍是上一份能用的）' : '';
+                    showError('从文件重载失败：' + detail + kept);
+                    showLoadWarning('配置文件当前读不出来，页面显示的是上一次成功加载的那一份。修好文件后再点「从文件重载」。');
                 }
             } catch (error) {
                 showError('从文件重载失败');

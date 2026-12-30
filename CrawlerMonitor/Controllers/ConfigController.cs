@@ -97,6 +97,14 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             var config = this.configService.GetCurrentConfig();
 
             this.Response.Headers[ConfigRevisionHeader] = revision;
+
+            // 文件当前读不出来（手改写错了）时只回一个标记：错误正文可能带中文与路径，
+            // 塞进 HTTP 头既不合规也不好读；具体原因由 /api/config/reload 的 400 正文给出
+            if (!string.IsNullOrEmpty(this.configService.LastReloadError))
+            {
+                this.Response.Headers["X-Config-Load-Error"] = "1";
+            }
+
             return this.Ok(config);
         }
 
@@ -261,6 +269,10 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
                     // 这次请求没带 Parsing，字段规则用的是当前配置里的那一份：
                     // 不说明白，用户下次看到"我明明发了完整配置"会以为是脏数据
                     parsingPinned,
+
+                    // 原文件不是合法 JSON（手改写错了）时保存会把原文备份一份再整份写入：
+                    // 不告诉用户备份去了哪里，他会以为自己的手改被程序悄悄吃掉了
+                    brokenConfigBackupedTo = this.configService.LastBrokenBackupPath,
                 });
             }
             catch (Exception ex)
@@ -330,6 +342,12 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
         /// 重新加载配置.
         /// </summary>
         /// <returns>重新加载结果.</returns>
+        /// <remarks>
+        /// <para>用 <c>TryReloadAsync</c> 而不是 <c>LoadConfigAsync</c>：后者读不出来会退回默认配置，
+        /// 于是"手改文件少一个逗号 → 点重载 → 规则全没了 → 接口回 200 已重新载入"，
+        /// 用户拿到的是"成功"和一份被清空的配置。</para>
+        /// <para>现在读失败回 400 并点名原因，内存里的配置保持不动——否则下一次保存会把默认值写回文件。</para>
+        /// </remarks>
         [HttpPost("reload")]
 
         [Route("/api/config/reload")]
@@ -338,8 +356,32 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
         {
             try
             {
-                await this.configService.LoadConfigAsync();
-                return this.Ok(new { success = true, message = "已从配置文件重新载入" });
+                var result = await this.configService.TryReloadAsync().ConfigureAwait(false);
+
+                this.Response.Headers[ConfigRevisionHeader] = result.Revision;
+
+                if (!result.Success)
+                {
+                    return this.BadRequest(new
+                    {
+                        success = false,
+                        keptPreviousConfig = result.KeptPreviousConfig,
+                        errors = result.Errors,
+                        warnings = result.Warnings,
+                        revision = result.Revision,
+                        message = result.KeptPreviousConfig
+                            ? "配置文件当前读不出来，已保留上一份可用配置。修好文件后再点一次重载。"
+                            : "重新加载失败",
+                    });
+                }
+
+                return this.Ok(new
+                {
+                    success = true,
+                    message = "已从配置文件重新载入",
+                    warnings = result.Warnings,
+                    revision = result.Revision,
+                });
             }
             catch (Exception ex)
             {

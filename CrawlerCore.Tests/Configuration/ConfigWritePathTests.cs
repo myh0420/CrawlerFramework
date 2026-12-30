@@ -151,18 +151,46 @@ public sealed class ConfigWritePathTests
     }
 
     /// <summary>
-    /// 旧文件读不懂时宁可失败，也不要整份覆盖——那等于替用户删东西.
+    /// 旧文件不是合法 JSON（手改写错了）时：原文原样备份一份，再按当前配置整份写入.
     /// </summary>
     /// <returns>任务.</returns>
+    /// <remarks>
+    /// <para>这条口径在 111 项改过。原来是"抛错、一个字节都不动"，理由是"覆盖一份看不懂的配置等于替用户删东西"。
+    /// 实测发现它会把用户锁死在死路上：文件坏着的时候既重载不进来（保留旧配置），也保存不出去（每次都 500），
+    /// 页面上任何操作都救不回来，只能自己去文本编辑器里找那个逗号。</para>
+    /// <para>现在改成"备份原文 → 整份写入"：原文件一个字节都没丢（备份里是原样那份），
+    /// 用户还能用页面把配置写回去。</para>
+    /// </remarks>
     [Fact]
-    public async Task SaveConfigAsync_RefusesToOverwriteBrokenFile()
+    public async Task SaveConfigAsync_BrokenFile_BacksUpOriginalThenWrites()
     {
         const string Broken = "{ this is not json";
         await WithTempConfigAsync(Broken, async (service, path) =>
         {
-            await Assert.ThrowsAnyAsync<JsonException>(() => service.SaveConfigAsync(new AppCrawlerConfig()));
+            await service.SaveConfigAsync(new AppCrawlerConfig());
 
-            Assert.Equal(Broken, await File.ReadAllTextAsync(path));
+            Assert.NotNull(service.LastBrokenBackupPath);
+            Assert.Equal(Broken, await File.ReadAllTextAsync(service.LastBrokenBackupPath!));
+
+            // 写回去的必须是一份能读的配置（否则下一次启动又要走"退回默认"）
+            var root = JsonNode.Parse(await File.ReadAllTextAsync(path))!.AsObject();
+            Assert.True(root.ContainsKey("crawlerConfig"));
+        });
+    }
+
+    /// <summary>
+    /// 根是数组这类"结构不对"的文件仍然拒绝覆盖：那是看不懂结构，不是手滑写错一个字符.
+    /// </summary>
+    /// <returns>任务.</returns>
+    [Fact]
+    public async Task SaveConfigAsync_RootIsArray_StillRefuses()
+    {
+        const string ArrayRoot = "[1, 2, 3]";
+        await WithTempConfigAsync(ArrayRoot, async (service, path) =>
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => service.SaveConfigAsync(new AppCrawlerConfig()));
+
+            Assert.Equal(ArrayRoot, await File.ReadAllTextAsync(path));
         });
     }
 
