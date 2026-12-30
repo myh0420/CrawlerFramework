@@ -5,6 +5,11 @@
 namespace CrawlerFramework.CrawlerMonitor.Controllers
 {
     using System.Diagnostics;
+    using System.IO;
+    using System.Linq;
+    using System.Text;
+    using System.Text.Json;
+    using System.Text.Json.Nodes;
     using CrawlerFramework.CrawlerCore.Configuration;
     using CrawlerFramework.CrawlerCore.Diagnostics;
     using CrawlerFramework.CrawlerEntity.Configuration;
@@ -80,13 +85,64 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
         /// <summary>
         /// 更新配置.
         /// </summary>
-        /// <param name="config">要更新的配置.</param>
         /// <returns>更新结果.</returns>
+        /// <remarks>
+        /// <para>
+        /// 不用 <c>[FromBody]</c>：框架会把请求流一次性读走，之后就没法回答
+        /// "这次请求到底有没有带 Parsing 节"。而这个问题很要紧 —— 配置页只发七节，
+        /// 若按默认值写回，用户手配的字段抽取规则（CSS/XPath）会被一次"保存"清空。
+        /// 所以先读原文，body 里没有 parsing 键就把当前值补进去。
+        /// </para>
+        /// <para>
+        /// 合并口径与 <c>WriteConfigFileAsync</c> 一致：只覆盖我们建模的键，文件里其它段原样保留。
+        /// </para>
+        /// </remarks>
         [HttpPost]
         [Route("/api/config")]
         [LoopbackOnly]
-        public async Task<IActionResult> UpdateConfig([FromBody] AppCrawlerConfig config)
+        public async Task<IActionResult> UpdateConfig()
         {
+            var bodyText = await this.ReadRequestBodyAsync().ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(bodyText))
+            {
+                return this.BadRequest(new
+                {
+                    success = false,
+                    errors = new[] { "Request body is required" },
+                });
+            }
+
+            JsonObject root;
+            try
+            {
+                root = JsonNode.Parse(bodyText) as JsonObject
+                    ?? throw new JsonException("请求体必须是 JSON 对象");
+            }
+            catch (JsonException ex)
+            {
+                return this.BadRequest(new
+                {
+                    success = false,
+                    errors = new[] { $"请求体不是合法的 JSON 对象：{ex.Message}" },
+                });
+            }
+
+            var parsingPinned = ParsingSectionGuard.PinParsingSection(root, this.configService.GetCurrentConfig());
+
+            AppCrawlerConfig? config;
+            try
+            {
+                config = ParsingSectionGuard.DeserializeConfig(root);
+            }
+            catch (JsonException ex)
+            {
+                return this.BadRequest(new
+                {
+                    success = false,
+                    errors = new[] { $"配置字段类型不对：{ex.Message}" },
+                });
+            }
+
             if (config == null)
             {
                 return this.BadRequest(new
@@ -108,6 +164,19 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
                 {
                     success = false,
                     errors = validationResult.Errors,
+                    warnings = validationResult.Warnings,
+                });
+            }
+
+            // 字段规则单独验：CSS 写错（:has / :nth-of-type(an+b) 这类不支持）必须当场拒掉。
+            // 存进去再等抓取时才发现，表现是"这页字段永远是空的"，比 400 难查一个数量级
+            var ruleErrors = ParsingRuleValidator.Validate(config.CrawlerConfig.Parsing.SelectorExtraction);
+            if (ruleErrors.Count > 0)
+            {
+                return this.BadRequest(new
+                {
+                    success = false,
+                    errors = ruleErrors,
                     warnings = validationResult.Warnings,
                 });
             }
@@ -140,6 +209,10 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
                     success = true,
                     message = "配置已更新",
                     normalizedSections,
+
+                    // 这次请求没带 Parsing，字段规则用的是当前配置里的那一份：
+                    // 不说明白，用户下次看到"我明明发了完整配置"会以为是脏数据
+                    parsingPinned,
                 });
             }
             catch (Exception ex)
@@ -192,10 +265,14 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
 
             var result = this.configValidator.Validate(config);
 
+            // 字段规则的错误合成一条第 11 类，否则"校验通过"点完却发现保存被拒，用户会以为是两套标准
+            var ruleErrors = ParsingRuleValidator.Validate(config.CrawlerConfig?.Parsing?.SelectorExtraction);
+            var errors = result.Errors.Concat(ruleErrors).ToList();
+
             return this.Ok(new
             {
-                isValid = result.IsValid,
-                errors = result.Errors,
+                isValid = result.IsValid && ruleErrors.Count == 0,
+                errors,
                 warnings = result.Warnings,
                 source = isDraft ? "draft" : "current",
             });
@@ -220,6 +297,24 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             {
                 return ErrorResponses.Fail(this, ex, includeSuccess: true);
             }
+        }
+
+        /// <summary>
+        /// 把请求体读成字符串，并把流位置绕回开头（供后续再读）.
+        /// </summary>
+        /// <returns>请求体原文；读不到时为空串.</returns>
+        private async Task<string> ReadRequestBodyAsync()
+        {
+            this.Request.EnableBuffering();
+            using var reader = new StreamReader(
+                this.Request.Body,
+                Encoding.UTF8,
+                detectEncodingFromByteOrderMarks: false,
+                bufferSize: 1024,
+                leaveOpen: true);
+            var text = await reader.ReadToEndAsync().ConfigureAwait(false);
+            this.Request.Body.Position = 0;
+            return text;
         }
     }
 }

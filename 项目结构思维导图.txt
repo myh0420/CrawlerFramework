@@ -1402,3 +1402,18 @@ CrawlerMonitor
 10. 页面截图验收：账本卡片显示 终局失败合计 3 / 域名解析失败 1 / 连接被拒重置 1 / TLS证书失败 1 / 其它网络错误 0 / 超时两阶段 0 / 仍在重投 0，与接口数字一致。
 11. 测试：ErrorClassifierTests 加 9 例（三类文案、TLS 优先于连接、明确类型不被文案改回、AllTypes 含新三类），其中原有一条"积极拒绝 → Network"的断言按新口径改为 ConnectError；CrawlerCore.Tests 1143 → 1153 通过。
 12. 边界：概览（历史口径）与账本（内存口径）不能相加；账本重启归零；只对 statusCode=0 判传输类型；代理返回 407/502 这类有状态码的失败仍进 Http/AntiBot；HttpRequestError 是 .NET 8+ 属性，老运行时靠 SocketError 与文案兜底。
+
+【第106项】字段抽取规则搬进配置页：会复制粘贴就能配（2026-12-30，未发版）
+1. 起因：CSS 选择器早在 SelectorExtractor 里支持，但 /api/config 返回的 CrawlerConfig 只有 10 节、没有 Parsing，页面上也没有编辑入口——想给一个站配"价格在哪"只能手改 appsettings.json，"把门槛降到会复制粘贴"差最后一步。
+2. 补建模：CrawlerEntity/Configuration/ParsingConfig.cs 新增（只映射 SelectorExtraction）；CrawlerConfigSection 加 [JsonPropertyName("Parsing")] 属性，从此 /api/config 能返回这一节。
+3. 写入路径必须改：UpdateConfig 原本是 [FromBody] AppCrawlerConfig，框架先把请求流读走，就没法回答"这次请求到底带没带 parsing 键"。改为自己读原文（EnableBuffering + StreamReader + Position=0）再用 JsonNode 解析。
+4. 那个会静默丢数据的洞：配置页历史上只提交七节（Basic/Domains/Performance/AntiBot/Proxy/Storage/Seeds），Parsing 是后加的键；若按"没提交=默认值"写回，用户点一次普通「保存配置」就会把已有 CSS 规则清成 []，接口还回 success。新增 ParsingSectionGuard：body 里没有 parsing 键（键名忽略大小写）就把当前生效规则补进去，并在响应回 parsingPinned=true。
+5. 保存前校验：新增 ParsingRuleValidator——字段名必填且不重复（同名会互相覆盖，取到的值只可能是一个）、CSS/XPath 至少一个、CSS 必须能被 CssSelectorTranslator 翻译；保存与 /api/config/validate 共用同一套判据（否则会出"校验说通过、保存被拒"）。
+6. 页面：第 8 个标签「字段抽取」，启用开关 + 规则表格（字段名 / CSS / XPath / 取属性 / 多个 / 删 / 新增一条）；规则值一律走 .value 赋值不拼 innerHTML（规则内容是用户自己写的，拼字符串等于给配置文件开一个执行 JS 的口子）。
+7. collectFormData 重构：原来从零拼只含七节的对象，改为"服务端原文深拷贝 + 只覆盖表单展示过的字段"，Parsing 只覆盖 enabled 与 rules，adaptive/minScore/validateRescuedText/fingerprintPath/maxFingerprints 原样带回。
+8. Razor 坑：XPath 占位串里的 @class 会被当隐式表达式（RZ1007 "class is a reserved word"），要写 @@class。
+9. 实测（假站 :8150 返回 h1.title / span.price / .author-name；Headless=false）：① GET /api/config 能读到 Parsing；② 七节 POST → parsingPinned=true 且文件里规则仍在、Headless/AI/Session 都在；③ 带 Parsing POST → 两条规则落盘；④ css="div:has(> span)" → 400 并指名第几条；⑤ dup/DUP 同名 → 400；⑥ /validate 草稿同一套判据；⑦ 页面新增一行填 author/.author-name 点保存 → 状态条「配置已保存」+ 文件第三条落盘。
+10. 运行时闭环：重启后抓一轮，ExtractedData 里 title=Hello Rule(__match=exact)、price=["99.5"](__match=exact，multiple 取成数组)、author=A Author(__match=exact)——证明页面保存的规则真的进了抓取结果，不只是文件里多了几行。
+11. 顺带实测发现的真缺口：同一进程内保存规则不热生效。第一次抓取只有 title/price（启动时读到的两条），页面新加的 author 缺失；重启后才三条齐全。根因是 IParser 单例在首次解析时把规则绑成快照（CrawlerServiceCollectionExtensions 里 ReadSelectorExtraction 只调一次）。页面已加黄色提示条写明「保存后要重启服务才生效」，热生效列为下一项。
+12. 测试：ParsingRuleValidatorTests 10 例 + ParsingSectionGuardTests 7 例（含大小写键、畸形 crawlerConfig、null 当前配置、七节形状），CrawlerCore.Tests 1153 → 1168 通过。
+13. 边界：页面只做 enabled/rules；七节 POST 的响应会多一个 parsingPinned 字段；CSS 不支持 :has / :contains / :nth-of-type(an+b)，保存时 400。

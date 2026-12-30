@@ -33,6 +33,9 @@
         <li class="nav-item">
             <a class="nav-link" id="seeds-tab" data-bs-toggle="tab" href="#seeds">种子网址</a>
         </li>
+        <li class="nav-item">
+            <a class="nav-link" id="parsing-tab" data-bs-toggle="tab" href="#parsing">字段抽取</a>
+        </li>
     </ul>
 
     <div class="tab-content p-3 border border-top-0" id="configTabsContent">
@@ -245,6 +248,48 @@
                 </div>
             </form>
         </div>
+
+        <!-- 字段抽取配置 -->
+        <div class="tab-pane fade" id="parsing" role="tabpanel">
+            <div class="alert alert-warning py-2">
+                这一节和其它节不同：<strong>保存后要重启服务才生效</strong>。解析器在启动时把规则读成一份快照，
+                运行期保存只改文件、不重建解析器（热生效是下一项的事）。
+            </div>
+
+            <p class="text-muted small mb-3">
+                规则决定"一页里要取哪些字段"。CSS 直接在浏览器 F12 里复制（右键元素 → 复制 → 复制选择器），
+                比 XPath 好写；两个都填时按 CSS 执行。取到的值按"字段名"进抓取结果。
+            </p>
+
+            <div class="mb-3 form-check">
+                <input type="checkbox" class="form-check-input" name="Parsing.SelectorExtraction.Enabled" id="parsingEnabled">
+                <label class="form-check-label" for="parsingEnabled">启用字段抽取</label>
+                <div class="form-text">关着时规则留在配置里但不参与抽取；没有规则时也没必要开</div>
+            </div>
+
+            <table class="table table-sm align-middle">
+                <thead>
+                    <tr>
+                        <th style="width:16%">字段名</th>
+                        <th>CSS 选择器</th>
+                        <th>XPath（可选）</th>
+                        <th style="width:12%">取属性</th>
+                        <th style="width:8%" class="text-center">多个</th>
+                        <th style="width:6%"></th>
+                    </tr>
+                </thead>
+                <tbody id="parsingRuleRows"></tbody>
+            </table>
+
+            <button type="button" class="btn btn-sm btn-outline-primary" onclick="addParsingRule()">新增一条规则</button>
+
+            <div class="form-text mt-2">
+                取属性留空 = 取元素文字；填 <code>href</code>、<code>src</code>、<code>content</code> 这类就取属性值。
+                「多个」勾上取全部匹配节点（数组），不勾只取第一个。<br>
+                不支持 <code>:has()</code>、<code>:contains()</code>、<code>:nth-of-type(3n+1)</code>，
+                需要这类逻辑请改用 XPath —— 保存时会当场校验并指出哪条写错。
+            </div>
+        </div>
     </div>
 
     <!-- 操作按钮 -->
@@ -274,11 +319,16 @@
 
 @section Scripts {
     <script>
+        // 最近一次从 /api/config 读到的原文。collectFormData 以它为底板做深拷贝后只覆盖表单展示过的字段，
+        // 这样页面没做的节（Parsing / Headless / AI / Session）不会因为"保存"被抹成默认值。
+        let loadedConfig = null;
+
         // 加载配置
         async function loadConfig() {
             try {
                 const response = await fetch('/api/config');
                 const config = await response.json();
+                loadedConfig = config;
                 populateForms(config);
             } catch (error) {
                 console.error('Failed to load config:', error);
@@ -330,6 +380,71 @@
 
             // 种子URL
             setTextarea('Seeds.SeedUrlsText', config.CrawlerConfig.Seeds.seedUrls);
+
+            // 字段抽取（Parsing 是后建模的一节，老版本配置文件里可能整节缺失）
+            const parsing = (config.CrawlerConfig.Parsing || {}).SelectorExtraction;
+            setCheckbox('Parsing.SelectorExtraction.Enabled', parsing ? parsing.enabled : false);
+            renderParsingRules(parsing && Array.isArray(parsing.rules) ? parsing.rules : []);
+        }
+
+        // 字段抽取：把规则画成表格行
+        function renderParsingRules(rules) {
+            const tbody = document.getElementById('parsingRuleRows');
+            tbody.innerHTML = '';
+            rules.forEach(addParsingRule);
+        }
+
+        // 字段抽取：追加一行（rule 为空表示手动新增的空行）
+        function addParsingRule(rule) {
+            const tbody = document.getElementById('parsingRuleRows');
+            const row = document.createElement('tr');
+            row.innerHTML = ''
+                + '<td><input type="text" class="form-control form-control-sm" data-field="name" placeholder="title"></td>'
+                + '<td><input type="text" class="form-control form-control-sm" data-field="css" placeholder="h1.title 或 article > p"></td>'
+                + '<td><input type="text" class="form-control form-control-sm" data-field="xpath" placeholder="//h1[@@class=\'title\']"></td>'
+                + '<td><input type="text" class="form-control form-control-sm" data-field="attribute" placeholder="href"></td>'
+                + '<td class="text-center"><input type="checkbox" class="form-check-input" data-field="multiple"></td>'
+                + '<td class="text-end"><button type="button" class="btn btn-sm btn-outline-danger">删</button></td>';
+
+            // 值一律走 .value 赋值，不拼进 innerHTML：规则内容是用户自己写的，
+            // 拼字符串等于给配置文件开了一个执行 JS 的口子
+            if (rule) {
+                row.querySelector('[data-field="name"]').value = rule.name || '';
+
+                // 后端返回的是 xPath（属性名 XPath 经 camelCase 政策序列化），写回时用小写 xpath 也能反序列化
+                row.querySelector('[data-field="xpath"]').value = rule.xpath || rule.xPath || '';
+                row.querySelector('[data-field="css"]').value = rule.css || '';
+                row.querySelector('[data-field="attribute"]').value = rule.attribute || '';
+                row.querySelector('[data-field="multiple"]').checked = !!rule.multiple;
+            }
+
+            row.querySelector('button').addEventListener('click', () => row.remove());
+            tbody.appendChild(row);
+        }
+
+        // 字段抽取：把表格读回规则数组；整行全空的忽略
+        function collectParsingRules() {
+            const rules = [];
+            document.querySelectorAll('#parsingRuleRows tr').forEach(row => {
+                const pick = field => (row.querySelector(`[data-field="${field}"]`).value || '').trim();
+                const name = pick('name');
+                const css = pick('css');
+                const xpath = pick('xpath');
+                const attribute = pick('attribute');
+
+                if (!name && !css && !xpath) {
+                    return;
+                }
+
+                rules.push({
+                    name: name,
+                    css: css || null,
+                    xpath: xpath || null,
+                    attribute: attribute || null,
+                    multiple: row.querySelector('[data-field="multiple"]').checked
+                });
+            });
+            return rules;
         }
 
         // 保存配置
@@ -359,52 +474,75 @@
         }
 
         // 收集表单数据
+        // 以服务端原文为底板深拷贝、只覆盖页面展示过的字段：
+        // 早先版本是从零拼一个只含七节的对象，凡是页面没做的节（Parsing / Headless / AI / Session）
+        // 一保存就丢。现在新增一节只要补上它的覆盖逻辑，其余原样带回去。
         function collectFormData() {
-            return {
-                CrawlerConfig: {
-                    Basic: {
-                        maxConcurrentTasks: getNumberValue('Basic.MaxConcurrentTasks'),
-                        maxDepth: getNumberValue('Basic.MaxDepth'),
-                        maxPages: getNumberValue('Basic.MaxPages'),
-                        requestDelay: msToTimeSpan(getNumberValue('Basic.RequestDelayMs')),
-                        timeoutSeconds: getNumberValue('Basic.TimeoutSeconds'),
-                        respectRobotsTxt: getCheckbox('Basic.RespectRobotsTxt'),
-                        followRedirects: getCheckbox('Basic.FollowRedirects')
-                    },
-                    Domains: {
-                        allowedDomains: getTextareaArray('Domains.AllowedDomainsText'),
-                        blockedPatterns: getTextareaArray('Domains.BlockedPatternsText')
-                    },
-                    Performance: {
-                        memoryLimitMB: getNumberValue('Performance.MemoryLimitMB'),
-                        maxQueueSize: getNumberValue('Performance.MaxQueueSize'),
-                        enableCompression: getCheckbox('Performance.EnableCompression')
-                    },
-                    AntiBot: {
-                        enableDetection: getCheckbox('AntiBot.EnableDetection'),
-                        retryPolicy: {
-                            maxRetries: getNumberValue('AntiBot.RetryPolicy.MaxRetries'),
-                            initialDelay: msToTimeSpan(getNumberValue('AntiBot.RetryPolicy.InitialDelayMs')),
-                            backoffMultiplier: getNumberValue('AntiBot.RetryPolicy.BackoffMultiplier'),
-                            maxDelay: msToTimeSpan(getNumberValue('AntiBot.RetryPolicy.MaxDelayMs'))
-                        }
-                    },
-                    Proxy: {
-                        enabled: getCheckbox('Proxy.Enabled'),
-                        proxyUrls: getTextareaArray('Proxy.ProxyUrlsText'),
-                        rotationStrategy: getValue('Proxy.RotationStrategy'),
-                        testIntervalMinutes: getNumberValue('Proxy.TestIntervalMinutes')
-                    },
-                    Storage: {
-                        type: getValue('Storage.Type'),
-                        fileSystemPath: getValue('Storage.FileSystemPath'),
-                        databaseConnection: getValue('Storage.DatabaseConnection')
-                    },
-                    Seeds: {
-                        seedUrls: getTextareaArray('Seeds.SeedUrlsText')
-                    }
-                }
-            };
+            const base = loadedConfig ? JSON.parse(JSON.stringify(loadedConfig)) : {};
+            if (!base.CrawlerConfig) {
+                base.CrawlerConfig = {};
+            }
+
+            const crawler = base.CrawlerConfig;
+
+            crawler.Basic = Object.assign({}, crawler.Basic, {
+                maxConcurrentTasks: getNumberValue('Basic.MaxConcurrentTasks'),
+                maxDepth: getNumberValue('Basic.MaxDepth'),
+                maxPages: getNumberValue('Basic.MaxPages'),
+                requestDelay: msToTimeSpan(getNumberValue('Basic.RequestDelayMs')),
+                timeoutSeconds: getNumberValue('Basic.TimeoutSeconds'),
+                respectRobotsTxt: getCheckbox('Basic.RespectRobotsTxt'),
+                followRedirects: getCheckbox('Basic.FollowRedirects')
+            });
+
+            crawler.Domains = Object.assign({}, crawler.Domains, {
+                allowedDomains: getTextareaArray('Domains.AllowedDomainsText'),
+                blockedPatterns: getTextareaArray('Domains.BlockedPatternsText')
+            });
+
+            crawler.Performance = Object.assign({}, crawler.Performance, {
+                memoryLimitMB: getNumberValue('Performance.MemoryLimitMB'),
+                maxQueueSize: getNumberValue('Performance.MaxQueueSize'),
+                enableCompression: getCheckbox('Performance.EnableCompression')
+            });
+
+            crawler.AntiBot = Object.assign({}, crawler.AntiBot, {
+                enableDetection: getCheckbox('AntiBot.EnableDetection'),
+                retryPolicy: Object.assign({}, (crawler.AntiBot || {}).retryPolicy, {
+                    maxRetries: getNumberValue('AntiBot.RetryPolicy.MaxRetries'),
+                    initialDelay: msToTimeSpan(getNumberValue('AntiBot.RetryPolicy.InitialDelayMs')),
+                    backoffMultiplier: getNumberValue('AntiBot.RetryPolicy.BackoffMultiplier'),
+                    maxDelay: msToTimeSpan(getNumberValue('AntiBot.RetryPolicy.MaxDelayMs'))
+                })
+            });
+
+            crawler.Proxy = Object.assign({}, crawler.Proxy, {
+                enabled: getCheckbox('Proxy.Enabled'),
+                proxyUrls: getTextareaArray('Proxy.ProxyUrlsText'),
+                rotationStrategy: getValue('Proxy.RotationStrategy'),
+                testIntervalMinutes: getNumberValue('Proxy.TestIntervalMinutes')
+            });
+
+            crawler.Storage = Object.assign({}, crawler.Storage, {
+                type: getValue('Storage.Type'),
+                fileSystemPath: getValue('Storage.FileSystemPath'),
+                databaseConnection: getValue('Storage.DatabaseConnection')
+            });
+
+            crawler.Seeds = Object.assign({}, crawler.Seeds, {
+                seedUrls: getTextareaArray('Seeds.SeedUrlsText')
+            });
+
+            // Parsing：只覆盖"启用"和规则表；自适应阈值、指纹路径等仍在页面上手改文件的那几项原样带回去
+            const parsing = crawler.Parsing || {};
+            crawler.Parsing = Object.assign({}, parsing, {
+                SelectorExtraction: Object.assign({}, parsing.SelectorExtraction, {
+                    enabled: getCheckbox('Parsing.SelectorExtraction.Enabled'),
+                    rules: collectParsingRules()
+                })
+            });
+
+            return base;
         }
 
         // 工具函数

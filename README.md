@@ -1672,6 +1672,42 @@ Invoke-RestMethod 'http://127.0.0.1:5391/api/Monitor/diagnostics/thin?top=20'
 
 > **边界**：① 概览仍是历史口径（`networkErrors` 等），细分在"本进程死信账本"里，两处口径不同、不能相加；② 账本是内存态，重启归零；③ 只有"没拿到响应"（`statusCode=0`）才判传输类型，4xx/5xx 仍走状态码分类；④ 代理返回 407/502 这类**有状态码**的失败进 `Http`/`AntiBot`，不会被算成 `ConnectError`；⑤ `HttpRequestError` 是 .NET 8+ 的属性，老运行时靠 SocketError 与文案兜底。
 
+### 7.10.5 字段抽取规则搬进配置页：会复制粘贴就能配
+
+CSS 选择器早在 `SelectorExtractor` 里支持了，但配置页一直没有这一节：`/api/config` 返回的 `CrawlerConfig` 只有 10 节，`Parsing` 不在其中，页面上也就没有编辑入口。想给一个站配"价格在哪"，只能去手改 `appsettings.json`——"把门槛降到会复制粘贴"这件事在界面上差最后一步。
+
+这一节补完，并且顺手堵了一个会**静默丢数据**的洞。
+
+**改动**
+
+| 位置 | 改动 |
+| --- | --- |
+| `CrawlerEntity/Configuration/ParsingConfig.cs` | 新增：只映射 `SelectorExtraction` 一节 |
+| `CrawlerEntity/Configuration/CrawlerConfigSection.cs` | 加 `Parsing` 属性，`/api/config` 从此能返回它 |
+| `CrawlerCore/Configuration/ParsingSectionGuard.cs` | 新增：请求体**没有** `parsing` 键时补当前值；键名忽略大小写；`deserialize` 用 case-insensitive |
+| `CrawlerCore/Configuration/ParsingRuleValidator.cs` | 新增：字段名必填且不重复、CSS/XPath 至少一个、CSS 必须能翻译 |
+| `ConfigController.UpdateConfig` | 去掉 `[FromBody]` 自己读原文（否则框架先读走流，就没法判断键在不在）；保存与 `/validate` 共用同一套规则校验 |
+| `Views/Config/Index.cshtml` | 第 8 个标签「字段抽取」：启用开关 + 规则表格（字段名 / CSS / XPath / 取属性 / 多个 / 删 / 新增）；`collectFormData` 改为"服务端原文深拷贝 + 只覆盖表单展示过的字段" |
+
+**那个会丢数据的洞**：配置页原来是从零拼一个只含七节的对象（Basic/Domains/Performance/AntiBot/Proxy/Storage/Seeds）。`Parsing` 是后加的一节，老页面/脚本的请求体里根本没有这个键；如果写入路径按"没提交 = 默认值"处理，用户点一次普通的「保存配置」就会把已有的 CSS 规则清成 `[]`，而接口返回 `success`。现在写入时先看原始 JSON 里有没有这个键，没有就把当前生效的规则补进去，并在响应里回 `parsingPinned: true` 说明"这次用的是当前值"。`collectFormData` 同时改成深拷贝，将来再加节也不会被同样的方式抹掉。
+
+**实测**（假站 `:8150` 返回 `<h1 class="title">` / `<span class="price">` / `.author-name`；`Headless=false`）
+
+| 场景 | 结果 |
+| --- | --- |
+| GET `/api/config` | 返回 `Parsing.SelectorExtraction`，含 `enabled/adaptive/minScore/validateRescuedText/fingerprintPath/maxFingerprints/rules` |
+| POST 只含七节（删掉 `Parsing` 模拟老页面） | `200`，`parsingPinned: true`；文件里规则**仍在**，`Headless/AI/Session` 等节也都还在 |
+| POST 带 `Parsing` 改规则 | `200`，`parsingPinned: false`；文件里变成提交的两条规则 |
+| POST `css: "div:has(> span)"` | `400`：`第 1 条规则「bad」 的 CSS 翻译不了：暂不支持的伪类：:has(…)` |
+| POST 两条同名字段（`dup` / `DUP`） | `400`：`第 2 条规则「DUP」：字段名重复（同名会让后一条覆盖前一条，取到的值只可能是一个）` |
+| `/api/config/validate` 传草稿 | `isValid:false` + 同一条 CSS 原因（与保存同一套判据） |
+| 页面：新增一行填 `author` / `.author-name`，点保存 | 状态条「配置已保存」；文件里第三条规则落盘，`adaptive/minScore` 等未展示项原样保留 |
+| 重启后抓一轮（`maxPages=2`） | `ExtractedData`：`title=Hello Rule`(`__match=exact`)、`price=["99.5"]`(`__match=exact`，`multiple=true` 取成数组)、`author=A Author`(`__match=exact`) |
+
+单测新增 15 例（`ParsingRuleValidatorTests` 10、`ParsingSectionGuardTests` 7，其中 2 例合并计数），全量 1168 通过。
+
+> **边界**：① **这一节的规则保存后要重启服务才生效**——`IParser` 是单例，解析器在首次解析时把规则绑成快照（`CrawlerServiceCollectionExtensions` 里 `ReadSelectorExtraction` 只调一次），运行期保存只改文件不动解析器；页面已用黄色提示条写明，热生效列入下一项。② 页面只做 `enabled` 与 `rules`，`adaptive` / `minScore` / `validateRescuedText` / `fingerprintPath` / `maxFingerprints` 仍只能手改文件（保存时原样带回，不会被抹）。③ 七节 POST 现在会**多带**一个 `parsingPinned: true` 字段，老脚本若严格校验响应键需要知道这一点。④ CSS 不支持 `:has()` / `:contains()` / `:nth-of-type(an+b)`，保存时 400 并指到具体哪条。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。

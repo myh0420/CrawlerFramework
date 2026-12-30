@@ -75,6 +75,16 @@ namespace  CrawlerFramework.CrawlerEntity.Configuration
         public DownloadsConfig Downloads { get; set; } = new DownloadsConfig();
 
         /// <summary>
+        /// Gets or sets 解析配置节（字段抽取规则）.
+        /// </summary>
+        /// <remarks>
+        /// 运行时读这一节走的是 IConfiguration（见 <c>ReadSelectorExtraction</c>），这里建模是给
+        /// <c>/api/config</c> 与配置页用的：两边的字段名必须一致，否则页面上改了、抓取时不生效。
+        /// </remarks>
+        [JsonPropertyName("Parsing")]
+        public ParsingConfig Parsing { get; set; } = new ParsingConfig();
+
+        /// <summary>
         /// 将当前爬虫配置转换为 AdvancedCrawlConfiguration 实例.
         /// </summary>
         /// <returns>转换后的 AdvancedCrawlConfiguration 实例.</returns>
