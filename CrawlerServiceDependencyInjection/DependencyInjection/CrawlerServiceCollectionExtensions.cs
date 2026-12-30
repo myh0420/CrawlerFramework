@@ -678,21 +678,27 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
             // 所以"正文太短"这件事在系统里从未发生过。注册成单例，解析器解析完正文后自己记。
             services.TryAddSingleton<CrawlerFramework.CrawlerEntity.Diagnostics.ThinContentDiagnostics>();
 
-            // 字段抽取默认关闭：只有配置里 enabled=true 才挂提取器，
-            // 指纹存储也按需创建，不为不用这个能力的部署多写一个文件
+            // 字段抽取规则的"当前快照"：订阅配置变更，规则改了不用重启就能用上。
+            // 不注册它的话，IParser 单例在首次解析时就把规则钉死，页面上的改动要重启才生效
+            services.TryAddSingleton(sp => new SelectorExtractionConfigProvider(
+                sp.GetRequiredService<IConfiguration>(),
+                sp.GetService<ILogger<SelectorExtractionConfigProvider>>(),
+                sp.GetService<IConfigService>()));
+
+            // 字段抽取默认关闭：只有配置里 enabled=true 才真的挂上提取器（代理层仍然会注册，
+            // 否则"在配置页把 enabled 打开"这件事本身就要重启）。
             services.TryAddSingleton<IParser>(sp =>
             {
-                var config = ReadSelectorExtraction(
-                    sp.GetService<IConfiguration>()?.GetSection("crawlerConfig:Parsing:SelectorExtraction"));
+                var selectorConfigProvider = sp.GetRequiredService<SelectorExtractionConfigProvider>();
+                var config = selectorConfigProvider.Current;
 
-                ISelectorFingerprintStore? store = null;
-                if (config?.Enabled == true && config.Rules.Count > 0)
-                {
-                    store = new FileSelectorFingerprintStore(
-                        config.FingerprintPath,
-                        config.MaxFingerprints,
-                        sp.GetRequiredService<ILogger<FileSelectorFingerprintStore>>());
-                }
+                // 指纹存储无条件建好：构造函数不碰盘（文件在首次读写时才出现），
+                // 而规则什么时候被打开是运行期才知道的。这里若按 enabled 决定建不建，
+                // 页面刚打开字段抽取的那一轮必然抽不到东西
+                var store = new FileSelectorFingerprintStore(
+                    config?.FingerprintPath ?? SelectorExtractionConfigProvider.DefaultFingerprintPath,
+                    config?.MaxFingerprints ?? SelectorExtractionConfigProvider.DefaultMaxFingerprints,
+                    sp.GetRequiredService<ILogger<FileSelectorFingerprintStore>>());
 
                 return new AdvancedParser(
                     sp.GetRequiredService<ILogger<AdvancedParser>>(),
@@ -702,7 +708,8 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                     store,
                     sp.GetService<CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitDiagnostics>(),
                     ReadMinContentLength(sp.GetService<IConfiguration>()),
-                    sp.GetService<CrawlerFramework.CrawlerEntity.Diagnostics.ThinContentDiagnostics>());
+                    sp.GetService<CrawlerFramework.CrawlerEntity.Diagnostics.ThinContentDiagnostics>(),
+                    selectorConfigProvider: () => selectorConfigProvider.Current);
             });
 
             return services;
@@ -722,56 +729,6 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
         {
             var raw = configuration?.GetSection("crawlerConfig:DataProcessing")["minContentLength"];
             return int.TryParse(raw, out var value) && value > 0 ? value : 0;
-        }
-
-        /// <summary>
-        /// 读取字段抽取配置.
-        /// </summary>
-        /// <param name="section">配置节点.</param>
-        /// <returns>配置；节点不存在时返回 null.</returns>
-        private static SelectorExtractionConfig? ReadSelectorExtraction(IConfigurationSection? section)
-        {
-            if (section == null || !section.Exists())
-            {
-                return null;
-            }
-
-            var config = new SelectorExtractionConfig
-            {
-                Enabled = bool.TryParse(section["Enabled"], out var enabled) && enabled,
-                Adaptive = !bool.TryParse(section["Adaptive"], out var adaptive) || adaptive,
-                MinScore = double.TryParse(section["MinScore"], out var minScore) ? minScore : 0.55,
-                // 默认开启；只有显式写 false 才关（配置漏写不能把"防错数据"的校验关掉）
-                ValidateRescuedText = !bool.TryParse(section["ValidateRescuedText"], out var validateRescued) || validateRescued,
-                FingerprintPath = section["FingerprintPath"] is { Length: > 0 } path ? path : "metadata/selector_fingerprints.json",
-                MaxFingerprints = int.TryParse(section["MaxFingerprints"], out var max) ? max : 5000,
-            };
-
-            foreach (var ruleSection in section.GetSection("Rules").GetChildren())
-            {
-                var name = ruleSection["Name"];
-                var xpath = ruleSection["XPath"];
-                var css = ruleSection["Css"];
-
-                // 只填 css 的规则也是合法规则：以前这里要求 xpath 非空，
-                // 纯 CSS 规则会被静默丢掉，页面表现就是"配了选择器却一条统计都没有"
-                if (string.IsNullOrWhiteSpace(name) ||
-                    (string.IsNullOrWhiteSpace(xpath) && string.IsNullOrWhiteSpace(css)))
-                {
-                    continue;
-                }
-
-                config.Rules.Add(new SelectorFieldRule
-                {
-                    Name = name,
-                    XPath = xpath ?? string.Empty,
-                    Css = css,
-                    Attribute = ruleSection["Attribute"],
-                    Multiple = bool.TryParse(ruleSection["Multiple"], out var multiple) && multiple,
-                });
-            }
-
-            return config;
         }
 
         /// <summary>

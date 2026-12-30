@@ -251,9 +251,9 @@
 
         <!-- 字段抽取配置 -->
         <div class="tab-pane fade" id="parsing" role="tabpanel">
-            <div class="alert alert-warning py-2">
-                这一节和其它节不同：<strong>保存后要重启服务才生效</strong>。解析器在启动时把规则读成一份快照，
-                运行期保存只改文件、不重建解析器（热生效是下一项的事）。
+            <div class="alert alert-info py-2">
+                <strong>保存后立即生效，不用重启</strong>。解析器监听这一节的变更，下一次抓取就用新规则；
+                改完直接点首页的开始，新一轮抓取结果里就该出现新字段。
             </div>
 
             <p class="text-muted small mb-3">

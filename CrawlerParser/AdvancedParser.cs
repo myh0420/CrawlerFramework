@@ -45,6 +45,26 @@ public partial class AdvancedParser : IParser, IPlugin
     private readonly CrawlerEntity.Configuration.SelectorExtractionConfig? selectorConfig;
 
     /// <summary>
+    /// 字段抽取配置的变化源；非 null 时规则改了不用重启.
+    /// </summary>
+    private readonly Func<CrawlerEntity.Configuration.SelectorExtractionConfig?>? selectorConfigProvider;
+
+    /// <summary>
+    /// 重建选择器提取器时的互斥锁（并发解析下只有一个线程重建）.
+    /// </summary>
+    private readonly object selectorGate = new();
+
+    /// <summary>
+    /// 当前选择器提取器绑的是哪一份配置快照（靠引用比较判断要不要重建）.
+    /// </summary>
+    private volatile CrawlerEntity.Configuration.SelectorExtractionConfig? selectorSnapshotConfig;
+
+    /// <summary>
+    /// 当前选择器提取器；规则为空/未启用时为 null.
+    /// </summary>
+    private volatile SelectorExtractor? selectorExtractor;
+
+    /// <summary>
     /// 元素指纹存储；未配置时为 null.
     /// </summary>
     private readonly ISelectorFingerprintStore? fingerprintStore;
@@ -76,6 +96,7 @@ public partial class AdvancedParser : IParser, IPlugin
     /// <param name="selectorDiagnostics">选择器命中率统计.</param>
     /// <param name="minContentLength">正文最小长度阈值（&lt;=0 表示不判）.</param>
     /// <param name="thinContentDiagnostics">薄正文按域名诊断.</param>
+    /// <param name="selectorConfigProvider">字段抽取配置的变化源；传了就支持保存后热生效.</param>
     public AdvancedParser(
         ILogger<AdvancedParser> logger,
         IAIHelper? aiHelper = null,
@@ -84,13 +105,15 @@ public partial class AdvancedParser : IParser, IPlugin
         ISelectorFingerprintStore? fingerprintStore = null,
         CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitDiagnostics? selectorDiagnostics = null,
         int minContentLength = 0,
-        CrawlerFramework.CrawlerEntity.Diagnostics.ThinContentDiagnostics? thinContentDiagnostics = null)
+        CrawlerFramework.CrawlerEntity.Diagnostics.ThinContentDiagnostics? thinContentDiagnostics = null,
+        Func<CrawlerEntity.Configuration.SelectorExtractionConfig?>? selectorConfigProvider = null)
     {
         this.extractors = [];
         this.logger = logger;
         this.aiHelper = aiHelper;
         this.metrics = metrics;
         this.selectorConfig = selectorConfig;
+        this.selectorConfigProvider = selectorConfigProvider;
         this.fingerprintStore = fingerprintStore;
         this.selectorDiagnostics = selectorDiagnostics;
         this.minContentLength = minContentLength;
@@ -435,16 +458,120 @@ public partial class AdvancedParser : IParser, IPlugin
         this.AddExtractor("metadata", new MetadataExtractor());
         this.AddExtractor("content", new ContentExtractor());
 
-        // 配置驱动的字段抽取：没配规则就不挂，省一次全量 DOM 遍历
-        if (this.selectorConfig?.Enabled == true && this.selectorConfig.Rules.Count > 0 && this.fingerprintStore != null)
+        // 配置驱动的字段抽取：没配规则就不挂，省一次全量 DOM 遍历。
+        // 有变化源时挂一层可刷新代理：规则改了重建内层提取器，"改完点保存即生效"对这一节也成立
+        var selector = this.selectorConfigProvider != null
+            ? CreateRefreshableSelectorExtractor(this.ResolveSelectorExtractor)
+            : this.CreateSelectorExtractor(this.selectorConfig);
+
+        if (selector != null)
         {
-            this.AddExtractor("selector", new SelectorExtractor(this.selectorConfig, this.fingerprintStore, this.logger, this.selectorDiagnostics));
+            this.AddExtractor("selector", selector);
         }
 
         // 如果AI助手可用，添加AI辅助提取器
         if (this.aiHelper != null)
         {
             this.AddExtractor("ai-assistant", new AIAssistedExtractor(this.aiHelper, this.logger));
+        }
+    }
+
+    /// <summary>
+    /// 按配置造一个选择器提取器；未启用、没有规则或缺指纹存储时返回 null（不挂提取器）.
+    /// </summary>
+    /// <param name="config">字段抽取配置.</param>
+    /// <returns>提取器或 null.</returns>
+    private SelectorExtractor? CreateSelectorExtractor(CrawlerEntity.Configuration.SelectorExtractionConfig? config)
+        => config?.Enabled == true && config.Rules.Count > 0 && this.fingerprintStore != null
+            ? new SelectorExtractor(config, this.fingerprintStore, this.logger, this.selectorDiagnostics)
+            : null;
+
+    /// <summary>
+    /// 取当前该用的选择器提取器，规则换过就重建一次.
+    /// </summary>
+    /// <returns>提取器；不该挂时为 null.</returns>
+    /// <remarks>
+    /// 靠配置快照的引用比较判断"换过没有"：提供者在每次变更时造新对象，
+    /// 所以这里不用逐条比规则，也不用每页扫一遍配置。
+    /// </remarks>
+    private IContentExtractor? ResolveSelectorExtractor()
+    {
+        var provider = this.selectorConfigProvider;
+        if (provider == null)
+        {
+            return this.selectorExtractor;
+        }
+
+        var latest = provider();
+        if (ReferenceEquals(latest, this.selectorSnapshotConfig))
+        {
+            return this.selectorExtractor;
+        }
+
+        lock (this.selectorGate)
+        {
+            // 并发解析时多个线程同时发现变化，只让第一个重建，其余直接复用
+            if (ReferenceEquals(latest, this.selectorSnapshotConfig))
+            {
+                return this.selectorExtractor;
+            }
+
+            var rebuilt = this.CreateSelectorExtractor(latest);
+            this.selectorExtractor = rebuilt;
+            this.selectorSnapshotConfig = latest;
+
+            if (rebuilt == null && latest?.Enabled == true && latest.Rules.Count > 0)
+            {
+                // 规则配好了却抽不出来，最常见的原因就是指纹存储没注册——一句话点明，别让人猜
+                this.logger.LogWarning(
+                    "Field selector rules are enabled ({Count} rule(s)) but no fingerprint store is registered; extraction stays off",
+                    latest.Rules.Count);
+            }
+            else if (rebuilt != null)
+            {
+                this.logger.LogInformation(
+                    "Field selector rules applied without restart: {Count} rule(s)",
+                    latest!.Rules.Count);
+            }
+
+            return rebuilt;
+        }
+    }
+
+    /// <summary>
+    /// 造一个"可刷新的选择器提取器"代理.
+    /// </summary>
+    /// <param name="resolve">返回当前该用的内层提取器.</param>
+    /// <returns>代理实例.</returns>
+    private static IContentExtractor CreateRefreshableSelectorExtractor(Func<IContentExtractor?> resolve) =>
+        new RefreshableSelectorExtractor(resolve);
+
+    /// <summary>
+    /// 可刷新的选择器提取器代理.
+    /// </summary>
+    /// <remarks>
+    /// 不把 <see cref="SelectorExtractor"/> 从 <c>extractors</c> 字典里挪出来的原因是顺序：
+    /// 字典按插入序遍历，selector 要站在 content 之后、ai-assistant 之前。
+    /// 用一层代理就把"热更新"关在构造期，解析主流程一行都不用动。
+    /// </remarks>
+    private sealed class RefreshableSelectorExtractor : IContentExtractor
+    {
+        private readonly Func<IContentExtractor?> resolve;
+
+        public RefreshableSelectorExtractor(Func<IContentExtractor?> resolve) => this.resolve = resolve;
+
+        public string Name => "selector";
+
+        public Task InitializeAsync() => Task.CompletedTask;
+
+        public Task ShutdownAsync() => Task.CompletedTask;
+
+        public async Task<ExtractionResult> ExtractAsync(HtmlDocument htmlDocument, DownloadResult downloadResult)
+        {
+            var inner = this.resolve();
+            return inner == null
+                ? new ExtractionResult()
+                : await inner.ExtractAsync(htmlDocument, downloadResult).ConfigureAwait(false);
         }
     }
 

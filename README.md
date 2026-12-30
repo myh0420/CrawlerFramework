@@ -1706,7 +1706,41 @@ CSS 选择器早在 `SelectorExtractor` 里支持了，但配置页一直没有�
 
 单测新增 15 例（`ParsingRuleValidatorTests` 10、`ParsingSectionGuardTests` 7，其中 2 例合并计数），全量 1168 通过。
 
-> **边界**：① **这一节的规则保存后要重启服务才生效**——`IParser` 是单例，解析器在首次解析时把规则绑成快照（`CrawlerServiceCollectionExtensions` 里 `ReadSelectorExtraction` 只调一次），运行期保存只改文件不动解析器；页面已用黄色提示条写明，热生效列入下一项。② 页面只做 `enabled` 与 `rules`，`adaptive` / `minScore` / `validateRescuedText` / `fingerprintPath` / `maxFingerprints` 仍只能手改文件（保存时原样带回，不会被抹）。③ 七节 POST 现在会**多带**一个 `parsingPinned: true` 字段，老脚本若严格校验响应键需要知道这一点。④ CSS 不支持 `:has()` / `:contains()` / `:nth-of-type(an+b)`，保存时 400 并指到具体哪条。
+> **边界**：① **这一节的规则保存后要重启服务才生效**——`IParser` 是单例，解析器在首次解析时把规则绑成快照（`CrawlerServiceCollectionExtensions` 里 `ReadSelectorExtraction` 只调一次），运行期保存只改文件不动解析器；页面已用黄色提示条写明。（此条已在 [7.10.6](#7106-字段抽取规则热生效：保存即用不重启) 修掉）② 页面只做 `enabled` 与 `rules`，`adaptive` / `minScore` / `validateRescuedText` / `fingerprintPath` / `maxFingerprints` 仍只能手改文件（保存时原样带回，不会被抹）。③ 七节 POST 现在会**多带**一个 `parsingPinned: true` 字段，老脚本若严格校验响应键需要知道这一点。④ CSS 不支持 `:has()` / `:contains()` / `:nth-of-type(an+b)`，保存时 400 并指到具体哪条。
+
+### 7.10.6 字段抽取规则热生效：保存即用，不重启
+
+7.10.5 交付后在真机实测里撞出一个缺口，不是文档写错，是行为真的差一截：在页面上加一条 `author` / `.author-name`、点保存、点开始，这一轮抓取结果里**没有** `author`；把服务重启再抓，`author` 才出现。页面当时挂了一句「保存后要重启才生效」把这事写明了，但"改完点保存即生效"是这个配置页对其它七节的承诺，这一节成了唯一的例外。
+
+根因很具体：`IParser` 是单例，`AdvancedParser.InitializeDefaultExtractors` 在首次解析时用 `ReadSelectorExtraction(configuration)` 读一次规则，把 `SelectorExtractor` 建好塞进 `extractors` 字典，之后再不回头看配置。`/api/config` 的保存路径只写文件、发事件，没人重建解析器。
+
+**改动**
+
+| 位置 | 改动 |
+| --- | --- |
+| `CrawlerCore/Configuration/SelectorExtractionConfigProvider.cs` | 新增：单例配置代理。启动读一次，之后 `Current` 返回 `volatile` 快照；订阅 `IConfigService.ConfigChanged`（事件自带 `NewConfig`，不依赖文件监听时序）与 `IConfiguration.GetReloadToken()`（兜住手改 `appsettings.json`） |
+| `CrawlerParser/AdvancedParser.cs` | selector 分支改挂 `RefreshableSelectorExtractor`（每次 `ExtractAsync` 前 resolve，双检锁重建真正的 `SelectorExtractor`）；新增可选构造参数 `selectorConfigProvider`（放在最后，不破坏既有调用） |
+| `CrawlerServiceDependencyInjection/…/CrawlerServiceCollectionExtensions.cs` | 注册 provider 单例；`IParser` 工厂改为从 provider 取配置，并**无条件**建 `FileSelectorFingerprintStore`（构造不碰盘，文件只在首次读写时出现）；删掉已无调用者的 `ReadSelectorExtraction` |
+
+**两个刻意的设计选择**
+
+- **不把 selector 从 `extractors` 字典里挪出来**：字典的插入顺序就是抽取顺序（`content` → `selector` → `ai-assistant`），把它拆成独立字段会改顺序、动到解析主流程。所以改成"字典里放一个会自我更新的代理"，`ParseAsync` 一行未改。
+- **变更时 `Clone` 出新对象，靠引用比较判变化**：`Clone` 保证旧快照不会被原地改写（正在跑的解析可能还拿着它）；内容等价时不换引用，避免每页重建。`IsEquivalent` 逐条比对 `enabled` / 各标量 / 每条规则的 `name`、`css`、`xpath`、`attribute`、`multiple`。
+
+**同进程实测**（假站 `:8150` 返回 `<h1 class="title">` / `.author-name`；全程只有一个 `CrawlerMonitor` 进程，pid 未变）
+
+| 轮次 | 动作 | `Content.ExtractedData` |
+| --- | --- | --- |
+| 1 | 启动配置里只有 `title` / `h1.title` → 点开始 | `title=Hello Rule`、`title__match=exact`；**无 `author` 键** |
+| 2 | **不重启**，POST `/api/config` 追加 `author` / `.author-name`（与页面保存同一条路径）→ 点开始 | `title=Hello Rule`、`author=A Author`，两条 `__match` 均 `exact` |
+| 3 | **不重启**，POST 把 `rules` 清成 `[]` → 点开始 | `ExtractedData` 里 `title`、`author` 都没有了，只剩基础字段（`Title` / `BodyText` / `H1Headings` …） |
+| 4 | 又加另一条路径：**直接手改 `bin\appsettings.json`** 只留 `author`，等 8 秒 → 点开始 | `author=A Author`（`__match=exact`）。靠 `GetReloadToken()` 这条源生效，同样不用重启 |
+
+第 2 轮的那份内容文件（`20:14:02`）与第 1 轮（`20:13:56`）同一个文件名、同一个进程写出来，差别只有多了一条 `author`。
+
+单测新增 9 例（`SelectorExtractionConfigProviderTests` 6：完整字段读取、缺节点返回 `null`、只填 CSS 保留、`ConfigChanged` 换引用、同内容不换引用、`Clone` 独立；`AdvancedParserSelectorRefreshTests` 3：加规则下一轮就抽到、清空后停止抽取、配置不变时连续 3 次稳定），全量 1153 → **1177 通过**。
+
+> **边界**：① 变更在**下一次解析**生效——正在跑的那一轮不会中途换规则（抓取中途保存，本条已入队/在途的页面仍按旧规则）。② `Current` 是只读快照，按约定不许拿到后原地改字段（改了不会触发变更，也不会被 `IsEquivalent` 发现）；要改就整体换一个实例。③ `adaptive` / `minScore` / `validateRescuedText` / `fingerprintPath` / `maxFingerprints` 仍只能手改文件，它们的变化同样会在下一次解析生效（`Clone` 时一并带走）。④ 页面黄色提示条已改成「保存后立即生效，不用重启」。
 
 ### 7.11 条件请求：304 让"没变"不再重下载
 
