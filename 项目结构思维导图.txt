@@ -1460,3 +1460,19 @@ CrawlerMonitor
 11. 测试：ParsingRuleValidatorTests 加 8 例（minScore 三档越界、maxFingerprints=0、三种越界路径、合法组合含空路径），1180 → 1188 通过；页面端到端另测。
 12. 同批验证未验证项时发现的问题（未修，下一项）：双入口同时开（桌面壳+网页）会互相覆盖配置。① 5199 存 title,author,idx 后 5200 的 /api/config 仍显示 title；② 5200 再存 title 把 5199 的 author,idx 从文件抹掉；③ 但 5200 的实际抓取已用上文件里的 title,author（ExtractedData 里有 author）。即解析器跟文件走、/api/config 跟进程内存走、保存又是用内存覆盖整个文件。
 13. 同批压测（control/start 与保存同时发生，10 轮、保存延迟 50–2000ms）：翻转次数全部 ≤1，无"保存 300ms 后仍用旧版本"的页，无丢 title 的页；20 次保存对应 20 条 reloaded，空值归一修复在大批量下也成立。
+
+【第110项】双入口同时开：配置版本号 + 拒绝过期保存（2026-12-30，未发版）
+1. 起因：第109项验证"多进程写同一份 appsettings.json"时实测到真丢数据——A 存 title,author,idx 后 B 的 /api/config 仍显示 title；B 再存 title 就把 A 的 author,idx 从文件抹掉；而 B 的实际抓取却已用上 author。
+2. 根因：三个源指向三处——界面读进程内存、解析器读 IConfiguration（跟文件走）、保存又拿内存里的整份去覆盖文件。谁最后写，谁那份旧快照就赢。
+3. 版本号：ConfigFileRevision.Compute 按文件内容算 SHA256 前 8 字节（16 位十六进制）。不用 mtime（先写 .tmp 再改名，同一秒两次保存会撞）、不用长度（只改一个数字长度不变）。
+4. 读文件用 FileShare.ReadWrite：别的进程正在改名时不该拒绝读；改名是原子的，读到的永远是完整的一份。文件不存在/读不到返回 missing。
+5. IConfigService 加默认接口方法 SyncWithDiskAsync（默认返回 missing，不做事）——Consul 实现没有本地文件，明说拿不到版本号，不编假版本号让冲突检测失效。
+6. JsonConfigService：lastFileRevision 字段记录"我见到的最后一份"；LoadConfigAsync 与 SaveConfigAsync 的 finally 里更新（写失败也更新，记的是磁盘真实的那一份）；SyncWithDiskAsync 相同则早退，不同则走与启动同一条加载路径重载并触发 ConfigChanged，让解析器也跟着换。
+7. GET /api/config 先 Sync 再返回，响应头 X-Config-Revision；POST 读请求头同名头，与磁盘当前版本不一致 → 409（两句文案点名两个版本号 + "本次没有写入任何内容"），一致才继续校验与保存；成功后回新版本号，页面刷新基线，连点两次不会被自己判冲突。
+8. 版本号走头不走 body：body 必须保持"就是配置本身"，否则前端拿到的原文不能原样当底板回传（collectFormData 靠 loadedConfig 深拷贝）。
+9. 为什么不加文件锁/单实例：会把"两个入口同时开"变成"第二个入口报错"，而双入口是第95项特意做的能力。语义是"你可以开两个，但别静默覆盖别人刚存的"。
+10. 为什么不把 GET 改成每次直接读文件：那会绕过解密与校验，EncryptedProxyUrls 原样外泄、非法配置也显示。Sync 走的是启动同一条加载路径。
+11. 实测（5199/5200 共用一份文件）：两入口初始版本一致；A 存 0.61 → 200 新版本；B 拿旧版本存 0.62 → 409 且文件仍 0.61；B GET 后看到 0.61 与新版；B 用新版本再存 → 200；A GET 看到 0.62；不带版本头的 POST 仍 200；同页连点 4 次全 200 版本逐次前进；手改文件后保存 409 且文件没被覆盖；重载后保存 200。
+12. 界面配套：失败提示从 float-end 里的 badge 改成按钮下方整宽 alert-danger 块——409 两句文案塞进 badge 会撑出容器、贴到页面边缘（第一版截图如此）。绿 badge「已保存」仍留在按钮行右侧。
+13. 测试：新增 ConfigRevisionAndSyncTests 5 例（不存在→missing、内容同/异、被别进程改→重载+通知、没改→不重载不通知、自己写完→不被自己判冲突），1188 → 1193 通过；反向验证做过（去掉"版本相同就早退"，后两条立刻失败）。
+14. 边界：不带版本头的写入不设防（脚本/curl/旧页面仍可互覆盖）；升级前已在跑的进程回不出这个头，页面自动退化成不设防，重启两进程即可；Consul 模式返回 missing，冲突检测不生效；每次 GET 算一次哈希（几十 KB，可忽略）；浏览器同进程两标签页，先开的那页保存会 409（期望行为）。

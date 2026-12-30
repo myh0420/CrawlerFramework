@@ -339,9 +339,11 @@
         
         <div class="float-end">
             <span id="saveStatus" class="badge bg-success" style="display: none;">已保存</span>
-            <span id="errorStatus" class="badge bg-danger" style="display: none;">错误</span>
         </div>
     </div>
+
+    <!-- 失败提示放成独立一块：409 冲突的文案有两句，塞进 float-end 的 badge 里会撑出容器、贴到页面边缘 -->
+    <div id="errorStatus" class="alert alert-danger mt-3 py-2" style="display: none;"></div>
 
     <!-- 验证结果 -->
     <div id="validationResult" class="mt-3" style="display: none;">
@@ -361,12 +363,17 @@
         // 这样页面没做的节（Parsing / Headless / AI / Session）不会因为"保存"被抹成默认值。
         let loadedConfig = null;
 
+        // 读到的那份配置的版本号（响应头 X-Config-Revision）。保存时原样带回，
+        // 服务端据此判断"这中间有没有别的入口存过"——有就拒掉，别拿旧快照整份覆盖。
+        let loadedRevision = null;
+
         // 加载配置
         async function loadConfig() {
             try {
                 const response = await fetch('/api/config');
                 const config = await response.json();
                 loadedConfig = config;
+                loadedRevision = response.headers.get('X-Config-Revision') || loadedRevision;
                 populateForms(config);
             } catch (error) {
                 console.error('Failed to load config:', error);
@@ -493,18 +500,31 @@
         // 保存配置
         async function saveConfig() {
             const config = collectFormData();
-            
+
             try {
+                const headers = { 'Content-Type': 'application/json' };
+                if (loadedRevision) {
+                    headers['X-Config-Revision'] = loadedRevision;
+                }
+
                 const response = await fetch('/api/config', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: headers,
                     body: JSON.stringify(config)
                 });
 
                 const result = await response.json();
-                
+
                 if (result.success) {
+                    // 保存成功后服务端会给新版本号：不更新的话，
+                    // 这一次刚写下的内容会让"下一次保存"被自己判成冲突
+                    loadedRevision = response.headers.get('X-Config-Revision') || loadedRevision;
                     showSuccess('配置已保存');
+                } else if (result.conflict) {
+                    // 409：别的入口（桌面壳/网页/另一个标签页）已经存过，或有人手改了文件。
+                    // 这里不能自动 loadConfig()——那会把用户刚填的东西抹掉，只能提示他自己决定
+                    showError('未保存：配置已被另一个入口修改（你看到的是 ' + result.submittedRevision +
+                        '，现在是 ' + result.currentRevision + '）。点「从文件重新载入」拿到最新值后再改一次。');
                 } else {
                     // 400 时后端回的是 errors[]（没有 error 字段），只读 result.error 会永远显示 Unknown
                     const detail = (result.errors && result.errors[0]) || result.error || '未知错误';
@@ -696,7 +716,9 @@
         function showError(message) {
             const status = document.getElementById('errorStatus');
             status.textContent = message;
-            status.style.display = 'inline';
+
+            // block 而不是 inline：这一块是整宽度的 alert，inline 会让长文案撑出容器
+            status.style.display = 'block';
             document.getElementById('saveStatus').style.display = 'none';
         }
 

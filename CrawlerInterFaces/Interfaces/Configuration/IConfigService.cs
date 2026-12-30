@@ -43,5 +43,15 @@ namespace  CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration
         /// </summary>
         /// <returns>当前应用爬虫配置实例.</returns>
         AppCrawlerConfig GetCurrentConfig();
+
+        /// <summary>
+        /// 与"配置的权威来源"对齐一次：文件配置服务会在文件被改动时重新加载，其它实现直接返回当前版本号.
+        /// </summary>
+        /// <returns>对齐之后的配置版本号（用于判断别人有没有在你之后改过）.</returns>
+        /// <remarks>
+        /// 默认实现返回 <see cref="ConfigFileRevision.Missing"/> 且不做事：Consul 之类的实现没有本地文件，
+        /// 拿不到"别人改过"这个信号，宁可明说拿不到（版本号 missing），也不要编一个假版本号让冲突检测失效。
+        /// </remarks>
+        Task<string> SyncWithDiskAsync() => Task.FromResult(ConfigFileRevision.Missing);
     }
 }

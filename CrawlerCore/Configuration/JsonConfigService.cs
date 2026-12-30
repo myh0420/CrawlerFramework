@@ -93,6 +93,15 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
         private FileSystemWatcher? configWatcher;
 
         /// <summary>
+        /// 本进程最后一次"读到/写到"磁盘时那份文件的版本号.
+        /// </summary>
+        /// <remarks>
+        /// 用来区分"文件被我自己改的"和"文件被别的入口改的"：前者不需要重载，
+        /// 后者必须先重载再让人继续改，否则他提交的是基于旧快照的整份配置，会把对方的改动抹掉。
+        /// </remarks>
+        private string lastFileRevision;
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="JsonConfigService"/> class.
         /// 初始化 <see cref="JsonConfigService"/> 类的新实例.
         /// </summary>
@@ -118,6 +127,10 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
             // 启动时已经同步读过一份配置的，别让它白读：ConfigServiceFactory 之前建新实例时
             // 把加载结果丢了，GetCurrentConfig() 于是整进程返回默认值（/api/config 全是默认值）
             this.currentConfig = initialConfig ?? new AppCrawlerConfig();
+
+            // 构造时先记一下文件现有版本：宿主传来的 initialConfig 就是从这份文件读的，
+            // 不记的话第一次 SyncWithDiskAsync 会以为"文件被改了"、白重载一次
+            this.lastFileRevision = ConfigFileRevision.Compute(Path.GetFullPath(this.defaultConfigPath));
         }
 
         /// <summary>
@@ -197,6 +210,12 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
                 this.currentConfig = CreateDefaultConfig();
                 return this.currentConfig;
             }
+            finally
+            {
+                // 无论这次读成功还是退回默认，都把"我看到的那一份"记成磁盘现状：
+                // 不记的话下一次 SyncWithDiskAsync 会重复读同一个文件
+                this.lastFileRevision = ConfigFileRevision.Compute(Path.GetFullPath(path));
+            }
         }
 
         /// <summary>
@@ -248,6 +267,55 @@ namespace  CrawlerFramework.CrawlerCore.Configuration
                 this.logger.LogError(ex, "Failed to save config to {Path}", path);
                 throw;
             }
+            finally
+            {
+                // 写成功：文件现在就是这份配置，记下版本，别让自己下一次保存被自己判成冲突。
+                // 写失败：记的是磁盘上真实的那一份，下一次 SyncWithDiskAsync 会照实重载
+                this.lastFileRevision = ConfigFileRevision.Compute(Path.GetFullPath(path));
+            }
+        }
+
+        /// <summary>
+        /// 与磁盘对齐：文件被别的入口改过就重新加载，返回对齐后的版本号.
+        /// </summary>
+        /// <returns>对齐之后磁盘上那份配置的版本号.</returns>
+        /// <remarks>
+        /// <para>这是"双入口同时开着"这个场景的补丁。此前三个源对不上：配置页 <c>GET /api/config</c>
+        /// 读进程内存、解析器读 <c>IConfiguration</c>（跟着文件走）、保存又是拿内存里的整份去覆盖文件。
+        /// 于是 A 存完 <c>author</c> 后，B 的界面还显示旧的，B 一保存就把 <c>author</c> 抹掉了。</para>
+        /// <para>现在 GET 前先过一次 <c>SyncWithDiskAsync</c>：界面永远跟着文件；文件被改过就先重载，
+        /// 再让调用方拿版本号去和提交值比对，对不上就拒绝这次保存（而不是静默覆盖）。</para>
+        /// <para>重载会触发 <see cref="ConfigChanged"/>：别的入口改的配置对解析器也要立刻生效，
+        /// 不能让"界面看到了新值、抓取还用着旧值"。</para>
+        /// </remarks>
+        public async Task<string> SyncWithDiskAsync()
+        {
+            var path = Path.GetFullPath(this.defaultConfigPath);
+            var current = ConfigFileRevision.Compute(path);
+
+            if (string.Equals(current, this.lastFileRevision, StringComparison.Ordinal))
+            {
+                return current;
+            }
+
+            var oldConfig = this.currentConfig;
+            await this.LoadConfigAsync(this.defaultConfigPath).ConfigureAwait(false);
+
+            // LoadConfigAsync 的 finally 已经把 lastFileRevision 设成它读到的那个版本，
+            // 但两次计算之间文件可能又被写了一次，所以这里以"重载之后"的现状为准
+            this.lastFileRevision = current;
+
+            this.logger.LogInformation(
+                "配置在磁盘上被改动，已重新加载（版本 {Revision}）：可能是另一个入口保存的，也可能是手改的文件",
+                current);
+
+            this.ConfigChanged?.Invoke(this, new ConfigChangedEventArgs
+            {
+                OldConfig = oldConfig,
+                NewConfig = this.currentConfig,
+            });
+
+            return current;
         }
 
         /// <summary>

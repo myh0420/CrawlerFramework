@@ -28,6 +28,15 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
     public class ConfigController : Controller
     {
         /// <summary>
+        /// 配置版本号的请求/响应头名.
+        /// </summary>
+        /// <remarks>
+        /// GET 用它回传"这份配置是哪一版"，POST 用它带回"我改的是哪一版"。
+        /// 用头而不是 body 字段：body 必须保持"就是配置本身"，否则前端拿到的原文不能原样当底板回传。
+        /// </remarks>
+        private const string ConfigRevisionHeader = "X-Config-Revision";
+
+        /// <summary>
         /// 配置服务.
         /// </summary>
         private readonly IConfigService configService;
@@ -74,11 +83,20 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
         /// 获取当前配置.
         /// </summary>
         /// <returns>当前配置.</returns>
+        /// <remarks>
+        /// <para>先与磁盘对齐再返回：两个入口（桌面壳 + 网页）各跑一个进程，A 保存后 B 的界面如果还显示旧值，
+        /// B 一改一存就会把 A 的改动整份抹掉。对齐之后界面永远等于文件里的那一份。</para>
+        /// <para>版本号走响应头 <c>X-Config-Revision</c> 而不是塞进 body：body 就是配置本体，
+        /// 加个字段会让"body 能否直接反序列化成 AppCrawlerConfig"这条约定失效（页面还把 body 原样当底板）。</para>
+        /// </remarks>
         [HttpGet]
         [Route("/api/config")]
-        public IActionResult GetConfig()
+        public async Task<IActionResult> GetConfig()
         {
+            var revision = await this.configService.SyncWithDiskAsync().ConfigureAwait(false);
             var config = this.configService.GetCurrentConfig();
+
+            this.Response.Headers[ConfigRevisionHeader] = revision;
             return this.Ok(config);
         }
 
@@ -127,8 +145,32 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
                 });
             }
 
-            var parsingPinned = ParsingSectionGuard.PinParsingSection(root, this.configService.GetCurrentConfig());
+            // 并发保存保护。页面每次 GET 都会拿到当时的版本号，保存时原样带回来；
+            // 如果文件已经不是那一版（另一个入口存过，或有人手改了文件），这次提交的整份配置
+            // 是基于旧快照的——直接写就是把别人的改动静默抹掉。宁可拒掉让人刷新，也不要"存成功了但丢了东西"。
+            // 注意顺序：SyncWithDiskAsync 会先重载，所以下面 PinParsingSection 补的是最新值，
+            // 现在的内存值而不是打开页面那一刻的值。
+            var currentRevision = await this.configService.SyncWithDiskAsync().ConfigureAwait(false);
+            var submittedRevision = this.Request.Headers[ConfigRevisionHeader].ToString();
+            if (!string.IsNullOrEmpty(submittedRevision)
+                && !string.Equals(submittedRevision, currentRevision, StringComparison.Ordinal))
+            {
+                return this.Conflict(new
+                {
+                    success = false,
+                    conflict = true,
+                    errors = new[]
+                    {
+                        $"配置已被另一个入口修改：你打开页面时是 {submittedRevision}，磁盘上现在是 {currentRevision}。",
+                        "本次没有写入任何内容。请点「重新读取」或刷新页面后再改一次——"
+                        + "现在直接保存会用旧值覆盖对方刚存的东西。",
+                    },
+                    submittedRevision,
+                    currentRevision,
+                });
+            }
 
+            var parsingPinned = ParsingSectionGuard.PinParsingSection(root, this.configService.GetCurrentConfig());
             AppCrawlerConfig? config;
             try
             {
@@ -204,6 +246,12 @@ namespace CrawlerFramework.CrawlerMonitor.Controllers
             try
             {
                 await this.configService.SaveConfigAsync(config);
+
+                // 回传新版本号：页面下一次保存要带着它，否则会被自己刚写的那一版判成冲突。
+                // SaveConfigAsync 写完已经把"我见到的版本"更新成文件现状，所以这里不会白重载一次
+                this.Response.Headers[ConfigRevisionHeader] =
+                    await this.configService.SyncWithDiskAsync().ConfigureAwait(false);
+
                 return this.Ok(new
                 {
                     success = true,
