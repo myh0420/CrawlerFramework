@@ -1315,3 +1315,14 @@ CrawlerMonitor
 - 实测: 本机静态站 6 页 + 规则 title(h1.title)/price(.price)，关自适应 → price 连续 6 页未命中，alerts=1、横幅显示「127.0.0.1 的字段「price」连续 6 页没取到…」，点清空后 attempts=0、横幅消失；自适应开着时同页 price 被指纹救到 label 节点（hitRate=1、不告警），说明误伤风险来自自适应本身而不是告警
 - 单测: 1037 → 1074（CssSelectorTranslatorTests 18 例、SelectorExtractor CSS 4 例、SelectorHitDiagnostics 告警 7 例）
 - 边界: 标签名按小写匹配；:not 只接受单层简单选择器；阈值 5 是常量未做成配置；告警与统计均为内存态，重启归零
+【第99项】自愈可信度校验：结构像、内容不像的自愈命中也算没取到（2026-12-30，未发版）
+- 起因: 第98项实测发现 adaptive=true 时 .price 失效后被指纹救到同层 <div class="label">价格区…</div>，命中率 100% 但取到的不是价格——数据错得无声无息，比 miss 更危险
+- ElementFingerprintMatcher.IsTextPlausible(): 只比三件粗粒度事实（候选有无文本；历史样本含数字而候选没有；文本长度比值超出 4 倍/0.25 倍），复用既有 TextPrefix（120 字符）不迁移指纹文件
+- SelectorExtractionConfig.ValidateRescuedText（默认 true）+ DI 读取（漏写=开启）：字段形态本就大幅变化时才关
+- SelectorExtractor.RelocateAsync 改为三值元组 (Nodes, Mode, Reason)；lastGood / adaptive 两条路径都过 IsRescuePlausible，不可信返回 suspect + 原因
+- ExtractAsync: suspect 分支不写 result.Data[rule.Name]、打 warning、continue（按未命中处理）
+- 统计: SelectorHitKind.Suspect=5、SelectorRuleHitStat.Suspects、快照 Suspects 汇总；suspect 不计入命中率但累加 ConsecutiveMisses（因此照旧触发第98项的改版告警）；errors 仍是不清零也不累加
+- 接线: MonitorController payload 增 suspects 字段；Hint 优先级改为「有告警 > 有 suspect > 自愈率偏高 > 正常」
+- 单测: 1074 → 1083（ElementFingerprintMatcherTests 5 例 + SelectorExtractor suspect 3 例）
+- 实测: 本机静态站 8 页（首屏有 .price，其余只剩 .label），串行抓取 → price attempts=8、exact=0、suspects=8、consecutiveMisses=8、hitRate=0，structureAlertCount=1，首页横幅照常弹出「连续 8 页没取到」；同一批数据里 suspect 页的 extractedData 只有 price__match=suspect、没有 price 字段
+- 边界: 只做粗筛不做语义匹配（救到另一个同样带数字且长度相近的价格仍会放过）；老指纹无 TextPrefix 时一律放行；日志只记长度与数字个数，不记页面文本；关掉校验即回到旧行为

@@ -118,6 +118,7 @@ public sealed class SelectorHitDiagnostics
         var adaptive = ordered.Sum(stat => stat.Adaptive);
         var misses = ordered.Sum(stat => stat.Misses);
         var errors = ordered.Sum(stat => stat.Errors);
+        var suspects = ordered.Sum(stat => stat.Suspects);
 
         var alerts = BuildAlerts(ordered);
 
@@ -129,6 +130,7 @@ public sealed class SelectorHitDiagnostics
             Adaptive = adaptive,
             Misses = misses,
             Errors = errors,
+            Suspects = suspects,
             // 分母为 0 时给 0 而不是 NaN：接口上出现 NaN 会让前端图表整块空白
             HitRate = Ratio(exact + lastGood + adaptive, attempts),
             ExactRate = Ratio(exact, attempts),
@@ -196,6 +198,7 @@ public sealed class SelectorHitDiagnostics
         private int adaptive;
         private int misses;
         private int errors;
+        private int suspects;
         private int consecutiveMisses;
 
         public Entry(string host, string rule)
@@ -234,6 +237,15 @@ public sealed class SelectorHitDiagnostics
                     // 否则一条写错的 CSS 会被算成站点改版，真改版时又会被异常打断计数
                     Interlocked.Increment(ref this.errors);
                     break;
+                case SelectorHitKind.Suspect:
+                    // 结构相似但文本形态不符：既不算命中（不进命中率），也照"没取到"处理
+                    Interlocked.Increment(ref this.suspects);
+                    Interlocked.Increment(ref this.consecutiveMisses);
+                    break;
+                case SelectorHitKind.Miss:
+                    Interlocked.Increment(ref this.misses);
+                    Interlocked.Increment(ref this.consecutiveMisses);
+                    break;
                 default:
                     Interlocked.Increment(ref this.misses);
                     Interlocked.Increment(ref this.consecutiveMisses);
@@ -257,6 +269,7 @@ public sealed class SelectorHitDiagnostics
             var adaptive = Volatile.Read(ref this.adaptive);
             var misses = Volatile.Read(ref this.misses);
             var errors = Volatile.Read(ref this.errors);
+            var suspects = Volatile.Read(ref this.suspects);
             var consecutive = Volatile.Read(ref this.consecutiveMisses);
 
             return new SelectorRuleHitStat
@@ -269,6 +282,7 @@ public sealed class SelectorHitDiagnostics
                 Adaptive = adaptive,
                 Misses = misses,
                 Errors = errors,
+                Suspects = suspects,
                 ConsecutiveMisses = consecutive,
                 HitRate = Ratio(exact + lastGood + adaptive, total),
                 AdaptiveRescueRate = Ratio(lastGood + adaptive, total),
@@ -308,6 +322,11 @@ public enum SelectorHitKind
     /// 抽取过程抛异常（单条规则失败，不影响其他字段）。
     /// </summary>
     Error = 4,
+
+    /// <summary>
+    /// 自愈命中但文本形态不符：结构像、内容不像，按未命中处理。
+    /// </summary>
+    Suspect = 5,
 }
 
 /// <summary>
@@ -344,6 +363,11 @@ public sealed class SelectorHitSnapshot
     /// Gets or sets 抽取抛异常的次数.
     /// </summary>
     public int Errors { get; set; }
+
+    /// <summary>
+    /// Gets or sets 自愈命中但文本形态不符、按未命中处理的次数.
+    /// </summary>
+    public int Suspects { get; set; }
 
     /// <summary>
     /// Gets or sets 总命中率（直接 + 历史路径 + 自适应）/ 尝试次数.
@@ -435,6 +459,11 @@ public sealed class SelectorRuleHitStat
     /// Gets or sets 未命中次数.
     /// </summary>
     public int Misses { get; set; }
+
+    /// <summary>
+    /// Gets or sets 自愈命中但文本形态不符、已按未命中处理的次数.
+    /// </summary>
+    public int Suspects { get; set; }
 
     /// <summary>
     /// Gets or sets 截止目前的连续未命中次数（命中一次即清零）.

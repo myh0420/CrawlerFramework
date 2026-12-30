@@ -1328,6 +1328,7 @@ public class MonitorController : ControllerBase
             snapshot.Adaptive,
             snapshot.Misses,
             snapshot.Errors,
+            snapshot.Suspects,
             snapshot.HitRate,
             snapshot.ExactRate,
             snapshot.AdaptiveRescueRate,
@@ -1344,7 +1345,9 @@ public class MonitorController : ControllerBase
                 ? "暂无样本。选择器抽取默认关闭：crawlerConfig:Parsing:SelectorExtraction:enabled=true 且有 rules 才会记录"
                 : snapshot.StructureAlertCount > 0
                     ? $"有 {snapshot.StructureAlertCount} 条规则连续 {SelectorHitDiagnostics.StructureAlertMinConsecutiveMisses} 页未命中：站点可能改版，按 structureAlerts 去改选择器"
-                    : snapshot.AdaptiveRescueRate >= 0.3
+                    : snapshot.Suspects > 0
+                        ? $"有 {snapshot.Suspects} 次自愈命中被判为不可信（结构像、内容不像），已按未命中处理：改选择器；字段形态本就变化大时再关 validateRescuedText"
+                        : snapshot.AdaptiveRescueRate >= 0.3
                         ? "自适应救回率偏高：站点结构已经变了，靠指纹在续命，建议按 rules 明细去改 XPath"
                         : "命中率正常：exact 占多数时说明选择器仍然准确",
             Timestamp = DateTime.UtcNow,

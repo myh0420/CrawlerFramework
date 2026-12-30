@@ -30,6 +30,15 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
     public const string MatchSuffix = "__match";
 
     /// <summary>
+    /// 自愈命中但文本形态不符时的命中方式标记.
+    /// </summary>
+    /// <remarks>
+    /// 结构像、内容不像的节点不能当命中：记成 <c>suspect</c> 后
+    /// 一不进命中率、二不产出字段值、三照样累加连续未命中（该触发改版告警）。
+    /// </remarks>
+    public const string SuspectMode = "suspect";
+
+    /// <summary>
     /// 复用历史路径时要求的最低相似度.
     /// </summary>
     /// <remarks>
@@ -167,14 +176,27 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
             {
                 var nodes = SelectNodes(htmlDocument, xpath);
                 var matchMode = nodes.Count > 0 ? "exact" : "miss";
+                var suspectReason = string.Empty;
 
                 if (nodes.Count == 0 && this.config.Adaptive)
                 {
-                    (nodes, matchMode) = await this.RelocateAsync(htmlDocument, host, rule).ConfigureAwait(false);
+                    (nodes, matchMode, suspectReason) = await this.RelocateAsync(htmlDocument, host, rule).ConfigureAwait(false);
                 }
 
                 result.Data[$"{rule.Name}{MatchSuffix}"] = matchMode;
                 this.RecordHit(host, rule.Name, matchMode, url);
+
+                if (matchMode == SuspectMode)
+                {
+                    // 自愈捞到结构相似、内容不像的节点：宁可当没取到，也不产出错数据。
+                    // 这里不写 result.Data[rule.Name]，下游就不会把旁边节点的文本当成价格存下来
+                    this.logger.LogWarning(
+                        "字段 {Rule} 在 {Host} 的自愈命中不可信（{Reason}），按未命中处理",
+                        rule.Name,
+                        host,
+                        suspectReason);
+                    continue;
+                }
 
                 if (nodes.Count == 0)
                 {
@@ -260,7 +282,7 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
         return string.Empty;
     }
 
-    private async Task<(List<HtmlNode> Nodes, string Mode)> RelocateAsync(HtmlDocument document, string host, SelectorFieldRule rule)
+    private async Task<(List<HtmlNode> Nodes, string Mode, string Reason)> RelocateAsync(HtmlDocument document, string host, SelectorFieldRule rule)
     {
         var fingerprint = await this.store.GetAsync(host, rule.Name).ConfigureAwait(false);
 
@@ -273,13 +295,20 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
                 var cachedScore = ElementFingerprintMatcher.Score(fingerprint, cached[0]);
                 if (cachedScore >= Math.Max(this.config.MinScore, PathReuseMinScore))
                 {
-                    this.logger.LogInformation(
-                        "字段 {Rule} 沿用上次定位路径（{Host}，相似度 {Score:F2}）：{XPath}",
-                        rule.Name,
-                        host,
-                        cachedScore,
-                        fingerprint.LastGoodXPath);
-                    return (cached, "lastGood");
+                    // 路径还在、结构也对，但文本完全不像时不能硬认：
+                    // 站点把价格节点删了、同层留了个"价格区"说明文字，路径照样能取到东西
+                    if (this.IsRescuePlausible(fingerprint, cached[0], host, rule, out var cachedReason))
+                    {
+                        this.logger.LogInformation(
+                            "字段 {Rule} 沿用上次定位路径（{Host}，相似度 {Score:F2}）：{XPath}",
+                            rule.Name,
+                            host,
+                            cachedScore,
+                            fingerprint.LastGoodXPath);
+                        return (cached, "lastGood", string.Empty);
+                    }
+
+                    return ([], SuspectMode, cachedReason);
                 }
 
                 // 路径还能取到节点但明显不是同一个元素，交给相似度重找
@@ -292,7 +321,7 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
 
         if (fingerprint == null)
         {
-            return ([], "miss");
+            return ([], "miss", string.Empty);
         }
 
         // 第二优先：结构相似度重找
@@ -316,13 +345,18 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
 
         if (best != null && bestScore >= this.config.MinScore)
         {
-            this.logger.LogInformation(
-                "字段 {Rule} 自适应重定位命中（{Host}，相似度 {Score:F2}）：{XPath}",
-                rule.Name,
-                host,
-                bestScore,
-                best.XPath);
-            return ([best], "adaptive");
+            if (this.IsRescuePlausible(fingerprint, best, host, rule, out var adaptiveReason))
+            {
+                this.logger.LogInformation(
+                    "字段 {Rule} 自适应重定位命中（{Host}，相似度 {Score:F2}）：{XPath}",
+                    rule.Name,
+                    host,
+                    bestScore,
+                    best.XPath);
+                return ([best], "adaptive", string.Empty);
+            }
+
+            return ([], SuspectMode, adaptiveReason);
         }
 
         this.logger.LogWarning(
@@ -331,7 +365,38 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
             host,
             bestScore,
             this.config.MinScore);
-        return ([], "miss");
+        return ([], "miss", string.Empty);
+    }
+
+    /// <summary>
+    /// 自愈命中是否可信：关了校验或历史指纹没有文本时直接放行.
+    /// </summary>
+    /// <param name="fingerprint">历史指纹.</param>
+    /// <param name="node">候选节点.</param>
+    /// <param name="host">域名（日志用）.</param>
+    /// <param name="rule">规则名（日志用）.</param>
+    /// <param name="reason">不可信原因.</param>
+    /// <returns>true 表示可信.</returns>
+    private bool IsRescuePlausible(SelectorFingerprint fingerprint, HtmlNode node, string host, SelectorFieldRule rule, out string reason)
+    {
+        reason = string.Empty;
+        if (!this.config.ValidateRescuedText)
+        {
+            return true;
+        }
+
+        if (ElementFingerprintMatcher.IsTextPlausible(fingerprint, node, out var textReason))
+        {
+            return true;
+        }
+
+        reason = textReason;
+        this.logger.LogDebug(
+            "字段 {Rule} 在 {Host} 的自愈候选文本形态不符：{Reason}",
+            rule.Name,
+            host,
+            textReason);
+        return false;
     }
 
     /// <summary>
@@ -353,6 +418,7 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
             "exact" => CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitKind.Exact,
             "lastGood" => CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitKind.LastGood,
             "adaptive" => CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitKind.Adaptive,
+            SuspectMode => CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitKind.Suspect,
             _ => CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitKind.Miss,
         };
 

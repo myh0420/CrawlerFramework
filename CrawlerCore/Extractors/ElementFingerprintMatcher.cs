@@ -25,6 +25,16 @@ public static class ElementFingerprintMatcher
     private const int AncestorDepth = 4;
 
     /// <summary>
+    /// 自愈命中允许的文本长度放大倍数；超过就认为捞错了节点.
+    /// </summary>
+    private const double MaxTextLengthRatio = 4d;
+
+    /// <summary>
+    /// 自愈命中允许的文本长度缩小倍数.
+    /// </summary>
+    private const double MinTextLengthRatio = 0.25d;
+
+    /// <summary>
     /// 从节点生成指纹.
     /// </summary>
     /// <param name="node">命中的节点.</param>
@@ -109,6 +119,64 @@ public static class ElementFingerprintMatcher
     }
 
     /// <summary>
+    /// 判断"自愈命中"的节点是否可信：结构像、但文本形态完全不像时，多半是捞到了旁边的节点.
+    /// </summary>
+    /// <param name="fingerprint">历史指纹（含上次成功的文本前缀）.</param>
+    /// <param name="node">自愈命中的候选节点.</param>
+    /// <param name="reason">不可信的原因，可信时为空串.</param>
+    /// <returns>true 表示可信.</returns>
+    /// <remarks>
+    /// <para>
+    /// 实测过的坑：规则 <c>.price</c> 在改版后没命中，指纹按结构相似度把旁边的
+    /// <c>&lt;div class="label"&gt;价格区…&lt;/div&gt;</c> 认成了同一个元素，
+    /// 结果是"命中率 100%、取到的却不是价格"，比直接 miss 更危险——数据错得无声无息。
+    /// </para>
+    /// <para>
+    /// 只比三件粗粒度的事，不做内容理解：① 候选是否有文本；② 历史样本里有数字而候选没有；
+    /// ③ 文本长度是不是放大/缩到 4 倍以外。历史指纹没存文本（早期版本）时一律放行，
+    /// 不能让升级把老指纹全部判死。
+    /// </para>
+    /// </remarks>
+    public static bool IsTextPlausible(SelectorFingerprint fingerprint, HtmlNode node, out string reason)
+    {
+        ArgumentNullException.ThrowIfNull(fingerprint);
+        ArgumentNullException.ThrowIfNull(node);
+
+        reason = string.Empty;
+
+        // 保留长度上限 120，历史样本本身是被截断的：比值判断只在同一量级内有效
+        var expected = NormalizeText(fingerprint.TextPrefix, TextPrefixLength);
+        if (expected.Length == 0)
+        {
+            return true;
+        }
+
+        var actual = NormalizeText(node.InnerText, TextPrefixLength);
+        if (actual.Length == 0)
+        {
+            reason = "候选节点没有文本";
+            return false;
+        }
+
+        var expectedDigits = CountDigits(expected);
+        var actualDigits = CountDigits(actual);
+        if (expectedDigits > 0 && actualDigits == 0)
+        {
+            reason = $"历史样本含 {expectedDigits} 个数字，候选一个都没有";
+            return false;
+        }
+
+        var ratio = (double)actual.Length / expected.Length;
+        if (ratio > MaxTextLengthRatio || ratio < MinTextLengthRatio)
+        {
+            reason = $"文本长度从 {expected.Length} 变成 {actual.Length}（{ratio:F1} 倍）";
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// 归一化文本：折叠空白并截断.
     /// </summary>
     /// <param name="text">原始文本.</param>
@@ -142,6 +210,20 @@ public static class ElementFingerprintMatcher
 
         var normalized = builder.ToString().Trim();
         return normalized.Length <= maxLength ? normalized : normalized[..maxLength];
+    }
+
+    private static int CountDigits(string value)
+    {
+        var count = 0;
+        foreach (var ch in value)
+        {
+            if (char.IsDigit(ch))
+            {
+                count++;
+            }
+        }
+
+        return count;
     }
 
     private static List<string> CollectAncestors(HtmlNode node)

@@ -27,6 +27,17 @@ public class SelectorExtractionConfig
     public double MinScore { get; set; } = 0.55;
 
     /// <summary>
+    /// 自愈命中时是否校验文本形态（默认开启）.
+    /// </summary>
+    /// <remarks>
+    /// 结构相似不等于内容相似：<c>.price</c> 改版后可能被指纹认成旁边的
+    /// <c>&lt;div class="label"&gt;价格区…&lt;/div&gt;</c>，取到的文本完全不是价格。
+    /// 开启后这类命中记为 <c>suspect</c>（不进命中率、连续未命中照样累加），
+    /// 宁可当未命中也不产出错数据。字段本身形态会大幅变化（如"库存数量"从个位数变成千位）时再关它。
+    /// </remarks>
+    public bool ValidateRescuedText { get; set; } = true;
+
+    /// <summary>
     /// 指纹文件路径；相对路径按程序目录解析.
     /// </summary>
     public string FingerprintPath { get; set; } = "metadata/selector_fingerprints.json";

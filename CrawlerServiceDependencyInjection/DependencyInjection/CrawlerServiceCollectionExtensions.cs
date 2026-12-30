@@ -741,6 +741,8 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                 Enabled = bool.TryParse(section["Enabled"], out var enabled) && enabled,
                 Adaptive = !bool.TryParse(section["Adaptive"], out var adaptive) || adaptive,
                 MinScore = double.TryParse(section["MinScore"], out var minScore) ? minScore : 0.55,
+                // 默认开启；只有显式写 false 才关（配置漏写不能把"防错数据"的校验关掉）
+                ValidateRescuedText = !bool.TryParse(section["ValidateRescuedText"], out var validateRescued) || validateRescued,
                 FingerprintPath = section["FingerprintPath"] is { Length: > 0 } path ? path : "metadata/selector_fingerprints.json",
                 MaxFingerprints = int.TryParse(section["MaxFingerprints"], out var max) ? max : 5000,
             };

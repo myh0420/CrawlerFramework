@@ -281,6 +281,84 @@ public sealed class SelectorExtractorTests : IDisposable
         Assert.Equal(0, stat.ConsecutiveMisses);
     }
 
+    /// <summary>
+    /// 改版后同层留了个结构很像的"价格区"说明文字：自愈不能把它当价格.
+    /// </summary>
+    /// <remarks>
+    /// 这是实测踩到的真故障：<c>.price</c> 连续 miss 后，lastGood/adaptive 把
+    /// <c>&lt;div class="label"&gt;价格区…&lt;/div&gt;</c> 认成价格节点，命中率 100%、
+    /// 取到的却不是价格。修法是把"结构像、内容不像"判成 suspect，按未命中处理。
+    /// </remarks>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task ExtractAsync_RescuedToWrongNode_ReportsSuspectAndSkipsValue()
+    {
+        var diagnostics = new SelectorHitDiagnostics();
+        var extractor = this.CreateExtractor(Rule("price", "//div[@class='price']"), diagnostics: diagnostics);
+        await extractor.ExtractAsync(
+            Load("<html><body><div class=\"product\"><div class=\"price\">¥99</div></div></body></html>"),
+            Page("https://a.test/p/1"));
+
+        var suspectDiagnostics = new SelectorHitDiagnostics();
+        var reloaded = this.CreateExtractor(Rule("price", "//div[@class='price']"), diagnostics: suspectDiagnostics);
+        var result = await reloaded.ExtractAsync(
+            Load("<html><body><div class=\"product\"><div class=\"label\">价格区（此处省略二十个字的说明文案用于拉长文本）</div></div></body></html>"),
+            Page("https://a.test/p/2"));
+
+        // 宁可没有值，也不能把说明文字当价格存下来
+        Assert.False(result.Data.ContainsKey("price"));
+        Assert.Equal("suspect", result.Data["price__match"]);
+
+        var stat = Assert.Single(suspectDiagnostics.Snapshot().Rules);
+        Assert.Equal(1, stat.Suspects);
+        Assert.Equal(1, stat.ConsecutiveMisses);
+        Assert.Equal(0, stat.Exact + stat.LastGood + stat.Adaptive);
+    }
+
+    /// <summary>
+    /// 真的只是换了 class、文本形态没变时，自愈照旧放行.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task ExtractAsync_RescuedTextStillPlausible_KeepsValue()
+    {
+        var extractor = this.CreateExtractor(Rule("price", "//div[@class='price']"));
+        await extractor.ExtractAsync(
+            Load("<html><body><div class=\"product\"><div class=\"price\">¥99</div></div></body></html>"),
+            Page("https://a.test/p/1"));
+
+        var reloaded = this.CreateExtractor(Rule("price", "//div[@class='price']"));
+        var result = await reloaded.ExtractAsync(
+            Load("<html><body><div class=\"product\"><div class=\"price-v2\">¥128</div></div></body></html>"),
+            Page("https://a.test/p/2"));
+
+        Assert.Equal("¥128", result.Data["price"]);
+        Assert.NotEqual("suspect", result.Data["price__match"]);
+    }
+
+    /// <summary>
+    /// 字段形态本来就会大改（如库存数量）时，可以关掉可信度校验.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task ExtractAsync_ValidateRescuedTextDisabled_AcceptsAnyRescue()
+    {
+        var first = this.CreateExtractor(Rule("price", "//div[@class='price']"));
+        await first.ExtractAsync(
+            Load("<html><body><div class=\"product\"><div class=\"price\">¥99</div></div></body></html>"),
+            Page("https://a.test/p/1"));
+
+        var lenient = this.CreateExtractor(
+            Rule("price", "//div[@class='price']"),
+            validateRescuedText: false);
+        var result = await lenient.ExtractAsync(
+            Load("<html><body><div class=\"product\"><div class=\"label\">价格区（此处省略二十个字的说明文案用于拉长文本）</div></div></body></html>"),
+            Page("https://a.test/p/2"));
+
+        Assert.NotEqual("suspect", result.Data["price__match"]);
+        Assert.True(result.Data.ContainsKey("price"));
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {
@@ -318,13 +396,14 @@ public sealed class SelectorExtractorTests : IDisposable
         StatusCode = 200,
     };
 
-    private SelectorExtractor CreateExtractor(SelectorFieldRule rule, bool adaptive = true, SelectorHitDiagnostics? diagnostics = null)
+    private SelectorExtractor CreateExtractor(SelectorFieldRule rule, bool adaptive = true, SelectorHitDiagnostics? diagnostics = null, bool validateRescuedText = true)
     {
         var config = new SelectorExtractionConfig
         {
             Enabled = true,
             Adaptive = adaptive,
             MinScore = 0.55,
+            ValidateRescuedText = validateRescuedText,
             FingerprintPath = this.fingerprintPath,
             Rules = [rule],
         };
