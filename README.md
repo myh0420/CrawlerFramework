@@ -1706,7 +1706,7 @@ CSS 选择器早在 `SelectorExtractor` 里支持了，但配置页一直没有�
 
 单测新增 15 例（`ParsingRuleValidatorTests` 10、`ParsingSectionGuardTests` 7，其中 2 例合并计数），全量 1168 通过。
 
-> **边界**：① **这一节的规则保存后要重启服务才生效**——`IParser` 是单例，解析器在首次解析时把规则绑成快照（`CrawlerServiceCollectionExtensions` 里 `ReadSelectorExtraction` 只调一次），运行期保存只改文件不动解析器；页面已用黄色提示条写明。（此条已在 [7.10.6](#7106-字段抽取规则热生效：保存即用不重启) 修掉）② 页面只做 `enabled` 与 `rules`，`adaptive` / `minScore` / `validateRescuedText` / `fingerprintPath` / `maxFingerprints` 仍只能手改文件（保存时原样带回，不会被抹）。③ 七节 POST 现在会**多带**一个 `parsingPinned: true` 字段，老脚本若严格校验响应键需要知道这一点。④ CSS 不支持 `:has()` / `:contains()` / `:nth-of-type(an+b)`，保存时 400 并指到具体哪条。
+> **边界**：① **这一节的规则保存后要重启服务才生效**——`IParser` 是单例，解析器在首次解析时把规则绑成快照（`CrawlerServiceCollectionExtensions` 里 `ReadSelectorExtraction` 只调一次），运行期保存只改文件不动解析器；页面已用黄色提示条写明。（此条已在 **7.10.6 字段抽取规则热生效：保存即用，不重启** 修掉）② 页面只做 `enabled` 与 `rules`，`adaptive` / `minScore` / `validateRescuedText` / `fingerprintPath` / `maxFingerprints` 仍只能手改文件（保存时原样带回，不会被抹）。③ 七节 POST 现在会**多带**一个 `parsingPinned: true` 字段，老脚本若严格校验响应键需要知道这一点。④ CSS 不支持 `:has()` / `:contains()` / `:nth-of-type(an+b)`，保存时 400 并指到具体哪条。
 
 ### 7.10.6 字段抽取规则热生效：保存即用，不重启
 
@@ -1738,7 +1738,7 @@ CSS 选择器早在 `SelectorExtractor` 里支持了，但配置页一直没有�
 
 第 2 轮的那份内容文件（`20:14:02`）与第 1 轮（`20:13:56`）同一个文件名、同一个进程写出来，差别只有多了一条 `author`。
 
-单测新增 9 例（`SelectorExtractionConfigProviderTests` 6：完整字段读取、缺节点返回 `null`、只填 CSS 保留、`ConfigChanged` 换引用、同内容不换引用、`Clone` 独立；`AdvancedParserSelectorRefreshTests` 3：加规则下一轮就抽到、清空后停止抽取、配置不变时连续 3 次稳定），全量 1153 → **1177 通过**。
+单测新增 9 例（`SelectorExtractionConfigProviderTests` 6：完整字段读取、缺节点返回 `null`、只填 CSS 保留、`ConfigChanged` 换引用、同内容不换引用、`Clone` 独立；`AdvancedParserSelectorRefreshTests` 3：加规则下一轮就抽到、清空后停止抽取、配置不变时连续 3 次稳定），全量 1168 → **1177 通过**。
 
 > **边界**：① 变更在**下一次解析**生效——正在跑的那一轮不会中途换规则（抓取中途保存，本条已入队/在途的页面仍按旧规则）。② `Current` 是只读快照，按约定不许拿到后原地改字段（改了不会触发变更，也不会被 `IsEquivalent` 发现）；要改就整体换一个实例。③ `adaptive` / `minScore` / `validateRescuedText` / `fingerprintPath` / `maxFingerprints` 仍只能手改文件，它们的变化同样会在下一次解析生效（`Clone` 时一并带走）。④ 页面黄色提示条已改成「保存后立即生效，不用重启」。
 

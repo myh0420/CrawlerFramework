@@ -1427,6 +1427,7 @@ CrawlerMonitor
 7. 刻意不把 selector 从 extractors 字典里挪出来：字典插入顺序就是抽取顺序（content → selector → ai-assistant），拆成独立字段会改顺序、动到 ParseAsync 主流程。现在只把字典里的那一项换成会自我更新的代理，主流程一行未改。
 8. DI：注册 SelectorExtractionConfigProvider 单例工厂（GetRequiredService<IConfiguration> + GetService<ILogger> + GetService<IConfigService>）；IParser 工厂改为从 provider 取配置，且无条件创建 FileSelectorFingerprintStore（构造不碰盘，文件只在首次读写时出现；否则"页面刚打开 enabled 的那一轮"必然抽不到）；删除已无调用者的私有 ReadSelectorExtraction。
 9. 同进程实测（假站 :8150；全程单个 CrawlerMonitor 进程）：① 启动配置只有 title/h1.title → 抓一轮，ExtractedData 有 title、无 author 键；② 不重启，POST /api/config 追加 author/.author-name（与页面保存同一路径）→ 再点开始，title 与 author 都在，两条 __match 均 exact；③ 不重启，POST 把 rules 清成 [] → 再抓，title 与 author 都消失，只剩基础字段；④ 另一条源：直接手改 bin\appsettings.json 只留 author，等 8 秒（GetReloadToken 路径）→ 再抓，author=A Author(__match=exact)。pid 全程未变。
-10. 测试：SelectorExtractionConfigProviderTests 6 例（完整字段读取、缺节点返回 null、只填 CSS 保留、ConfigChanged 换引用、同内容不换引用、Clone 独立；FakeConfigService 需实现 IConfigService 的 ConfigChanged/LoadConfigAsync/GetCurrentConfig/SaveConfigAsync）+ AdvancedParserSelectorRefreshTests 3 例（加规则下一轮就抽到、清空后停止抽取、配置不变时连续 3 次稳定），1153 → 1177 通过。
+10. 测试：SelectorExtractionConfigProviderTests 6 例（完整字段读取、缺节点返回 null、只填 CSS 保留、ConfigChanged 换引用、同内容不换引用、Clone 独立；FakeConfigService 需实现 IConfigService 的 ConfigChanged/LoadConfigAsync/GetCurrentConfig/SaveConfigAsync）+ AdvancedParserSelectorRefreshTests 3 例（加规则下一轮就抽到、清空后停止抽取、配置不变时连续 3 次稳定），1168 → 1177 通过。
 11. 页面口径同步：配置页「字段抽取」标签的黄色提示条由「保存后要重启服务才生效」改为「保存后立即生效，不用重启」（alert-warning → alert-info）；README 7.10.5 边界①同步加"已在 7.10.6 修掉"。
 12. 边界：变更在"下一次解析"生效，正在跑的那一轮不中途换规则（在途页面仍按旧规则）；Current 是只读快照，约定不许拿到后原地改字段（改了不触发变更也逃过 IsEquivalent），要换就整体换实例；adaptive/minScore/validateRescuedText/fingerprintPath/maxFingerprints 仍只能手改文件，但其变化同样在下次解析生效（Clone 一并带走）。
+
