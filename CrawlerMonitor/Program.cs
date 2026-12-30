@@ -13,11 +13,36 @@ using CrawlerFramework.CrawlerInterFaces.Interfaces;
 using CrawlerFramework.CrawlerMonitor.Hubs;
 using CrawlerFramework.CrawlerMonitor.Services;
 using CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 internal class Program
 {
+    /// <summary>
+    /// 决定数据保护密钥落在哪：优先程序目录下的 keys（不碰系统盘）；
+    /// 程序目录不可写时回退到用户目录，并把回退原因带回去，由启动日志讲清楚，不静默。
+    /// </summary>
+    /// <returns>密钥目录，以及回退原因（没回退则为 null）。</returns>
+    private static (string Directory, string? FallbackReason) ResolveDataProtectionDirectory()
+    {
+        var preferred = Path.Combine(AppContext.BaseDirectory, "keys");
+        try
+        {
+            Directory.CreateDirectory(preferred);
+            return (preferred, null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            var fallback = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "CrawlerFramework",
+                "keys");
+            Directory.CreateDirectory(fallback);
+            return (fallback, ex.GetType().Name + ": " + ex.Message);
+        }
+    }
+
     private static async Task Main(string[] args)
     {
         // Windows 控制台默认走本地代码页（GBK），中文日志重定向到文件后全是乱码，
@@ -28,6 +53,22 @@ internal class Program
         }
 
         var builder = WebApplication.CreateBuilder(args);
+
+        // Antiforgery（表单令牌）会拉起 DataProtection，而它默认把密钥写到
+        // %LOCALAPPDATA%\ASP.NET\DataProtection-Keys，也就是系统盘——框架隐式创建，日志里只有一行
+        // "Using '...' as key repository"，用户的"程序产物一律不放 C 盘"约定就这么被悄悄破了。
+        // 显式指到程序目录下的 keys：随程序目录一起备份/迁移，删程序目录即清干净。
+        var dataProtectionKeys = ResolveDataProtectionDirectory();
+        var dataProtection = builder.Services.AddDataProtection()
+            .PersistKeysToFileSystem(new DirectoryInfo(dataProtectionKeys.Directory))
+            .SetApplicationName("CrawlerFramework");
+
+        // 密钥默认是明文 XML（框架会警告 "No XML encryptor configured"）：能读这个目录的进程
+        // 就能解开表单令牌。Windows 上挂 DPAPI —— 同机器同用户才解得开，正是这套程序的用法。
+        if (OperatingSystem.IsWindows())
+        {
+            dataProtection.ProtectKeysWithDpapi();
+        }
 
         // Add services to the container.
         builder.Services.AddControllersWithViews();
@@ -104,6 +145,21 @@ internal class Program
         }
 
         capabilityLogger.LogInformation("能力自检完成，整体状态: {Status}", capabilityReport.Status);
+
+        if (dataProtectionKeys.FallbackReason is null)
+        {
+            capabilityLogger.LogInformation(
+                "数据保护密钥目录: {Path}（{Protection}）",
+                dataProtectionKeys.Directory,
+                OperatingSystem.IsWindows() ? "DPAPI 加密" : "明文存储，非 Windows 平台没有可用的加密器");
+        }
+        else
+        {
+            capabilityLogger.LogWarning(
+                "程序目录不可写，数据保护密钥回退到 {Path}（{Reason}）；建议把程序放到可写目录，别占系统盘",
+                dataProtectionKeys.Directory,
+                dataProtectionKeys.FallbackReason);
+        }
 
         // 反爬检测的开关有两条来路，历史上只有一条是活的：
         // appsettings 的 crawlerConfig:AntiBot:enableDetection 要经 AdvancedCrawlConfiguration 进下载器，

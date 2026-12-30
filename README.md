@@ -2004,6 +2004,40 @@ CSS 选择器早在 `SelectorExtractor` 里支持了，但配置页一直没有�
 
 > **边界**：① `Session` / `Headless` / `AI` 三节**没有**建模进 `CrawlerConfigSection`（该类型只有 11 个属性），所以"从文件重载"永远报不出它们的变化——代码注释里已写明，不要假装能报。② `beforeunload` 的原生提示文案由浏览器决定，且**无法在无头浏览器里验证**，只做了代码审查。③ 脏检测靠 `input`/`change` 事件委托，如果将来加了纯 JS 改值又不派发事件，badge 不会亮。
 
+### 7.10.13 数据保护密钥不再往系统盘写，并且加密存储
+
+表单令牌（Antiforgery）会拉起 DataProtection，而它**由框架隐式创建**：没有任何一行配置，进程就往 `%LOCALAPPDATA%\ASP.NET\DataProtection-Keys` 里写密钥 XML，启动日志只留一句 `Using '...' as key repository`。部署约定是"程序产物一律不进系统盘"，这条就这样被悄悄破了——实测该目录已有 3 个 `key-*.xml`（最新一个 2026-12-05），删程序目录也带不走它们。
+
+| 项 | 修前 | 修后 |
+| --- | --- | --- |
+| 密钥落在哪 | `%LOCALAPPDATA%\ASP.NET\DataProtection-Keys`（系统盘，全机 ASP.NET 程序共用） | 程序目录下 `keys\`（跟着程序走，删目录即清干净） |
+| 谁决定 | 框架默认，代码里搜不到 `DataProtection` | 显式 `PersistKeysToFileSystem` + `SetApplicationName("CrawlerFramework")` |
+| 密钥内容 | 明文 XML，能读目录就能解开令牌 | Windows 上 `ProtectKeysWithDpapi()`，密文在 `encryptedSecret`/`encryptedKey`，只能同机同用户解 |
+| 交付时知不知道 | 只有框架那行英文日志 | 启动打印 `数据保护密钥目录: …（DPAPI 加密）` |
+| 程序目录不可写 | 框架仍写系统盘，没人知道 | 回退到 `%LOCALAPPDATA%\CrawlerFramework\keys` 并打警告，写明回退原因与建议 |
+
+**改法**
+
+| 位置 | 改动 |
+| --- | --- |
+| `Program.ResolveDataProtectionDirectory()`（新） | 优先 `AppContext.BaseDirectory\keys`；`Directory.CreateDirectory` 抛 `IOException`/`UnauthorizedAccessException` 时回退到用户目录，并把回退原因返回给调用方 |
+| `Program.Main` | `AddDataProtection().PersistKeysToFileSystem(...).SetApplicationName("CrawlerFramework")`；Windows 上再 `.ProtectKeysWithDpapi()`（非 Windows 保持明文并在日志里写明没有可用加密器） |
+| 启动日志 | 走正常分支打路径 + 加密方式；走回退分支打 `LogWarning`，含异常类型与消息 |
+
+**实测（5199，bin 为 `…\win-x64`）**
+
+| 步骤 | 结果 |
+| --- | --- |
+| 起服务 + 打开 `/Config/Index` | 生成 `keys\key-*.xml` 1015 B；日志 `数据保护密钥目录: …\win-x64\keys`；系统盘那 3 个 key 的**文件名与时间戳逐项未变** |
+| 加 DPAPI 后重来（先删 `keys`） | 生成 1885 B 的 key，文件内**找不到 `<masterKey>` 明文**，密文在 `encryptedSecret`/`encryptedKey` 的 `value` 里；框架那条 `No XML encryptor configured` 警告**消失** |
+| 重启进程 | 仍是同一把 key（未出现 `Creating key`），`/Config/Index` 200，说明 DPAPI 密文读得回来 |
+| 伪造"程序目录不可写"（把 `keys` 建成同名文件） | 页面仍 200，日志：`程序目录不可写，数据保护密钥回退到 %LOCALAPPDATA%\CrawlerFramework\keys（IOException: Cannot create … because a file or directory with the same name already exists.）；建议把程序放到可写目录，别占系统盘`，回退目录里确实生成了 key |
+| 还原（删占位文件、把 `keys.bak` 改回、删回退目录） | `/Config/Index` 200，`keys` 仍是原来那 1 个文件 |
+
+> **边界**：① **这一项没有单测**：`ResolveDataProtectionDirectory` 是 Web 宿主里的私有方法，测试项目不引用 CrawlerMonitor，加测试要为它专门开可见性——两条分支已用真实进程实测覆盖（正常 / 回退），但 **CI 不覆盖**。② 换加密器后，此前系统盘里的旧明文 key 不再被读取，等于换了一把新 key；影响仅限于旧进程签发的表单令牌作废（页面重新打开即恢复），没有任何持久数据依赖它。③ **跨机/跨用户解不开是设计意图，未实测**（要造第二个 Windows 用户）。④ 非 Windows 平台仍是明文，只靠日志提示，没有加密方案。⑤ 这把钥匙只保护"表单令牌"这类短期数据，本程序没有 Cookie 登录态，所以风险面很小——写在这里是为了让"程序不碰系统盘"这条约定可验证，不是把 DataProtection 当安全边界。
+>
+> **顺带查到的另外三个系统盘写入点（本项未动）**：`%LOCALAPPDATA%\CrawlerFramework\` 下的 `blobs`（3 个历史内容块，现有启动警告已提示迁移）、`crawler_data`、`WebView2`（headless 兜底的用户数据文件夹）。`WebView2` 那个是每次兜底抓取都会写的，值得单列一项。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。
