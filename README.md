@@ -2036,7 +2036,39 @@ CSS 选择器早在 `SelectorExtractor` 里支持了，但配置页一直没有�
 
 > **边界**：① **这一项没有单测**：`ResolveDataProtectionDirectory` 是 Web 宿主里的私有方法，测试项目不引用 CrawlerMonitor，加测试要为它专门开可见性——两条分支已用真实进程实测覆盖（正常 / 回退），但 **CI 不覆盖**。② 换加密器后，此前系统盘里的旧明文 key 不再被读取，等于换了一把新 key；影响仅限于旧进程签发的表单令牌作废（页面重新打开即恢复），没有任何持久数据依赖它。③ **跨机/跨用户解不开是设计意图，未实测**（要造第二个 Windows 用户）。④ 非 Windows 平台仍是明文，只靠日志提示，没有加密方案。⑤ 这把钥匙只保护"表单令牌"这类短期数据，本程序没有 Cookie 登录态，所以风险面很小——写在这里是为了让"程序不碰系统盘"这条约定可验证，不是把 DataProtection 当安全边界。
 >
-> **顺带查到的另外三个系统盘写入点（本项未动）**：`%LOCALAPPDATA%\CrawlerFramework\` 下的 `blobs`（3 个历史内容块，现有启动警告已提示迁移）、`crawler_data`、`WebView2`（headless 兜底的用户数据文件夹）。`WebView2` 那个是每次兜底抓取都会写的，值得单列一项。
+> **顺带查到的另外三个系统盘写入点**：`%LOCALAPPDATA%\CrawlerFramework\` 下的 `blobs`（3 个历史内容块，现有启动警告已提示迁移）、`crawler_data`、`WebView2`。其中 `WebView2` 已在 §7.10.14 处理 —— 上一版这句把它说成"headless 兜底每次都会写"，是**说错了**：那其实是桌面壳的浏览器 profile，兜底抓取走的是 Playwright（浏览器目录由 `PLAYWRIGHT_BROWSERS_PATH` 决定，本机已指到数据盘）。
+
+### 7.10.14 桌面壳的浏览器缓存也搬出系统盘
+
+上一节把 `%LOCALAPPDATA%\CrawlerFramework\WebView2` 说成了"兜底抓取每次都会写"，**这是错的**：兜底走 Playwright（浏览器目录 `PLAYWRIGHT_BROWSERS_PATH` 决定，本机已指到数据盘 `E:\…\ms-playwright`）。那 40 MB 是**桌面壳**（`CrawlerDesktop`）内嵌 WebView2 的 Chromium profile——`CoreWebView2Environment.CreateAsync(null, WebViewDataFolder)` 的第二个参数写死了 `%LOCALAPPDATA%`。
+
+| 项 | 修前 | 修后 |
+| --- | --- | --- |
+| profile 位置 | `%LOCALAPPDATA%\CrawlerFramework\WebView2`（实测 **336 个文件 / 40.85 MB**，用几次就长起来，每次启动都在写） | 程序目录下 `webview2\`，与 `crawler_data` 同级；程序目录整体搬走时缓存跟着走 |
+| 程序目录不可写 | 无处理（会落到"内核初始化失败"的提示里，看着像缺 Runtime） | 回退到用户目录，并把 `程序目录不可写，浏览器缓存回退到 …` 写进状态栏 + 悬停提示 |
+| 初始化失败的说法 | 只说"可能缺少 WebView2 Runtime" | 补上第二种可能："浏览器缓存目录不可用（当前指向 …）"，不再甩锅给 Runtime |
+
+**改法**
+
+| 位置 | 改动 |
+| --- | --- |
+| `MainForm.PreferredWebViewDataFolder`（新） | `Path.Combine(ResolveAppDirectory(), "webview2")`，复用已有的"壳在后端目录旁"解析（含 `CRAWLER_DESKTOP_APPDIR` 覆盖） |
+| `MainForm.PrepareWebViewDataFolder()`（新） | 先建首选目录；`IOException`/`UnauthorizedAccessException` 时建回退目录并把原因记到 `_profileFallbackReason` |
+| `MainForm.InitializeAsync` | 用 `PrepareWebViewDataFolder()` 的返回值建环境；状态栏在回退时追加原因（`ToolTipText` 存全文） |
+| `MainForm.ShowFailure`（初始化 catch） | 文案补上实际 profile 路径 |
+
+**实测（本机，壳直接跑 bin 输出）**
+
+| 场景 | 结果 |
+| --- | --- |
+| 修前基线 | 系统盘 profile **336 个文件 / 40.85 MB** |
+| 调试形态（壳在 `net9.0-windows`）启动 20 秒 | `net9.0-windows\webview2` 生成 85 文件 / 3.22 MB；系统盘那 336 个文件的**文件名与时间戳逐个未变** |
+| 安装形态（设 `CRAWLER_DESKTOP_APPDIR` 指后端目录）启动 25 秒 | `{后端目录}\webview2` 生成 138 文件 / 3.51 MB；壳拉起后端（`CrawlerMonitor` 1 个进程，监听 5000，首页与 `/Config/Index` 都 200）；系统盘 profile 仍是 336 且未变 |
+| 硬证据：壳的 WebView2 到底用哪个 profile | `CrawlerDesktop`(PID 24868) 的直接子 `msedgewebview2.exe` 命令行 `--user-data-dir=D:\…\win-x64\webview2\EBWebView`；全机没有指向 `CrawlerFramework\WebView2` 的 webview2 进程 |
+| 关壳 | 后端跟着退出（`CrawlerMonitor` 归 0），与既有的"关窗默认停服务"一致 |
+| 收尾 | 系统盘那 40.85 MB / 336 个文件已删除（`%LOCALAPPDATA%\CrawlerFramework` 下只剩 `blobs`、`crawler_data`）；本次实测生成的运行期缓存目录已清 |
+
+> **边界**：① **回退分支（程序目录不可写）本项未实测**——同一模式（`CreateDirectory` 捕获 `IOException` 后回退并回报原因）已在 §7.10.13 用同名文件占位法实测过，这里没再重复。② **壳内网页是否真的渲染出来，没有截图确认**：本机 CU 工具两次超时（`TASK_TIMEOUT`、`DEADLINE_EXCEEDED`，`replay_safe=false`），只验证了"壳拉起后端 + 后端首页与配置页都 200 + 壳的 webview2 子进程命令行指向新 profile"。③ 状态栏那行回退文案属 UI，同样没有截图证据，只有代码路径。④ 换 profile 目录后旧的浏览器缓存不再使用（Cookie/离线缓存全丢），对本地监控页没有影响；已删的 40.85 MB 不会再生。⑤ `webview2` 目录**没有清理机制**，长期会随使用增长，但它现在长在程序目录里，随程序目录一起删。
 
 ### 7.11 条件请求：304 让"没变"不再重下载
 

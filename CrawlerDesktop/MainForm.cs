@@ -27,6 +27,7 @@ internal sealed class MainForm : Form
     private bool _backendStartedByShell;
     private bool _closingAllowed;
     private bool _browserOpenedFromTrayHint;
+    private string? _profileFallbackReason;
 
     public MainForm()
     {
@@ -139,10 +140,36 @@ internal sealed class MainForm : Form
         return baseDirectory;
     }
 
-    private static string WebViewDataFolder => Path.Combine(
+    // 浏览器缓存（Chromium profile）默认会被 WebView2 放进 %LOCALAPPDATA%：
+    // 实测一个用了几次的壳就在系统盘留下 336 个文件、40.85 MB，而且每次启动都在写。
+    // 这里指到后端目录旁边（与 crawler_data 同级），程序目录整体搬走时缓存跟着走、删目录即清干净。
+    private static string PreferredWebViewDataFolder => Path.Combine(ResolveAppDirectory(), "webview2");
+
+    private static string FallbackWebViewDataFolder => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "CrawlerFramework",
         "WebView2");
+
+    /// <summary>
+    /// 建好浏览器 profile 目录：优先程序目录，不可写时回退到用户目录并记下原因，
+    /// 由状态栏说明——回退后程序是能跑的，不能让它看起来像"内核坏了"。
+    /// </summary>
+    /// <returns>实际使用的 profile 目录。</returns>
+    private string PrepareWebViewDataFolder()
+    {
+        try
+        {
+            Directory.CreateDirectory(PreferredWebViewDataFolder);
+            return PreferredWebViewDataFolder;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            var fallback = FallbackWebViewDataFolder;
+            Directory.CreateDirectory(fallback);
+            _profileFallbackReason = $"程序目录不可写，浏览器缓存回退到 {fallback}（{ex.GetType().Name}）";
+            return fallback;
+        }
+    }
 
     private static void OpenInBrowser(string? url = null)
     {
@@ -229,8 +256,8 @@ internal sealed class MainForm : Form
     {
         try
         {
-            Directory.CreateDirectory(WebViewDataFolder);
-            var environment = await CoreWebView2Environment.CreateAsync(null, WebViewDataFolder);
+            var dataFolder = this.PrepareWebViewDataFolder();
+            var environment = await CoreWebView2Environment.CreateAsync(null, dataFolder);
             await _webView.EnsureCoreWebView2Async(environment);
 
             var core = _webView.CoreWebView2;
@@ -244,7 +271,8 @@ internal sealed class MainForm : Form
         catch (Exception ex)
         {
             ShowFailure(
-                "WebView2 内核没能初始化（系统可能缺少 Microsoft Edge WebView2 Runtime）。",
+                "WebView2 内核没能初始化。常见原因是系统缺少 Microsoft Edge WebView2 Runtime；"
+                + $"另一个可能是浏览器缓存目录不可用（当前指向 {PreferredWebViewDataFolder}）。",
                 ex);
 
             return;
@@ -255,7 +283,10 @@ internal sealed class MainForm : Form
             var progress = new Progress<string>(text => _overlay.Text = text);
             var result = await _backend.EnsureBackendAsync(progress, CancellationToken.None);
             _backendStartedByShell = _backend.OwnsRunningBackend;
-            _statusLabel.Text = result;
+            _statusLabel.Text = _profileFallbackReason is null
+                ? result
+                : result + " · " + _profileFallbackReason;
+            _statusLabel.ToolTipText = _profileFallbackReason ?? string.Empty;
             _webView.Source = new Uri(BackendLauncher.AppUrl);
             _webView.Visible = true;
             _overlay.Visible = false;

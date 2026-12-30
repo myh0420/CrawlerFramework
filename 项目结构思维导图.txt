@@ -1552,3 +1552,19 @@ CrawlerMonitor
 13. 全量单测 1212 通过 / 0 失败（本项未加用例）。
 14. 边界：本项没有单测（ResolveDataProtectionDirectory 是 Web 宿主私有方法、测试项目不引用 CrawlerMonitor），两条分支靠真实进程实测覆盖但 CI 不覆盖；换加密器后旧明文 key 不再读，等于换新 key（只影响已签发的表单令牌）；跨机/跨用户解不开是设计意图未实测；非 Windows 仍明文；DataProtection 只保护短期表单令牌，不是安全边界。
 15. 顺带查到的另外三个系统盘写入点（本项未动）：%LOCALAPPDATA%\CrawlerFramework\ 下 blobs（3 个历史块，已有启动警告提示迁移）、crawler_data、WebView2（headless 兜底的用户数据文件夹，每次兜底抓取都会写，值得单列一项）。
+
+【第115项】桌面壳的浏览器缓存搬出系统盘（修前：%LOCALAPPDATA%\CrawlerFramework\WebView2 有 336 个文件 / 40.85 MB）
+1. 先纠正上一项的口径错误：WebView2 不是"headless 兜底每次抓取都写"，兜底走 Playwright（浏览器目录由 PLAYWRIGHT_BROWSERS_PATH 决定，本机已指到数据盘的 cache\ms-playwright，C 盘无 ms-playwright）；40MB 是桌面壳内嵌 WebView2 的 Chromium profile。
+2. 根因：MainForm 里 CoreWebView2Environment.CreateAsync(null, WebViewDataFolder) 的第二个参数写死 %LOCALAPPDATA%\CrawlerFramework\WebView2。
+3. 改法：PreferredWebViewDataFolder = Path.Combine(ResolveAppDirectory(), "webview2")，复用壳已有的"壳在后端目录旁"解析（含 CRAWLER_DESKTOP_APPDIR 覆盖）。
+4. 改法：新增 PrepareWebViewDataFolder()，先建首选目录，IOException/UnauthorizedAccessException 时建回退目录并把原因记进 _profileFallbackReason。
+5. 改法：InitializeAsync 用该返回值建环境；回退时状态栏追加原因、ToolTipText 存全文。
+6. 改法：初始化失败文案补上第二种可能"浏览器缓存目录不可用（当前指向 …）"，不再只甩锅给 WebView2 Runtime。
+7. 踩坑：ResolveAppDirectory 才是壳里的真实方法名（不是 ResolveBackendDirectory），CS0103 报错后改正。
+8. 实测1（修前基线）：C 盘 profile 336 个文件 / 40.85 MB。
+9. 实测2（调试形态，壳在 net9.0-windows）：bin\net9.0-windows\webview2 生成 85 文件 / 3.22 MB；C 盘 336 个文件名与时间戳逐个未变。
+10. 实测3（安装形态，CRAWLER_DESKTOP_APPDIR 指后端目录）：后端目录 webview2 生成 138 文件 / 3.51 MB；壳拉起后端（1 个 CrawlerMonitor 进程，监听 5000，首页与 /Config/Index 都 200）；C 盘仍 336 未变。
+11. 硬证据：CrawlerDesktop(PID 24868) 的直接子 msedgewebview2.exe 命令行 --user-data-dir=D:\…\win-x64\webview2\EBWebView；全机无指向 CrawlerFramework\WebView2 的 webview2 进程。
+12. 实测4：关壳后 CrawlerMonitor 归 0（与既有的"关窗默认停服务"一致）。
+13. 收尾：C 盘 40.85 MB / 336 文件已删，%LOCALAPPDATA%\CrawlerFramework 下只剩 blobs、crawler_data；本次实测生成的运行期缓存目录已清。
+14. 边界：回退分支（程序目录不可写）本项未实测，同一模式已在第114项用同名文件占位法实测过；壳内网页是否真的渲染没有截图确认（CU 两次超时 TASK_TIMEOUT / DEADLINE_EXCEEDED，replay_safe=false），只验证了壳拉起后端 + 后端页面 200 + webview2 子进程命令行指向新 profile；状态栏回退文案同样无截图证据；换 profile 后旧缓存不再使用（Cookie/离线缓存全丢，对本地监控页无影响）；webview2 目录没有清理机制，会随使用增长，但已长在程序目录里。
