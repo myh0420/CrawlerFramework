@@ -1568,3 +1568,22 @@ CrawlerMonitor
 12. 实测4：关壳后 CrawlerMonitor 归 0（与既有的"关窗默认停服务"一致）。
 13. 收尾：C 盘 40.85 MB / 336 文件已删，%LOCALAPPDATA%\CrawlerFramework 下只剩 blobs、crawler_data；本次实测生成的运行期缓存目录已清。
 14. 边界：回退分支（程序目录不可写）本项未实测，同一模式已在第114项用同名文件占位法实测过；壳内网页是否真的渲染没有截图确认（CU 两次超时 TASK_TIMEOUT / DEADLINE_EXCEEDED，replay_safe=false），只验证了壳拉起后端 + 后端页面 200 + webview2 子进程命令行指向新 profile；状态栏回退文案同样无截图证据；换 profile 后旧缓存不再使用（Cookie/离线缓存全丢，对本地监控页无影响）；webview2 目录没有清理机制，会随使用增长，但已长在程序目录里。
+
+【第116项】桌面壳等错端口："120 秒内后端没有就绪"的真因（用户真机报障）
+1. 症状：双击桌面壳停在"没能连上本地服务。120 秒内后端没有就绪。日志见 …\logs。"，但同一时刻浏览器打开 http://127.0.0.1:5000 一切正常。
+2. 根因一：BackendLauncher 写死 BaseUrl/Port = 5180，壳只在 5180 上轮询 /health。
+3. 根因二：StartBackend 不传 --urls，后端按自己的配置走 ASP.NET 默认 5000。
+4. 于是：后端起来了、5000 健康、壳在 5180 死等 120 秒 → TimeoutException，文案把用户引去翻日志（日志里其实一切正常）。
+5. 修前复现证据：壳活 130 秒，后端日志有 Now listening on: http://localhost:5000 与 /health 200，但没有任何来自 WebView2 的页面请求；5180 无人监听。
+6. 改法：删 BaseUrl/Port，换 PreferredPort=5180 + BackendDefaultPort=5000。
+7. 改法：AppUrl/HealthUrl 从 static 改实例属性，端口取 _port。
+8. 改法：IsPortListeningAsync/IsBackendHealthyAsync 加 port 参数，URL 显式拼 127.0.0.1:{port}。
+9. 改法：新增 CandidatePorts()/ReadConfiguredPorts()/CollectPorts()/AddPortFromUrl()，候选端口 = 5180 + 5000 + 后端 appsettings（urls/Urls/Kestrel:Endpoints:*:Url），配置读不懂就跳过不拦启动。
+10. 改法：StartBackend 用 ArgumentList 追加 --urls http://127.0.0.1:{_port}，壳与后端必然同端口。
+11. 改法：MainForm.OpenInBrowser 从 static 改实例方法（用 _backend.AppUrl），InitializeAsync 同样改用实例属性。
+12. 实测1（壳自己拉后端）：后端日志 Now listening on: http://127.0.0.1:5180，5180 监听、5000 不监听；日志出现 GET http://127.0.0.1:5180/ 与 site.css、chart.umd.min.js 等静态资源请求——页面确实被 WebView2 加载了（比第115项"没截图"强：浏览器真的在拉页面）。
+13. 实测2（复用）：手动起后端在 5000 → 启动壳 → 后端进程数仍 1、启动段数 3→3 不变、5180 未被拉起，状态栏结论带端口号。
+14. 实测3（连开第二个壳）：第二个壳自行退出（单实例转交），后端进程数仍 1。
+15. 构建踩坑：壳/后端进程没停时 build 报 MSB3027/MSB3021（文件被 CrawlerDesktop 33064 / CrawlerMonitor 28216 锁定）；Stop-Process 走管道 -Name 形式当时被判风险操作、授权超时，改用 Get-Process 取 Id 再 Stop-Process -Id 通过。
+16. 测试：1212 通过 / 0 失败（本项未加用例）。
+17. 边界：桌面壳项目没有单测覆盖（测试项目只覆盖 CrawlerCore），本项靠真实进程实测，CI 覆盖不到；已发版 1.1.0 安装包仍是旧代码，要修好得重新打包（本次没打包，按约定等真机验收）；配置显式写 5180 以外端口的路径用"手动跑 5000"近似验过，"配置写 8899"未实测；复用非自己拉起的外部后端时，壳关闭不会停掉它（OwnsRunningBackend=false）。

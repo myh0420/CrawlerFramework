@@ -15,16 +15,21 @@ namespace CrawlerFramework.CrawlerDesktop;
 /// </summary>
 internal sealed class BackendLauncher : IDisposable
 {
-    private const string BaseUrl = "http://127.0.0.1:5180";
     private const string HealthPath = "/health";
     private const string BackendExeName = "CrawlerMonitor.exe";
-    private const int Port = 5180;
+
+    // 修前这里写死 BaseUrl/Port = 5180，而拉起后端时**没传 --urls**：
+    // 后端按自己的 appsettings 走 ASP.NET 默认端口 5000，壳却在 5180 上等 /health，
+    // 于是"后端明明起来了、页面也能开"，壳却在 120 秒后报"后端没有就绪"。
+    private const int PreferredPort = 5180;
+    private const int BackendDefaultPort = 5000;
     private const int HealthTimeoutSeconds = 120;
     private const int HealthPollMilliseconds = 700;
 
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(3) };
 
     private readonly string _appDir;
+    private int _port = PreferredPort;
     private Process? _process;
     private StreamWriter? _logWriter;
     private BackendJob? _job;
@@ -34,11 +39,11 @@ internal sealed class BackendLauncher : IDisposable
     /// <param name="appDir">后端所在目录（也是后端的工作目录，<c>crawler_data</c> 落在这里）。</param>
     public BackendLauncher(string appDir) => _appDir = appDir;
 
-    /// <summary>监控页地址。</summary>
-    public static string AppUrl => BaseUrl;
+    /// <summary>监控页地址（端口由 <see cref="EnsureBackendAsync"/> 定下来后固定）。</summary>
+    public string AppUrl => $"http://127.0.0.1:{_port}";
 
     /// <summary>健康检查地址。</summary>
-    public static string HealthUrl => BaseUrl + HealthPath;
+    public string HealthUrl => this.AppUrl + HealthPath;
 
     /// <summary>后端是否由本壳拉起、且仍在运行。</summary>
     public bool OwnsRunningBackend => _process is { HasExited: false };
@@ -47,14 +52,17 @@ internal sealed class BackendLauncher : IDisposable
     public string LogDirectory => Path.Combine(_appDir, "logs");
 
     /// <summary>端口上是否有东西在监听（不判断是谁）。</summary>
-    public static async Task<bool> IsPortListeningAsync(CancellationToken cancellationToken)
+    /// <param name="port">要探测的端口。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>有东西在听返回 true。</returns>
+    public static async Task<bool> IsPortListeningAsync(int port, CancellationToken cancellationToken)
     {
         try
         {
             using var client = new TcpClient();
 
             // ConnectAsync 返回 ValueTask，没有 WaitAsync 重载，先转 Task 再加超时
-            await client.ConnectAsync("127.0.0.1", Port, cancellationToken)
+            await client.ConnectAsync("127.0.0.1", port, cancellationToken)
                 .AsTask()
                 .WaitAsync(TimeSpan.FromMilliseconds(700), cancellationToken)
                 .ConfigureAwait(false);
@@ -68,11 +76,11 @@ internal sealed class BackendLauncher : IDisposable
     }
 
     /// <summary>端口上的服务是不是我们自己的后端（认 <c>/health</c> 的返回，而不是只认端口通不通）。</summary>
-    public static async Task<bool> IsBackendHealthyAsync(CancellationToken cancellationToken)
+    public static async Task<bool> IsBackendHealthyAsync(int port, CancellationToken cancellationToken)
     {
         try
         {
-            using var response = await Http.GetAsync(HealthUrl, cancellationToken).ConfigureAwait(false);
+            using var response = await Http.GetAsync($"http://127.0.0.1:{port}{HealthPath}", cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 return false;
@@ -95,17 +103,17 @@ internal sealed class BackendLauncher : IDisposable
     /// <returns>一句适合放在状态栏里的结论。</returns>
     public async Task<string> EnsureBackendAsync(IProgress<string> progress, CancellationToken cancellationToken)
     {
-        if (await IsBackendHealthyAsync(cancellationToken).ConfigureAwait(false))
+        // 先看有没有已经在跑的本产品后端：壳偏好的 5180、后端默认的 5000、配置文件里写的端口，
+        // 谁健康就复用谁。修前只认 5180，于是"后端自己在 5000 上跑得好好的"会被判成"没后端"，
+        // 壳再拉一个实例、继续在 5180 上死等 120 秒——用户看到的就是"明明能开页面，壳却说连不上"。
+        var candidates = this.CandidatePorts();
+        foreach (var candidate in candidates)
         {
-            return "已连接到运行中的后端";
-        }
-
-        // 端口被别的程序占着时不要硬启：硬启只会得到 "address already in use"，用户看不懂
-        if (await IsPortListeningAsync(cancellationToken).ConfigureAwait(false))
-        {
-            throw new InvalidOperationException(
-                $"端口 {Port} 已被占用，但响应的不是 CrawlerFramework 后端。" + Environment.NewLine +
-                "请先关掉占用该端口的程序，或修改 appsettings.Production.json 里的监听端口。");
+            if (await IsBackendHealthyAsync(candidate, cancellationToken).ConfigureAwait(false))
+            {
+                _port = candidate;
+                return $"已连接到运行中的后端（端口 {candidate}）";
+            }
         }
 
         var exePath = LocateBackendExe();
@@ -116,7 +124,16 @@ internal sealed class BackendLauncher : IDisposable
                 $"当前查找起点：{_appDir}");
         }
 
-        progress.Report("正在启动本地服务…");
+        // 端口被别的程序占着时不要硬启：硬启只会得到 "address already in use"，用户看不懂
+        _port = PreferredPort;
+        if (await IsPortListeningAsync(_port, cancellationToken).ConfigureAwait(false))
+        {
+            throw new InvalidOperationException(
+                $"端口 {_port} 已被占用，但响应的不是 CrawlerFramework 后端。" + Environment.NewLine +
+                "请先关掉占用该端口的程序，再重开桌面窗口。");
+        }
+
+        progress.Report($"正在启动本地服务（端口 {_port}）…");
         StartBackend(exePath);
 
         var deadline = DateTime.UtcNow.AddSeconds(HealthTimeoutSeconds);
@@ -124,9 +141,9 @@ internal sealed class BackendLauncher : IDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (await IsBackendHealthyAsync(cancellationToken).ConfigureAwait(false))
+            if (await IsBackendHealthyAsync(_port, cancellationToken).ConfigureAwait(false))
             {
-                return "本地服务已就绪";
+                return $"本地服务已就绪（端口 {_port}）";
             }
 
             if (_process is { HasExited: true })
@@ -138,7 +155,108 @@ internal sealed class BackendLauncher : IDisposable
             await Task.Delay(HealthPollMilliseconds, cancellationToken).ConfigureAwait(false);
         }
 
-        throw new TimeoutException($"{HealthTimeoutSeconds} 秒内后端没有就绪。日志见 {LogDirectory}。");
+        throw new TimeoutException(
+            $"{HealthTimeoutSeconds} 秒内端口 {_port} 上的后端没有就绪。日志见 {LogDirectory}。");
+    }
+
+    /// <summary>
+    /// 可能的端口，按优先级：壳偏好的 5180 → 后端默认的 5000 → 后端 appsettings 里写的。
+    /// 去重保序，最多取前几个，避免拿一堆端口去做 700ms×N 的探测。
+    /// </summary>
+    /// <returns>候选端口。</returns>
+    private List<int> CandidatePorts()
+    {
+        var ports = new List<int> { PreferredPort, BackendDefaultPort };
+        foreach (var configured in this.ReadConfiguredPorts())
+        {
+            if (!ports.Contains(configured))
+            {
+                ports.Add(configured);
+            }
+        }
+
+        return ports;
+    }
+
+    /// <summary>
+    /// 从后端的 appsettings 里读监听端口（<c>urls</c>/<c>Urls</c> 与 <c>Kestrel:Endpoints:*:Url</c>）。
+    /// 读不懂就返回空——这里只是"多一个候选"，不该因为它抛异常把启动拦住。
+    /// </summary>
+    /// <returns>配置里出现的端口。</returns>
+    private List<int> ReadConfiguredPorts()
+    {
+        var ports = new List<int>();
+        foreach (var fileName in new[] { "appsettings.json", "appsettings.Production.json" })
+        {
+            var path = Path.Combine(_appDir, fileName);
+            if (!File.Exists(path))
+            {
+                continue;
+            }
+
+            try
+            {
+                using var document = System.Text.Json.JsonDocument.Parse(
+                    File.ReadAllText(path),
+                    new System.Text.Json.JsonDocumentOptions
+                    {
+                        CommentHandling = System.Text.Json.JsonCommentHandling.Skip,
+                        AllowTrailingCommas = true,
+                    });
+
+                CollectPorts(document.RootElement, ports);
+            }
+            catch (Exception ex) when (ex is System.Text.Json.JsonException or IOException)
+            {
+                // 配置文件坏了由后端自己报（它有一整套错误提示），壳这边忽略即可
+            }
+        }
+
+        return ports;
+    }
+
+    private static void CollectPorts(System.Text.Json.JsonElement root, List<int> ports)
+    {
+        foreach (var key in new[] { "urls", "Urls" })
+        {
+            if (root.TryGetProperty(key, out var value) && value.ValueKind == System.Text.Json.JsonValueKind.String)
+            {
+                AddPortFromUrl(value.GetString(), ports);
+            }
+        }
+
+        if (!root.TryGetProperty("Kestrel", out var kestrel)
+            || !kestrel.TryGetProperty("Endpoints", out var endpoints)
+            || endpoints.ValueKind != System.Text.Json.JsonValueKind.Object)
+        {
+            return;
+        }
+
+        foreach (var endpoint in endpoints.EnumerateObject())
+        {
+            if (endpoint.Value.ValueKind == System.Text.Json.JsonValueKind.Object
+                && endpoint.Value.TryGetProperty("Url", out var url)
+                && url.ValueKind == System.Text.Json.JsonValueKind.String)
+            {
+                AddPortFromUrl(url.GetString(), ports);
+            }
+        }
+    }
+
+    private static void AddPortFromUrl(string? url, List<int> ports)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return;
+        }
+
+        foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(url, ":([0-9]{2,5})"))
+        {
+            if (int.TryParse(match.Groups[1].Value, out var port) && port > 0 && port < 65536 && !ports.Contains(port))
+            {
+                ports.Add(port);
+            }
+        }
     }
 
     /// <inheritdoc />
@@ -236,6 +354,11 @@ internal sealed class BackendLauncher : IDisposable
             StandardOutputEncoding = System.Text.Encoding.UTF8,
             StandardErrorEncoding = System.Text.Encoding.UTF8,
         };
+
+        // 端口由壳显式指定，别让后端按自己的 appsettings 走默认 5000：
+        // 修前就是这里没传 --urls，壳在 5180 上等一个永远不存在的 /health。
+        startInfo.ArgumentList.Add("--urls");
+        startInfo.ArgumentList.Add($"http://127.0.0.1:{_port}");
 
         var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
         process.OutputDataReceived += (_, e) => AppendBackendLine(e.Data);

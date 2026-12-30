@@ -171,9 +171,9 @@ internal sealed class MainForm : Form
         }
     }
 
-    private static void OpenInBrowser(string? url = null)
+    private void OpenInBrowser(string? url = null)
     {
-        var target = string.IsNullOrWhiteSpace(url) ? BackendLauncher.AppUrl : url;
+        var target = string.IsNullOrWhiteSpace(url) ? _backend.AppUrl : url;
         try
         {
             Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
@@ -287,7 +287,7 @@ internal sealed class MainForm : Form
                 ? result
                 : result + " · " + _profileFallbackReason;
             _statusLabel.ToolTipText = _profileFallbackReason ?? string.Empty;
-            _webView.Source = new Uri(BackendLauncher.AppUrl);
+            _webView.Source = new Uri(_backend.AppUrl);
             _webView.Visible = true;
             _overlay.Visible = false;
         }
