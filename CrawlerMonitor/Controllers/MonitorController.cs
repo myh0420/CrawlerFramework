@@ -1025,24 +1025,30 @@ public class MonitorController : ControllerBase
     /// <summary>
     /// 启动爬虫.
     /// </summary>
-    /// <param name="config">高级爬取配置.</param>
-    /// <returns>操作结果.</returns>
+    /// <returns>操作结果；请求体里的字段覆盖配置文件，没写的字段沿用配置文件.</returns>
     [HttpPost("control/start")]
     [LoopbackOnly]
-    public async Task<IActionResult> StartCrawler([FromBody] AdvancedCrawlConfiguration config)
+    public async Task<IActionResult> StartCrawler()
     {
         try
         {
-            // 请求体没带种子时回落到配置文件里的 Seeds：以前这里照 body 原样启动，
-            // body 里没有 seedUrls 就等于起了一个零种子的空任务，接口仍回 "started successfully"，
-            // 调用方从返回值和列表里都看不出"这一轮什么都不会抓"。
-            if (config.SeedUrls.Count == 0 && this.configService is not null)
+            // 配置基线：请求体没写到的字段一律从这里取。
+            // 以前这里是 [FromBody] 整份替换 —— body 发 {} 就等于超时 30s、深度 3、并发 10，
+            // 配置页里改的值全被代码默认值盖掉，页面按钮（SignalR）与接口两条入口跑出两套参数。
+            AdvancedCrawlConfiguration baseline;
+            if (this.configService is not null)
             {
-                var section = this.configService.GetCurrentConfig().CrawlerConfig;
-                config.SeedUrls = CrawlRunConfigurationFactory.FromAppConfig(section).SeedUrls;
-
-                // 只补种子，其余字段仍按请求体：调用方显式写的深度/并发不该被配置文件盖掉
+                baseline = CrawlRunConfigurationFactory.FromAppConfig(this.configService.GetCurrentConfig().CrawlerConfig);
             }
+            else
+            {
+                // 没注册配置服务的宿主：只能退化成代码默认值，但至少 seedUrls 之外的字段仍有确定来源
+                baseline = new AdvancedCrawlConfiguration();
+            }
+
+            var requestJson = await this.ReadRequestBodyAsync().ConfigureAwait(false);
+            var binding = CrawlRunRequestBinder.Combine(baseline, requestJson);
+            var config = binding.Config;
 
             if (config.SeedUrls.Count == 0)
             {
@@ -1062,6 +1068,21 @@ public class MonitorController : ControllerBase
             {
                 message = "已启动",
                 warnings = this.capabilityProbe.Probe(forceRefresh: true).Warnings,
+                requestOverrides = new
+                {
+                    applied = binding.AppliedKeys,
+                    ignored = binding.IgnoredKeys,
+                    note = "请求体没写到的字段沿用配置文件；ignored 里的键写了也不生效（存储方式/连接串/输出目录由配置与启动参数决定，或键名拼错了）。",
+                },
+                effective = new
+                {
+                    timeoutSeconds = config.TimeoutSeconds,
+                    maxDepth = config.MaxDepth,
+                    maxConcurrentTasks = config.MaxConcurrentTasks,
+                    maxPages = config.MaxPages,
+                    requestDelayMs = config.RequestDelay.TotalMilliseconds,
+                    seedCount = config.SeedUrls.Count,
+                },
                 configAudit = new
                 {
                     applied = RunConfigAudit.Applied,
@@ -1073,13 +1094,35 @@ public class MonitorController : ControllerBase
         }
         catch (ArgumentException ex)
         {
-            // 种子 URL 不合法：请求本身有错，400 + level:"user"（以前会 200 "started successfully" 再在队列里烂掉）
+            // 种子 URL 不合法或请求体不是 JSON 对象：请求本身有错，400 + level:"user"（以前会 200 "started successfully" 再在队列里烂掉）
             return ErrorResponses.Fail(this, this.logger, ex, "Failed to start crawler");
         }
         catch (Exception ex)
         {
             return ErrorResponses.Fail(this, this.logger, ex, "Failed to start crawler");
         }
+    }
+
+    /// <summary>
+    /// 读原始请求体.
+    /// </summary>
+    /// <returns>请求体文本；没有请求体时返回空串.</returns>
+    /// <remarks>
+    /// 不用 <c>[FromBody]</c> 绑定的原因：绑成对象之后就分不清「没给这个字段」和「给了字段的默认值」，
+    /// 而这正是本项的成因（body 给 {} 被当成 timeoutSeconds=30）。
+    /// </remarks>
+    private async Task<string> ReadRequestBodyAsync()
+    {
+        this.Request.EnableBuffering();
+        using var reader = new StreamReader(
+            this.Request.Body,
+            System.Text.Encoding.UTF8,
+            detectEncodingFromByteOrderMarks: true,
+            bufferSize: 1024,
+            leaveOpen: true);
+        var raw = await reader.ReadToEndAsync().ConfigureAwait(false);
+        this.Request.Body.Position = 0;
+        return raw;
     }
 
     /// <summary>

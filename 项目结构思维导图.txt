@@ -1349,3 +1349,18 @@ CrawlerMonitor
 9. 测试：新增 ErrorClassifierTests 13 例（429/403/明确类型优先/HttpStatus 占位/文案分阶段/Redirect）；FileSystemStorageQueryTests 增 2 例（429 不混 AntiBot、两阶段各占一桶，含重启重建）；RunFailureLedgerTests 改 1 例（Redirect 不再归 Unknown）+增 1 例（HttpStatus 按状态码）。
 10. 实测：403→AntiBot、429→RateLimited、6s 迟回响应头→TimeoutHeader、发一半挂住→TimeoutBody；账本 unknown=0、network=0。
 11. 实测发现的既有行为：start 请求体不给 timeoutSeconds 时，本轮超时取 30s 默认值，不读 appsettings 的 Basic:timeoutSeconds（另项待确认，不在本项改）。
+
+【第102项】control/start 请求体不再整份替换：配置为基线、只覆盖出现过的键（2026-12-30，未发版）
+1. 起因：第101项实测时日志打「本轮请求超时：30s」，而 appsettings 写 basic:timeoutSeconds=2。根因是接口用 [FromBody] AdvancedCrawlConfiguration 整份替换，body 发 {} 时全部落构造默认值（30s/深度3/并发10），配置页改的值一律不生效。
+2. 关键实现事实：绑定成对象之后分不清「没给这个字段」和「给了字段的默认值」，所以必须读原始请求体。StartCrawler 去掉 [FromBody] 参数，改 ReadRequestBodyAsync（EnableBuffering + StreamReader + 回绕 Position）。
+3. 新增 CrawlerCore/Configuration/CrawlRunRequestBinder.cs：Combine(baseline, requestJson) —— 基线序列化成 JsonObject，body 里出现过的键逐个盖上，再反序列化回 AdvancedCrawlConfiguration。
+4. 嵌套对象逐键合并（MergeObject 递归）：{"retryPolicy":{"maxRetries":1}} 不会把配置里的 initialDelay/backoffMultiplier/maxDelay 清成默认值。
+5. 键名大小写不敏感（OrdinalIgnoreCase），与原来 [FromBody] 的绑定口径一致；返回结果按 camelCase 记录 applied/ignored，嵌套用点分隔。
+6. 存储三键 NonRunnableKeys（storageType/connectionString/outputDirectory）写进 body 也不生效，列进 ignored 而不是默默吃掉；未知键同样进 ignored（拼错了要能看见）。
+7. 校验与纠错：请求体不是 JSON、是数组/字符串字面量、或键值类型不匹配（timeoutSeconds:"abc"）都抛 ArgumentException → ErrorResponses.Fail 回 400；字面量 null 与空白 body 视为"没给字段"。
+8. 响应体扩账：requestOverrides.applied / requestOverrides.ignored / note，加 effective（timeoutSeconds/maxDepth/maxConcurrentTasks/maxPages/requestDelayMs/seedCount），并保留原 configAudit。
+9. 种子语义收敛：以前单独写一段"body 没种子就补配置"，现在由合并天然覆盖；body 显式给 [] 表示这一轮不抓，不会被配置补回来（有单测）。
+10. Program.cs 那段「AntiBot:enableDetection 不生效」的 LogWarning 同步纠正为 LogInformation：两条启动入口都按配置重建运行配置，该配置项生效，容器内出厂默认只影响直接用容器对象的代码路径。
+11. 测试：新增 CrawlRunRequestBinderTests 18 例（空对象/缺失 body/局部覆盖/大小写/种子覆盖/显式空种子/嵌套合并/存储键 ignored/未知键 ignored/非法 JSON/非对象字面量/类型错/基线不被改写），CrawlerCore.Tests 1119 → 1137 全通过。
+12. 实测（假站 /ok 与 6s 迟回的 /slow-header，basic:timeoutSeconds=2、并发1、maxRetries=0）：body {} → effective.timeoutSeconds=2（旧为 30），/slow-header 三次尝试全 TimeoutHeader，账本文案「请求超时：2s 内没有收到响应头」；body {"timeoutSeconds":8} → applied=["timeoutseconds"]，同页面一次访问 6~7s 内成功，runtime.total=0、errors/recent 空。
+13. 边界：RequestDelay 仍只收紧不放松（调小仍要改 appsettings）；页面按钮走 SignalR 本就按配置启动，本项只统一接口这条；配置服务未注册的宿主没有基线，仍用代码默认值但不再假装读了配置；超时同时受 HttpClient.Timeout 兜底，先到点的生效。

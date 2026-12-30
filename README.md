@@ -1545,6 +1545,47 @@ Invoke-RestMethod 'http://127.0.0.1:5391/api/Monitor/diagnostics/thin?top=20'
 
 > **边界**：① 阶段靠下载器写的中文文案认领（"没有收到响应头" / "读取响应体超过"），不是从异常类型推断——`DownloadException` 无状态码时会被错误处理服务判成 `Network`，只认异常类型就永远看不到超时；② 408/504 仍归 `Timeout` 合计口径（服务端明说的超时，但分不出阶段）；③ 老记录只有状态码与文案，分不出阶段的就留在 `Timeout`，不做回溯重算；④ 超时仍属"可自动恢复"，会先进重投队列，账本上先看到 `deferredByType` 再看到终局数——那不是漏记。
 
+### 7.10.2 `control/start` 发 `{}` 不再等于"全部用代码默认值"
+
+同一个程序有两条启动入口，以前跑的是两套参数：
+
+| 入口 | 走哪份配置 | 结果 |
+| --- | --- | --- |
+| 页面「开始抓取」（SignalR `ControlCrawler`） | `CrawlRunConfigurationFactory.FromAppConfig`，读 `crawlerConfig` 段 | 配置页改的值生效 |
+| `POST /api/Monitor/control/start`（脚本/自动化） | `[FromBody] AdvancedCrawlConfiguration`，**整份替换** | body 发 `{}` 时全落代码默认值：超时 30s、深度 3、并发 10 |
+
+于是出现过这种对不上的现场：`appsettings.json` 写 `basic:timeoutSeconds=2`，配置页也显示 2，但接口启动后日志打的是「本轮请求超时：30s」，慢页面照样 30 秒才判超时。以前只修了一半——空 body 时补了种子网址，其余字段仍按 body；而 body 里没有的字段，绑定器给的是构造默认值，根本分不清「调用方没写」和「调用方写了默认值」。
+
+现在的口径是**配置为基线、请求体只覆盖出现过的键**：
+
+1. 先按 `crawlerConfig` 生成完整运行配置（与页面按钮同一份来源）。
+2. 请求体解析成 JSON 对象，逐个键往基线上盖；嵌套对象逐键合并（`{"retryPolicy":{"maxRetries":1}}` 不会把配置里的退避节奏清成默认）。
+3. 键名匹配大小写不敏感（与原来 `[FromBody]` 的绑定口径一致）。
+4. 存储三个键（`storageType`、`connectionString`、`outputDirectory`）由 DI 与启动参数决定，写在 body 里也不生效，直接列进 `ignored` 告诉调用方，而不是默默吃掉。
+5. 响应体回一份账：`requestOverrides.applied` / `requestOverrides.ignored` 说明哪些键真的盖上了，`effective` 回显本轮实际生效的超时、深度、并发、页数、间隔与种子数。
+
+```jsonc
+// 请求：{}（只有配置，没有覆盖）
+{ "requestOverrides": { "applied": [], "ignored": [] },
+  "effective": { "timeoutSeconds": 2, "maxDepth": 1, "maxConcurrentTasks": 1,
+                 "maxPages": 1000, "requestDelayMs": 0, "seedCount": 2 } }
+
+// 请求：{"timeoutSeconds":8}
+{ "requestOverrides": { "applied": ["timeoutseconds"], "ignored": [] },
+  "effective": { "timeoutSeconds": 8, "seedCount": 2 } }   // 其余仍取配置文件
+```
+
+请求体不是 JSON 对象、或键值类型对不上（`{"timeoutSeconds":"abc"}`）现在回 400 并说明原因，不再按默认值闷头启动。
+
+实测（假站两页：`/ok` 正常、`/slow-header` 睡 6s 才回响应头；`basic:timeoutSeconds=2`、`maxConcurrentTasks=1`、`maxRetries=0`）：
+
+| 轮次 | 请求体 | 响应里的 `effective.timeoutSeconds` | 结果 |
+| --- | --- | --- | --- |
+| 第一轮 | `{}` | 2（以前是 30） | `/slow-header` 三次尝试全部 `TimeoutHeader`，账本文案「请求超时：2s 内没有收到响应头」 |
+| 第二轮 | `{"timeoutSeconds":8}` | 8，`applied=["timeoutseconds"]` | 同一页面一次访问即在 6~7s 内成功，`runtime.total=0`、`errors/recent` 空 |
+
+> **边界**：① `RequestDelay` 仍是「只收紧不放松」，请求体只能把间隔调大，调小改 `appsettings.json`（这条不变，见 `configAudit.note`）；② 页面按钮（SignalR）本来就按配置文件启动，本次只统一了接口这条；③ 配置服务未注册的宿主（嵌入式自建）没有基线可回落，仍用代码默认值，但那条路径不再假装读了配置；④ 超时阈值同时受 `HttpClient.Timeout` 兜底，两者先到点的生效——`AdvancedDownloader` 的 `RequestTimeout` 会把本轮值夹到 1~300 秒。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。

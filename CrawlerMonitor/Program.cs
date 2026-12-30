@@ -105,21 +105,22 @@ internal class Program
 
         capabilityLogger.LogInformation("能力自检完成，整体状态: {Status}", capabilityReport.Status);
 
-        // 反爬检测的开关有两条来路，而其中一条从来是死的：
+        // 反爬检测的开关有两条来路，历史上只有一条是活的：
         // appsettings 的 crawlerConfig:AntiBot:enableDetection 要经 AdvancedCrawlConfiguration 进下载器，
-        // 但本宿主调的是 AddAdvancedCrawler()（不带 configure），容器里那份是出厂默认对象，
-        // 于是这个配置项写了也白写。真正生效的是 control/start 请求体里的 enableAntiBotDetection。
-        // 这里只把事实说清楚，不擅自把 appsettings 的值接上 —— 那等于替部署决定"升级后默认开检测"。
+        // 但本宿主调的是 AddAdvancedCrawler()（不带 configure），容器里那份是出厂默认对象。
+        // 现在两条启动入口（页面 SignalR 与 POST control/start）都先按 appsettings 重建运行配置再启动，
+        // 所以这个配置项生效；容器里那份出厂默认只影响"直接拿容器对象启动"的代码路径。
+        // 这里仍把两者的差异报出来，免得以后有人照着容器对象判断"配置没接上"。
         var antiBotConfigured = app.Configuration["crawlerConfig:AntiBot:enableDetection"];
         var antiBotInContainer = app.Services.GetRequiredService<CrawlerFramework.CrawlerEntity.Configuration.AdvancedCrawlConfiguration>()
             .EnableAntiBotDetection;
         if (bool.TryParse(antiBotConfigured, out var antiBotFromFile) && antiBotInContainer != antiBotFromFile)
         {
-            capabilityLogger.LogWarning(
-                "appsettings 的 crawlerConfig:AntiBot:enableDetection={FromFile} 不生效：容器里的 AdvancedCrawlConfiguration 是出厂默认（{InContainer}）。"
-                + "要按轮次控制请用 control/start 的 enableAntiBotDetection",
-                antiBotFromFile,
-                antiBotInContainer ?? false);
+            capabilityLogger.LogInformation(
+                "容器内的 AdvancedCrawlConfiguration.EnableAntiBotDetection 是出厂默认（{InContainer}），与配置文件的 {FromFile} 不同；"
+                + "两条启动入口（页面/control/start）都按配置文件重建运行配置，因此以配置文件的值为准，此差异只影响直接使用容器对象的代码路径",
+                antiBotInContainer ?? false,
+                antiBotFromFile);
         }
 
         // 存储初始化原来在这里 await：SQLite/文件是毫秒级看不出问题，MySQL 冷启动要 1~2 分钟，
