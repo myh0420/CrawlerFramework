@@ -643,10 +643,24 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
     /// </summary>
     /// <param name="urls">要添加的种子URL列表.</param>
     /// <returns>任务完成时的任务.</returns>
+    /// <summary>
+    /// Gets 最近一次 <see cref="AddSeedUrlsAsync"/> 真正被调度器接受的种子条数.
+    /// </summary>
+    /// <remarks>
+    /// 用于把"启动成功"和"实际有活可干"分开：种子全部被拒（已完成/页数预算为 0）时，
+    /// 接口不该只回一句"已启动"。
+    /// </remarks>
+    public int LastSeedAcceptedCount { get; private set; }
+
+    /// <summary>
+    /// 添加种子 URL.
+    /// </summary>
+    /// <param name="urls">种子 URL 集合.</param>
+    /// <returns>真正被接受的条数；全被拒时为 0.</returns>
     /// <remarks>
     /// 将种子URL添加到爬取队列中，用于初始化爬取。.
     /// </remarks>
-    public async Task AddSeedUrlsAsync(IEnumerable<string> urls)
+    public async Task<int> AddSeedUrlsAsync(IEnumerable<string> urls)
     {
         // 先校验再入队：非法种子以前会被原样塞进队列，下载器解析失败、重投、进死信，
         // 而 API 早就回了 "started successfully"（谎报成功）。校验器抛 ArgumentException，
@@ -654,7 +668,8 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
         var seedUrls = Validation.SeedUrlValidator.Normalize(urls);
         if (seedUrls.Count == 0)
         {
-            return;
+            this.LastSeedAcceptedCount = 0;
+            return 0;
         }
 
         var seedRequests = seedUrls.Select(url => new CrawlRequest
@@ -665,6 +680,8 @@ public partial class CrawlerEngine : IDisposable, IAsyncDisposable
         }).ToList();
 
         var addedCount = await this.scheduler.AddUrlsAsync(seedRequests);
+        this.LastSeedAcceptedCount = addedCount;
         this.logger.LogInformation("Added {AddedCount} seed URLs out of {TotalCount}", addedCount, seedRequests.Count);
+        return addedCount;
     }
 }

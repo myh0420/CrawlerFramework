@@ -37,6 +37,16 @@ public partial class CrawlerEngine
     public async Task StartAsync(AdvancedCrawlConfiguration config, string? jobId = null)
     {
         ArgumentNullException.ThrowIfNull(config);
+
+        // 上一轮还在跑时先停掉：否则 StartAsync(workerCount) 会因为 isRunning 直接 return，
+        // 而下面的种子入队照样被调度器的"已完成"状态拒收 —— 面板上只看到"已启动、0 条"。
+        // 这一步放在最前面：先停再改任何本轮状态，避免半停半起的混合态。
+        if (this.CurrentStatus == CrawlerStatus.Running)
+        {
+            this.logger.LogWarning("开始新一轮前，先停止仍在运行的上一轮（control/start 的语义是「开新一轮」，不是「追加」）");
+            await this.StopAsync().ConfigureAwait(false);
+        }
+
         this.currentConfig = config;
 
         // 种子先校验，再动任何状态：非法种子必须在引擎启动之前拒掉。
@@ -278,6 +288,11 @@ public partial class CrawlerEngine
         var retryPolicy = config.RetryPolicy;
         this.runRetryableStatusCodes = retryPolicy?.RetryableStatusCodes is { Length: > 0 } codes ? codes : null;
 
+        // 调度器重投预算与下载器内部重试同源。以前这里只接了下载器：
+        // request.MaxRetries 只有构造默认 3，配置写 0 时下载器不内部重试、
+        // 调度器照样把同一页重投 3 次，站点看到 4 次请求。
+        this.scheduler.ApplyRetryPolicy(retryPolicy?.MaxRetries);
+
         if (this.downloader is IRetryPolicySink retrySink)
         {
             var policy = retryPolicy;
@@ -289,8 +304,11 @@ public partial class CrawlerEngine
 
             if (policy?.MaxRetries is int maxRetries)
             {
+                // 两层的账分开报：下载器内部重试与调度器重投各用一份预算，
+                // 最坏情况下同一个 URL 的请求数 = (1+maxRetries) × (1+maxRetries)。
                 this.logger.LogInformation(
-                    "本轮重试次数：{Count}（请求体 retryPolicy.maxRetries）",
+                    "本轮重试上限：每个 URL 下载器内部 {Inner} 次、调度器重投 {Outer} 次（都取 retryPolicy.maxRetries）",
+                    maxRetries,
                     maxRetries);
             }
 
@@ -355,6 +373,11 @@ public partial class CrawlerEngine
                 // 否则同一个站点第二次跑会整站被判成重复、正文全空
                 this.duplicateTracker.Reset();
                 this.duplicatesByGroup.Clear();
+
+                // 调度器的 URL 状态同样是"单轮"语义：上一轮抓过的种子在 _urlStates 里是 Done/Failed，
+                // 新一轮 AddUrlAsync 会被直接拒收 → "已启动、零条入队"。以前只清了去重那一半，
+                // 同一进程里"停止 → 再开始"必然踩到。
+                this.scheduler.ResetRunState();
 
                 // 初始化组件必须先于写状态：存储未初始化时连接尚未打开，
                 // 先写状态会得到 "Connection must be valid and open"（MySQL 实测）

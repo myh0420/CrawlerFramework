@@ -1586,6 +1586,64 @@ Invoke-RestMethod 'http://127.0.0.1:5391/api/Monitor/diagnostics/thin?top=20'
 
 > **边界**：① `RequestDelay` 仍是「只收紧不放松」，请求体只能把间隔调大，调小改 `appsettings.json`（这条不变，见 `configAudit.note`）；② 页面按钮（SignalR）本来就按配置文件启动，本次只统一了接口这条；③ 配置服务未注册的宿主（嵌入式自建）没有基线可回落，仍用代码默认值，但那条路径不再假装读了配置；④ 超时阈值同时受 `HttpClient.Timeout` 兜底，两者先到点的生效——`AdvancedDownloader` 的 `RequestTimeout` 会把本轮值夹到 1~300 秒。
 
+### 7.10.3 `maxRetries=0` 真的只打一次，以及"再点开始"不再零抓
+
+这一段是把 7.10.2 实测里发现的两个"账对不上"补齐了。
+
+**问题一：`maxRetries=0` 仍然把同一页打了 4 次。**
+
+同一个 URL 的重试其实是两笔独立的账，以前只有一笔接了配置：
+
+| 层级 | 谁在做 | 预算来源 | `maxRetries=0` 时 |
+| --- | --- | --- | --- |
+| 下载器内部重试 | `AdvancedDownloader` 的重试循环 | 读 `retryPolicy.maxRetries`（第 85 项已接线） | 0 → 不重试 ✅ |
+| 调度器重投 | `PriorityScheduler.FailAsync` 判 `request.RetryCount >= request.MaxRetries` | `request.MaxRetries` 只有构造默认 **3**，**从来没被配置写过** | 仍重投 3 次 ❌ |
+
+所以"0 就是不重试"只对了一半：站点看到 1 次下载 + 3 次重投 = **4 次请求**，账本上是 3 条 `deferred` + 1 条终局失败。这与"配 0 却没关住"的直觉完全相反。
+
+修法：`IScheduler` 加 `ApplyRetryPolicy(int? maxRetries)`（默认空实现，不打断只实现部分能力的调度器与 mock），`PriorityScheduler` 在入队与重投前把这个预算盖到请求对象上。引擎在一轮开始时与下载器同一处下发，日志改成两层各报一个数。
+
+**总请求数怎么算**：`（1 + 下载器内部重试）×（1 + 调度器重投）`，两层各用一份预算，**逐层相乘不是相加**。`control/start` 的响应现在直接给账：
+
+```json
+"effective": {
+  "retryBudget": {
+    "maxRetries": 0,
+    "downloaderRetriesPerUrl": 0,
+    "schedulerRetriesPerUrl": 0,
+    "worstCaseAttemptsPerUrl": 1
+  }
+}
+```
+
+**问题二：同一进程里"再点一次开始"静默零抓。**
+
+`PriorityScheduler._urlStates` 是"这个 URL 现在处于什么状态"（Queued / Processing / Done / Failed），它整进程生命周期不清。于是第二轮开始时，两个种子都还是 `Done`，`EnqueueCore` 的"已在队列中/已完成/已进死信都不再重复入队"判据直接把它们拒收——接口回"已启动"，站点一次都没被打。
+
+去重那边早有同样的"单轮语义"清理（`duplicateTracker.Reset()`，注释写得很清楚："上一轮登记过的指纹不能带到这一轮"），调度器这一半漏了。现在补上 `ResetRunState()`：清 `_urlStates`、完成顺序表、主队列与延迟队列残留、页数预算计数。
+
+还有一条更隐蔽的：上一轮**仍在运行**时再点开始。`CrawlerEngine.StartAsync(config)` 里调 `StartAsync(workerCount)` 会因为 `isRunning` 直接 `return`，而外面的种子入队照样跑——同样得到"已启动、0 条"。现在 `StartAsync(config)` 开头先判 `Running` 就 `StopAsync()` 再起（语义：`control/start` 是「开新一轮」，不是「追加」）。
+
+同时 `control/start` 的响应补两个字段，让这种情形不再需要看站点日志才发现：
+
+```json
+{ "message": "已启动", "acceptedSeeds": 2, "seedHint": null }
+// 种子全被拒时：acceptedSeeds=0，seedHint="已启动，但 0 个起始网址被接受：它们要么本轮页数预算已满，要么被判成重复 URL……"
+```
+
+实测（假站 `/ok` 正常、`/slow-header` 睡 6s 才回响应头；`timeoutSeconds=2`、`maxConcurrentTasks=1`、`maxRetries=0`、`Headless.enabled=false`，同一个进程连点两次开始）：
+
+| 场景 | `acceptedSeeds` | 站点点名 | 账本 |
+| --- | --- | --- | --- |
+| 修复前·第一轮 | 2 | `/ok` 1 次、`/slow-header` **4 次**（1 次下载 + 3 次重投） | 3 条重投记录 + 1 条终局失败 |
+| 修复前·第二轮 | **0** | 没有任何新请求 | 空转（接口仍回"已启动"） |
+| 修复后·第一轮 | 2 | `/ok` 1 次、`/slow-header` **1 次** | `runtime.total=1`、`timeoutHeader=1`、`deferredTotal=0` |
+| 修复后·第二轮（第一轮仍 `isRunning=true`） | 2 | `/ok`、`/slow-header` 各新增 1 次 | 同上 |
+
+`recentUrls` 也跟着正常了：修复前后对比，`127.0.0.1:8130/ok` 的 `processedAt` 从"第一轮的时间"推进到最新一轮——**它以前看着像"没抓"，是因为真的没抓**，不是排序写错。
+
+> **边界**：① 两层的账仍是两份预算，`maxRetries=3` 时最坏 16 次请求（现状如此，本次只让数字可见、让 0 真的等于 0；要不要把两层合并成"总次数"是另一个产品决定）；② 失败页不会出现在 `recentUrls`（进的是错误统计），不能拿它判断"这一页抓没抓"；③ 跨轮去重仍按轮清零，第二轮同内容页面会完整重存，不会被判重复——那是既有语义，本次没动；④ 自动停止（`enableAutoStop`）不保证一轮抓完就 `isRunning=false`，所以"再点开始"必须先停再起这条路是常态而非边角。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。

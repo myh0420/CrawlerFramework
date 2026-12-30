@@ -98,6 +98,11 @@ public class PriorityScheduler : IScheduler
     private int _acceptedUrlCount;
 
     /// <summary>
+    /// 本轮每个 URL 的调度重投预算；null 表示没表态，沿用请求对象上的默认值（3）
+    /// </summary>
+    private int? _runMaxRetries;
+
+    /// <summary>
     /// 每完成多少个 URL 落一次状态快照
     /// </summary>
     private const int SnapshotEveryNCompletions = 200;
@@ -381,6 +386,8 @@ public class PriorityScheduler : IScheduler
     /// <returns>是否被接受入队</returns>
     private bool EnqueueCore(CrawlRequest request, string normalizedUrl, bool immediate, bool isRetry = false, TimeSpan? delay = null)
     {
+        this.ApplyRetryBudget(request);
+
         var priority = CalculatePriority(request);
 
         _queueLock.EnterWriteLock();
@@ -936,6 +943,10 @@ public class PriorityScheduler : IScheduler
             return Task.FromResult(false);
         }
 
+        // 预算优先于请求上的旧值：请求对象的 MaxRetries 只有构造默认 3，
+        // 不在这里盖掉的话，"本轮 maxRetries=0"仍然会重投 3 次。
+        this.ApplyRetryBudget(request);
+
         if (request.RetryCount >= request.MaxRetries)
         {
             _urlStates[request.Url] = UrlState.Failed;
@@ -971,6 +982,59 @@ public class PriorityScheduler : IScheduler
             reason);
 
         return Task.FromResult(true);
+    }
+
+    /// <summary>
+    /// 按本轮运行配置设置每个 URL 的调度重投预算
+    /// </summary>
+    /// <param name="maxRetries">额外重投次数；null 表示沿用原值（请求上的默认 3）</param>
+    /// <remarks>
+    /// 这条预算只决定"下载器最终失败之后，调度器还让不让它回队列"，
+    /// 与下载器内部的重试循环是两笔独立的账：<c>maxRetries=0</c> 时下载器一次都不重试，
+    /// 调度器也不再重投，站点只会看到 1 次请求。
+    /// </remarks>
+    public void ApplyRetryPolicy(int? maxRetries)
+    {
+        // 负数按 0 处理：写成 -1 会让判定 <c>RetryCount >= MaxRetries</c> 一开始就成立，
+        // 表面是"永不重投"，实际与 0 等价，没必要让配置里出现一个更容易误读的值
+        _runMaxRetries = maxRetries is null ? null : Math.Max(0, maxRetries.Value);
+    }
+
+    /// <summary>
+    /// 清掉上一轮遗留的 URL 状态、队列残留与页数预算
+    /// </summary>
+    /// <remarks>
+    /// 以前这些记录整进程生命周期不清：同一进程里"停止 → 再开始"，所有抓过的种子
+    /// 都会因为"已在 _urlStates 里"被 <see cref="EnqueueCore"/> 拒收，接口仍回"已启动"，
+    /// 面板上只看到"启动了、一页没抓"。去重那边早有单轮清理，这里补调度器这一半。
+    /// </remarks>
+    public void ResetRunState()
+    {
+        _queueLock.EnterWriteLock();
+        try
+        {
+            _urlStates.Clear();
+            _completionOrder.Clear();
+            _priorityQueue.Clear();
+            _delayedQueue.Clear();
+            Interlocked.Exchange(ref _acceptedUrlCount, 0);
+        }
+        finally
+        {
+            _queueLock.ExitWriteLock();
+        }
+    }
+
+    /// <summary>
+    /// 把本轮预算盖到请求对象上
+    /// </summary>
+    /// <param name="request">即将入队或重投的请求</param>
+    private void ApplyRetryBudget(CrawlRequest request)
+    {
+        if (_runMaxRetries is int budget)
+        {
+            request.MaxRetries = budget;
+        }
     }
 
     /// <summary>

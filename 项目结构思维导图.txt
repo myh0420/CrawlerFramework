@@ -1364,3 +1364,27 @@ CrawlerMonitor
 11. 测试：新增 CrawlRunRequestBinderTests 18 例（空对象/缺失 body/局部覆盖/大小写/种子覆盖/显式空种子/嵌套合并/存储键 ignored/未知键 ignored/非法 JSON/非对象字面量/类型错/基线不被改写），CrawlerCore.Tests 1119 → 1137 全通过。
 12. 实测（假站 /ok 与 6s 迟回的 /slow-header，basic:timeoutSeconds=2、并发1、maxRetries=0）：body {} → effective.timeoutSeconds=2（旧为 30），/slow-header 三次尝试全 TimeoutHeader，账本文案「请求超时：2s 内没有收到响应头」；body {"timeoutSeconds":8} → applied=["timeoutseconds"]，同页面一次访问 6~7s 内成功，runtime.total=0、errors/recent 空。
 13. 边界：RequestDelay 仍只收紧不放松（调小仍要改 appsettings）；页面按钮走 SignalR 本就按配置启动，本项只统一接口这条；配置服务未注册的宿主没有基线，仍用代码默认值但不再假装读了配置；超时同时受 HttpClient.Timeout 兜底，先到点的生效。
+
+【第103项】调度器重投同样受 maxRetries 约束：「0 就是不重试」这次真的成立（2026-12-30，未发版）
+1. 起因：第102项实测里 maxRetries=0，站点却记到 4 次 GET /slow-header。site103.log 逐条比对确认不是重复日志。
+2. 根因：同一 URL 的重试有两笔账，只有一笔接了配置。下载器内部循环读 retryPolicy.maxRetries（第85项接线）；调度器 PriorityScheduler.FailAsync 判的是 request.RetryCount >= request.MaxRetries，而 CrawlRequest.MaxRetries 只有构造默认 3，全仓无任何写入点。于是配置写 0 只关掉了前者，后者仍重投 3 次。
+3. 接口扩展：IScheduler 增加默认接口方法 void ApplyRetryPolicy(int? maxRetries) {}，默认空实现，避免打断只实现部分能力的调度器与既有 mock（与 ApplyUrlFilter/SetMaxPages 同一套路）。
+4. 实现：PriorityScheduler 加字段 _runMaxRetries（可空）；ApplyRetryPolicy 收到负数用 Math.Max(0,…) 收敛；私有 ApplyRetryBudget(CrawlRequest) 把预算盖到请求对象上，在 EnqueueCore 顶部与其调用链里的重投入口各调用一次，保证新入队与重投两条路径口径一致。
+5. 接线：CrawlerEngine.Lifecycle 在 retrySink 块之前调用 scheduler.ApplyRetryPolicy(retryPolicy?.MaxRetries)；日志文案改为「本轮重试上限：每个 URL 下载器内部 N 次、调度器重投 M 次」，两个数分别可见。
+6. 账的口径：两层是逐层相乘，同一 URL 最坏请求数 =（1+下载器内部）×（1+调度器重投）。maxRetries=3 时最坏 16 次——这是既有行为，不是本项引入；本项只让 0 等于 0、让数字可见。
+7. 响应可见：MonitorController 新增私有 BuildRetryBudget(config)，在 effective.retryBudget 返回 maxRetries / downloaderRetriesPerUrl / schedulerRetriesPerUrl / worstCaseAttemptsPerUrl 与一句 note。
+8. 测试：新增 PrioritySchedulerRunStateTests 6 例（零预算不重投、预算2重投两次后进死信、无预算保持默认3、负预算收敛到0、ResetRunState 后可重抓同 URL、ResetRunState 清页数预算）；CrawlerCore.Tests 1137 → 1143 全通过。
+9. 实测（site101.py 绑 8130；timeoutSeconds=2、并发1、深度1、maxRetries=0、blockBackoff=false、Headless=false）：acceptedSeeds=2、retryBudget.worstCaseAttemptsPerUrl=1；站点对 /slow-header 只记 1 次（对照第102项时的 4 次）；runtime.total=1、timeoutHeader=1、deferredTotal=0。
+10. 边界：两层预算没有合并成总次数（合并是产品决策，需另立一项）；失败页不进 recentUrls（进错误统计），不能拿它判断抓没抓。
+
+【第104项】同一进程「再点一次开始」不再静默零抓（2026-12-30，未发版）
+1. 起因：第102项报告里另一条线索——/api/Monitor/statistics 的 recentUrls 里同 URL 只留旧那条，第二轮成功抓的页面没出现，看着像「没抓」。
+2. 先排除排序：FileSystemStorage.GetRecentAsync（CrawlerStorage/FileSystemStorage.cs:281）是按 ProcessedAt ?? DiscoveredAt 倒序，urlIndex 按 URL 唯一。排序没有问题。
+3. 真正的病：同一进程第二轮 start 根本不发请求。PriorityScheduler._urlStates（URL→Queued/Processing/Done/Failed）整进程不清，而 EnqueueCore 见到 Done/Failed 直接拒收，两个种子全被挡在队列外。
+4. 对照：去重那半边早有按轮清零的单轮语义（duplicateTracker.Reset() 与 duplicatesByGroup.Clear()，注释写明「上一轮登记过的指纹不能带到这一轮」），调度器这半边漏了。
+5. 接口与实现：IScheduler 增加默认方法 void ResetRunState() {}；PriorityScheduler.ResetRunState() 在 _queueLock 写锁下清 _urlStates、_completionOrder、_priorityQueue、_delayedQueue 残留，并把 _acceptedUrlCount 归零。引擎在 duplicateTracker.Reset() 之后调用。
+6. 第二半（实测才暴露）：上一轮仍 isRunning 时再点开始，StartAsync(config) 里调 StartAsync(workerCount) 因 isRunning 直接 return，外面的种子入队照样跑——同样得到「已启动、0 条」。修法：StartAsync(config) 开头判 CurrentStatus==Running 就先 await StopAsync() 并打 warning，明确 control/start 是「开新一轮」不是「追加」。
+7. 可见性：CrawlerEngine.AddSeedUrlsAsync 改签名 Task<int>（返回被接受条数），新增公开属性 LastSeedAcceptedCount；MonitorController.StartCrawler 响应补 acceptedSeeds 与 seedHint（0 条时说明「页数预算已满或被判成重复 URL」）。
+8. 实测（同进程连点两次开始，timeoutSeconds=2、并发1、maxRetries=0）：修复前第一轮 acceptedSeeds=2 且 /slow-header 被点 4 次、第二轮 acceptedSeeds=0 且站点零新请求；修复后第一轮 acceptedSeeds=2、/slow-header 仅 1 次，20s 后 isRunning 仍为 true，第二轮 acceptedSeeds=2 且站点 /ok 与 /slow-header 各新增 1 次。
+9. recentUrls 复验：127.0.0.1:8130/ok 的 processedAt 推进到最新一轮，证明它以前「看着没抓」是因为真的没抓。
+10. 边界：跨轮去重仍按轮清零，第二轮同内容页面完整重存不判重复（既有语义，未动）；enableAutoStop 不保证一轮抓完就 isRunning=false，所以「先停再起」是常态路径；失败页不进 recentUrls。

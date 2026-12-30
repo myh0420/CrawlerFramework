@@ -197,6 +197,45 @@ public interface IScheduler : ICrawlerComponent
     /// <param name="downloadTimeMs">下载时间（毫秒）</param>
     /// <param name="isSuccess">是否下载成功</param>
     void RecordDomainPerformance(string domain, long downloadTimeMs, bool isSuccess);
+
+    /// <summary>
+    /// 按本轮运行配置设置"每个 URL 的调度重投预算"
+    /// </summary>
+    /// <param name="maxRetries">
+    /// 本轮允许的额外重投次数；null 表示没表态，沿用原来的 3 次。
+    /// </param>
+    /// <remarks>
+    /// <para>
+    /// 以前 <see cref="FailAsync"/> 判的是 <c>request.MaxRetries</c>，而那个字段只有构造默认值 3，
+    /// 从来没有被配置写过：<c>retryPolicy.maxRetries=0</c> 只关掉下载器内部重试，调度器仍会重投 3 次，
+    /// 同一个页面照样被打 4 次——用户按"0 就是不重试"理解必然对不上站点日志。
+    /// </para>
+    /// <para>
+    /// 默认实现为空是为了不打断那些只实现部分能力的调度器（含测试里的 mock）：
+    /// 不实现就维持旧行为，不会因为缺这个钩子编译不了。
+    /// </para>
+    /// </remarks>
+    void ApplyRetryPolicy(int? maxRetries)
+    {
+    }
+
+    /// <summary>
+    /// 清掉上一轮遗留的 URL 状态、队列残留与页数预算，让新一轮从干净状态开始
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 不清理的后果是"点了开始、什么都不抓、还报已启动"：<see cref="AddUrlAsync"/> 见到
+    /// <c>_urlStates</c> 里已有该 URL（Done / Failed）就直接拒收，而上一轮的记录一直在。
+    /// 同一进程里"停止 → 改配置 → 再开始"必然踩到，且面板只显示"已启动、0 条"。
+    /// </para>
+    /// <para>
+    /// 去重的 <c>duplicateTracker</c> 早有同样的"单轮语义"清理（<c>CrawlerEngine.StartAsync</c> 里），
+    /// 这里补的是调度器这一半。默认实现为空：不实现就维持旧行为。
+    /// </para>
+    /// </remarks>
+    void ResetRunState()
+    {
+    }
 }
 
 //public interface IStorage : ICrawlerComponent

@@ -1067,6 +1067,10 @@ public class MonitorController : ControllerBase
             return this.Ok(new
             {
                 message = "已启动",
+                acceptedSeeds = this.crawlerEngine.LastSeedAcceptedCount,
+                seedHint = this.crawlerEngine.LastSeedAcceptedCount == 0
+                    ? "已启动，但 0 个起始网址被接受：它们要么本轮页数预算已满，要么被判成重复 URL（同一轮内同一地址只入队一次）。"
+                    : null,
                 warnings = this.capabilityProbe.Probe(forceRefresh: true).Warnings,
                 requestOverrides = new
                 {
@@ -1082,6 +1086,7 @@ public class MonitorController : ControllerBase
                     maxPages = config.MaxPages,
                     requestDelayMs = config.RequestDelay.TotalMilliseconds,
                     seedCount = config.SeedUrls.Count,
+                    retryBudget = BuildRetryBudget(config),
                 },
                 configAudit = new
                 {
@@ -1109,7 +1114,7 @@ public class MonitorController : ControllerBase
     /// <returns>请求体文本；没有请求体时返回空串.</returns>
     /// <remarks>
     /// 不用 <c>[FromBody]</c> 绑定的原因：绑成对象之后就分不清「没给这个字段」和「给了字段的默认值」，
-    /// 而这正是本项的成因（body 给 {} 被当成 timeoutSeconds=30）。
+    /// 而这正是第 102 项的成因（body 给 {} 被当成 timeoutSeconds=30）。
     /// </remarks>
     private async Task<string> ReadRequestBodyAsync()
     {
@@ -1123,6 +1128,31 @@ public class MonitorController : ControllerBase
         var raw = await reader.ReadToEndAsync().ConfigureAwait(false);
         this.Request.Body.Position = 0;
         return raw;
+    }
+
+    /// <summary>
+    /// 算本轮的重试预算，并把两层的账分开报出来.
+    /// </summary>
+    /// <param name="config">本轮运行配置.</param>
+    /// <returns>重试预算说明对象.</returns>
+    /// <remarks>
+    /// 同一个 URL 的请求数由两层重试叠乘：下载器内部重试（<c>RetryPolicy.maxRetries</c>）
+    /// 与调度器重投（同一个值）。给 <c>worstCaseAttemptsPerUrl</c> 就是为了让"配 3 到底打几次"
+    /// 能一眼算出来，而不是去翻两个项目的代码。设 0 时两层都不重试，站点只会看到 1 次。
+    /// </remarks>
+    private static object BuildRetryBudget(AdvancedCrawlConfiguration config)
+    {
+        // 没表态时两层各自的默认值都是 3（CrawlRequest.MaxRetries 与 AntiBot:retryPolicy 的默认值）
+        var perLayer = config.RetryPolicy?.MaxRetries ?? 3;
+        return new
+        {
+            maxRetries = config.RetryPolicy?.MaxRetries,
+            downloaderRetriesPerUrl = perLayer,
+            schedulerRetriesPerUrl = perLayer,
+            worstCaseAttemptsPerUrl = (perLayer + 1) * (perLayer + 1),
+            note = "同一个 URL 的请求数 = （1+下载器内部重试）×（1+调度器重投）。设 0 表示只打一次；"
+                + "两层各用一份预算，逐层相乘而不是相加。",
+        };
     }
 
     /// <summary>
