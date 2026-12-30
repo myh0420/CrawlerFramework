@@ -29,6 +29,9 @@ internal sealed class MainForm : Form
     private bool _browserOpenedFromTrayHint;
     private string? _profileFallbackReason;
 
+    /// <summary>后端目录是按哪条规则定下来的：环境变量 / 同目录 / 上一层 / 解决方案目录 / 起点。</summary>
+    private static string AppDirectorySource { get; set; } = "起点";
+
     public MainForm()
     {
         var appDirectory = ResolveAppDirectory();
@@ -117,27 +120,14 @@ internal sealed class MainForm : Form
 
     private static string ResolveAppDirectory()
     {
-        // 本地调试用：壳在 bin\Debug、后端在别处时，用环境变量指过去
-        var overrideDirectory = Environment.GetEnvironmentVariable("CRAWLER_DESKTOP_APPDIR");
-        if (!string.IsNullOrWhiteSpace(overrideDirectory) && Directory.Exists(overrideDirectory))
-        {
-            return overrideDirectory;
-        }
-
-        var baseDirectory = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
-        if (File.Exists(Path.Combine(baseDirectory, "CrawlerMonitor.exe")))
-        {
-            return baseDirectory;
-        }
-
-        // 安装形态：壳在 {app}\desktop，后端在 {app}
-        var parent = Directory.GetParent(baseDirectory)?.FullName;
-        if (parent is not null && File.Exists(Path.Combine(parent, "CrawlerMonitor.exe")))
-        {
-            return parent;
-        }
-
-        return baseDirectory;
+        // 规则全在 CrawlerCore.Hosting.DesktopBackendLocator 里（有单测覆盖）：
+        // 环境变量 → 同目录/上一层 {app}\desktop + {app} → 仓库根下的 CrawlerMonitor 输出（开发形态）。
+        var resolution = CrawlerFramework.CrawlerCore.Hosting.DesktopBackendLocator.ResolveAppDirectory(
+            AppContext.BaseDirectory,
+            Environment.GetEnvironmentVariable(
+                CrawlerFramework.CrawlerCore.Hosting.DesktopBackendLocator.AppDirectoryEnvironmentVariable));
+        AppDirectorySource = resolution.Source;
+        return resolution.Directory;
     }
 
     // 浏览器缓存（Chromium profile）默认会被 WebView2 放进 %LOCALAPPDATA%：

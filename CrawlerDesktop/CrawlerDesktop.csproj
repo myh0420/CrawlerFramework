@@ -29,4 +29,12 @@
 		<PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
 	</ItemGroup>
 
+	<!--
+	  壳要用 CrawlerCore 里的 DesktopBackendLocator（找后端目录/端口的那套规则）。
+	  那套规则放在 CrawlerCore 是为了能被 CrawlerCore.Tests 覆盖——界面程序集测试项目引用不了。
+	-->
+	<ItemGroup>
+		<ProjectReference Include="..\CrawlerCore\CrawlerCore.csproj" />
+	</ItemGroup>
+
 </Project>

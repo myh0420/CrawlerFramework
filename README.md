@@ -2105,6 +2105,55 @@ CSS 选择器早在 `SelectorExtractor` 里支持了，但配置页一直没有�
 
 > **边界**：① **桌面壳项目没有单测覆盖**（测试项目只覆盖 CrawlerCore），本项靠真实进程实测，**CI 覆盖不到**。② 已发版的 1.1.0 安装包**仍是旧代码**，要让它也修好得重新打包——本次没有打包（按约定等真机验收后才定版本号）。③ 若后端配置里显式写了 5180 以外的端口，壳现在会**先探测到它并复用**；这条路径用"手动跑 5000"实测过，但"配置写 8899"没有实测。④ 复用已跑后端时，壳关闭**不会**停掉那个不是它拉起的实例（沿用既有语义，`OwnsRunningBackend` 为 false）。
 
+### 7.10.16 把「怎么找后端」从界面层搬进核心层
+
+上一节末尾留了四条边界，这一节逐条收口：
+
+| 上一节的边界 | 现在 |
+| --- | --- |
+| ① 桌面壳没有单测覆盖，CI 覆盖不到 | 找后端的规则下沉到 `CrawlerCore/Hosting/DesktopBackendLocator.cs`，新增 12 条用例（总数 1212 → 1224）；壳改调它，壳内的重复实现删掉 |
+| ② 已发版的 1.1.0 安装包仍是旧代码 | **没解决**：仍未重打包（按约定等真机验收后再定版本号） |
+| ③ 「配置写 5180 以外的端口」没实测 | 实测 `Urls: http://127.0.0.1:8899`：后端只听 8899，壳复用 8899 |
+| ④ 「复用外部后端时关壳不停它」没测 | 实测：壳退出后后端（pid 不变）仍活着，8899 仍监听、`/health` 200 |
+
+**顺手修掉的体验缺口：开发目录双击也能用了**
+
+修前在 `CrawlerDesktop\bin\Debug\net9.0-windows` 双击壳，只会得到「找不到 CrawlerMonitor.exe」——壳和后端不在同一棵子树里（后端在 `CrawlerMonitor\bin\Debug\net9.0\win-x64`）。现在按这个顺序找：
+
+| 顺序 | 规则 | 什么时候命中 |
+| --- | --- | --- |
+| 1 | 环境变量 `CRAWLER_DESKTOP_APPDIR` | 开发时手动指（壳和后端分居两棵树） |
+| 2 | 壳自己那一层有 `CrawlerMonitor.exe` | 后端和壳装在一起 |
+| 3 | 上一层有 `CrawlerMonitor.exe` | 安装形态：`{app}\desktop` + `{app}` |
+| 4 | 顺着 `CrawlerFramework.sln` 回仓库根，在 `CrawlerMonitor` 下各输出里挑 `win-x64` 那份 | 开发形态双击 `bin\Debug\net9.0-windows\CrawlerDesktop.exe` |
+| 5 | 都没有 → 退回起点 | 报错里写清「查找起点」和「怎么用环境变量指过去」，不再只说一句找不到 |
+
+第 4 条特意优先 `win-x64` 输出：`bin\Debug\net9.0\` 下那份 exe 是历史遗留、构建不再更新它，挑中了会「能启动但首页 500」。
+
+**实测（真进程，同一台机器）**
+
+| 场景 | 结果 |
+| --- | --- |
+| 开发形态双击（不设环境变量） | 自动找到 `…\CrawlerMonitor\bin\Debug\net9.0\win-x64`，后端 `Now listening on: http://127.0.0.1:5180`，日志出现 `GET /`、`/api/Monitor/capabilities`、`/api/Monitor/diagnostics/selectors`、`crawlerHub` 长连接 —— 页面确实被 WebView2 加载了 |
+| 关窗（后端是壳自己拉起的） | 弹「是／否／取消」，点「是」后壳与后端一起退出，5180 不再监听（「否」最小化到托盘是既有行为） |
+| 模拟安装布局 `D:\Work\_run117\app\` + `app\desktop\` | 不设环境变量，从 `app\desktop` 启动 → 上一层命中，拉起 `app\CrawlerMonitor.exe`，数据落 `app\crawler_data`，页面 200 |
+| 配置里写 `Urls: http://127.0.0.1:8899` | 后端 `Now listening on: http://127.0.0.1:8899`，5180／5000 都不监听；起壳后**复用 8899**（后端进程仍 1 个、壳的 `desktop-backend.log` 追加 0 行，说明没另起后端），页面请求打到 8899 |
+| 上一条里关壳 | 不弹确认框（后端不是它拉起的，`OwnsRunningBackend` 为 false），壳退出、后端 pid 不变仍存活、8899 `/health` 200 |
+
+**改法**
+
+| 位置 | 改动 |
+| --- | --- |
+| `CrawlerCore/Hosting/DesktopBackendLocator.cs`（新） | 常量 + `ResolveAppDirectory`（返回 `DirectoryResolution(Directory, Source)`，`Source` 取值：环境变量／同目录／上一层／解决方案目录／起点）+ `LocateBackendExe` + `CandidatePorts` + `ResolveConfiguredPorts` + `AddPortFromUrl` |
+| `CrawlerDesktop.csproj` | 加 `ProjectReference` 指向 `CrawlerCore` —— 只为让这套规则能被测试项目引用（壳输出多 447 KB 的 `CrawlerCore.dll`） |
+| `MainForm.ResolveAppDirectory` | 四十多行缩成一次调用，`Source` 记到 `AppDirectorySource` |
+| `BackendLauncher` | 删掉自带的 `LocateBackendExe`／`CandidatePorts`／`ReadConfiguredPorts`／`CollectPorts`／`AddPortFromUrl`，改调 locator；新增 `AppDirectory` 属性供状态栏／报错使用 |
+| `CrawlerCore.Tests/Hosting/DesktopBackendLocatorTests.cs`（新） | 12 条：环境变量优先、忽略不存在的环境变量、同目录、上一层、解决方案目录、`win-x64` 优先（故意让旧 exe 的写入时间更新）、退回起点、只查自身与上一层、候选端口默认两条、配置追加 8899、Kestrel 端点去重、坏 JSON 不抛、端口抠取边界 |
+
+**实现时踩到的坑**：`ResolveAppDirectory` 一开始用 `LocateBackendExe(dir) is not null` 判「同目录」，而 `LocateBackendExe` 会连上一层一起查 —— 于是 `{app}\desktop` 里明明没有 exe，也被判成「同目录」，安装形态落到了错误分支。用例 `ResolveAppDirectory_FindsBackendInParentDirectory` 直接把它抓出来（期望「上一层」、实际「同目录」），改成只查目录本身。
+
+> **仍属未验证**：① 安装包没重打包，装 1.1.0 的用户拿到的仍是旧代码（包括 7.10.14／7.10.15／本节）；② 非 Windows 平台没跑过壳（`EnableWindowsTargeting` 只保证能编译，WinForms 与 WebView2 都不跨平台）；③ 「同目录有 exe」这一支只有用例覆盖，没搭过那种布局实测。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。

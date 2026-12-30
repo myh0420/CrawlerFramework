@@ -1587,3 +1587,23 @@ CrawlerMonitor
 15. 构建踩坑：壳/后端进程没停时 build 报 MSB3027/MSB3021（文件被 CrawlerDesktop 33064 / CrawlerMonitor 28216 锁定）；Stop-Process 走管道 -Name 形式当时被判风险操作、授权超时，改用 Get-Process 取 Id 再 Stop-Process -Id 通过。
 16. 测试：1212 通过 / 0 失败（本项未加用例）。
 17. 边界：桌面壳项目没有单测覆盖（测试项目只覆盖 CrawlerCore），本项靠真实进程实测，CI 覆盖不到；已发版 1.1.0 安装包仍是旧代码，要修好得重新打包（本次没打包，按约定等真机验收）；配置显式写 5180 以外端口的路径用"手动跑 5000"近似验过，"配置写 8899"未实测；复用非自己拉起的外部后端时，壳关闭不会停掉它（OwnsRunningBackend=false）。
+
+【第117项】把「怎么找后端」从界面层搬进核心层（收口第116项的四条边界）
+1. 起因：第116项报告里承认的四条边界——桌面壳无单测覆盖（CI 覆盖不到）、1.1.0 安装包仍是旧代码、配置写 5180 以外端口未真测、复用外部后端时关壳不停它未测；另外开发目录双击只会报"找不到 CrawlerMonitor.exe"。
+2. 改法（新增）：CrawlerCore/Hosting/DesktopBackendLocator.cs 静态类，常量 AppDirectoryEnvironmentVariable / BackendExeName / SolutionFileName / PreferredPort=5180 / BackendDefaultPort=5000。
+3. 改法：ResolveAppDirectory(baseDirectory, overrideDirectory) 返回 DirectoryResolution(Directory, Source)，Source 取值 环境变量 / 同目录 / 上一层 / 解决方案目录 / 起点。
+4. 改法：LocateBackendExe（目录本身 + 上一层）、CandidatePorts（5180 → 5000 → 配置里的）、ResolveConfiguredPorts（urls/Urls/Kestrel:Endpoints:*:Url，坏 JSON 静默跳过）、AddPortFromUrl（正则抠端口，越界与重复挡掉）。
+5. 改法：LocateFromSolutionRoot 顺着 CrawlerFramework.sln 回仓库根；LocateNewestBackendUnder 优先路径含 win-x64 的输出，再按 LastWriteTimeUtc 降序（bin\Debug\net9.0\ 下那份是历史遗留、构建不更新）。
+6. 改法：CrawlerDesktop.csproj 加 ProjectReference 指向 CrawlerCore（只为让规则能被测试引用，壳输出多 447 KB CrawlerCore.dll）。
+7. 改法：MainForm.ResolveAppDirectory 从四十多行缩成一次调用，Source 记到静态属性 AppDirectorySource。
+8. 改法：BackendLauncher 删掉自带的 LocateBackendExe / CandidatePorts / ReadConfiguredPorts / CollectPorts / AddPortFromUrl，改调 locator；新增 AppDirectory 属性；找后端失败的文案补上"用 CRAWLER_DESKTOP_APPDIR 指到后端目录"。
+9. 新用例：CrawlerCore.Tests/Hosting/DesktopBackendLocatorTests.cs 12 条（环境变量优先、忽略不存在的环境变量、同目录、上一层、解决方案目录、win-x64 优先、退回起点、只查自身与上一层、候选端口默认两条、配置追加 8899、Kestrel 端点去重、坏 JSON 不抛、端口抠取边界）。
+10. 实现坑：ResolveAppDirectory 最初用 LocateBackendExe(dir) is not null 判"同目录"，而该函数连上一层一起查 → {app}\desktop 里没有 exe 也被判成"同目录"，安装形态落到错误分支；用例 ResolveAppDirectory_FindsBackendInParentDirectory 抓出来（期望"上一层"实际"同目录"），改成只查目录本身。
+11. 测试：1224 通过 / 0 失败（1212 + 12）。
+12. 实测1（开发形态双击，不设环境变量）：自动找到 …\CrawlerMonitor\bin\Debug\net9.0\win-x64；后端 Now listening on: http://127.0.0.1:5180；5180 监听、5000 不监听；日志出现 GET /、/api/Monitor/capabilities、/api/Monitor/diagnostics/selectors、crawlerHub 长连接——页面确实被 WebView2 加载。
+13. 实测2（关窗，后端是壳自己拉起）：弹「是/否/取消」，点「是」后壳与后端一起退出、5180 不再监听。
+14. 实测3（模拟安装布局 D:\Work\_run117\app\ + app\desktop\）：不设环境变量从 app\desktop 启动 → 上一层命中，拉起 app\CrawlerMonitor.exe，数据落 app\crawler_data，页面 200；布局 367 MB，验完已删。
+15. 实测4（配置写 8899）：后端 Now listening on: http://127.0.0.1:8899，5180/5000 都不听；起壳后复用 8899（后端进程仍 1 个、壳的 desktop-backend.log 追加 0 行），页面请求打到 8899。
+16. 实测5（上一条里关壳）：不弹确认框（OwnsRunningBackend=false），壳退出、后端 pid 不变仍存活、8899 /health 200——第116项边界④由"未测"转"已测"。
+17. 工具踩坑：CloseMainWindow 触发确认框后 SendKeys 'y' 不可靠（AppActivate 未必把焦点给模态框）；改用 EnumWindows 找类 #32770 的对话框、EnumChildWindows 找标题「是(&Y)」的 Button、SendMessage(BM_CLICK=0x00F5) 点中，稳定复现。
+18. 边界（仍未解决）：安装包没重打包，装 1.1.0 的用户拿到的仍是旧代码（含 7.10.14/7.10.15/本节）；非 Windows 平台没跑过壳（EnableWindowsTargeting 只保证编译，WinForms 与 WebView2 都不跨平台）；"同目录有 exe"这一支只有用例覆盖，没搭过那种布局实测。

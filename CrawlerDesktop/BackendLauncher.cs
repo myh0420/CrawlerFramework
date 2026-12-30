@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net.Http;
 using System.Net.Sockets;
+using CrawlerFramework.CrawlerCore.Hosting;
 
 namespace CrawlerFramework.CrawlerDesktop;
 
@@ -16,20 +17,17 @@ namespace CrawlerFramework.CrawlerDesktop;
 internal sealed class BackendLauncher : IDisposable
 {
     private const string HealthPath = "/health";
-    private const string BackendExeName = "CrawlerMonitor.exe";
 
-    // 修前这里写死 BaseUrl/Port = 5180，而拉起后端时**没传 --urls**：
-    // 后端按自己的 appsettings 走 ASP.NET 默认端口 5000，壳却在 5180 上等 /health，
-    // 于是"后端明明起来了、页面也能开"，壳却在 120 秒后报"后端没有就绪"。
-    private const int PreferredPort = 5180;
-    private const int BackendDefaultPort = 5000;
+    // 端口与"后端在哪"的规则都在 CrawlerCore.Hosting.DesktopBackendLocator（有单测覆盖）：
+    // 修前这里是写死的 BaseUrl/Port = 5180，而拉起后端时又没传 --urls，
+    // 后端按自己的 appsettings 走到 ASP.NET 默认 5000，壳在 5180 上等一个不存在的 /health。
     private const int HealthTimeoutSeconds = 120;
     private const int HealthPollMilliseconds = 700;
 
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(3) };
 
     private readonly string _appDir;
-    private int _port = PreferredPort;
+    private int _port = DesktopBackendLocator.PreferredPort;
     private Process? _process;
     private StreamWriter? _logWriter;
     private BackendJob? _job;
@@ -38,6 +36,9 @@ internal sealed class BackendLauncher : IDisposable
     /// <summary>初始化一个后端启动器。</summary>
     /// <param name="appDir">后端所在目录（也是后端的工作目录，<c>crawler_data</c> 落在这里）。</param>
     public BackendLauncher(string appDir) => _appDir = appDir;
+
+    /// <summary>后端所在目录（状态栏/报错时用来说清"到底在找哪儿"）。</summary>
+    public string AppDirectory => _appDir;
 
     /// <summary>监控页地址（端口由 <see cref="EnsureBackendAsync"/> 定下来后固定）。</summary>
     public string AppUrl => $"http://127.0.0.1:{_port}";
@@ -106,7 +107,7 @@ internal sealed class BackendLauncher : IDisposable
         // 先看有没有已经在跑的本产品后端：壳偏好的 5180、后端默认的 5000、配置文件里写的端口，
         // 谁健康就复用谁。修前只认 5180，于是"后端自己在 5000 上跑得好好的"会被判成"没后端"，
         // 壳再拉一个实例、继续在 5180 上死等 120 秒——用户看到的就是"明明能开页面，壳却说连不上"。
-        var candidates = this.CandidatePorts();
+        var candidates = DesktopBackendLocator.CandidatePorts(_appDir);
         foreach (var candidate in candidates)
         {
             if (await IsBackendHealthyAsync(candidate, cancellationToken).ConfigureAwait(false))
@@ -116,16 +117,18 @@ internal sealed class BackendLauncher : IDisposable
             }
         }
 
-        var exePath = LocateBackendExe();
+        var exePath = DesktopBackendLocator.LocateBackendExe(_appDir);
         if (exePath is null)
         {
             throw new FileNotFoundException(
-                $"找不到 {BackendExeName}。桌面窗口需要和主程序装在同一个目录树里（壳在 desktop 子目录、后端在上一层）。" + Environment.NewLine +
-                $"当前查找起点：{_appDir}");
+                $"找不到 {DesktopBackendLocator.BackendExeName}。桌面窗口需要和主程序装在同一个目录树里"
+                + "（壳在 desktop 子目录、后端在上一层），或者用环境变量 "
+                + $"{DesktopBackendLocator.AppDirectoryEnvironmentVariable} 指到后端目录。" + Environment.NewLine
+                + $"当前查找起点：{_appDir}");
         }
 
         // 端口被别的程序占着时不要硬启：硬启只会得到 "address already in use"，用户看不懂
-        _port = PreferredPort;
+        _port = DesktopBackendLocator.PreferredPort;
         if (await IsPortListeningAsync(_port, cancellationToken).ConfigureAwait(false))
         {
             throw new InvalidOperationException(
@@ -157,106 +160,6 @@ internal sealed class BackendLauncher : IDisposable
 
         throw new TimeoutException(
             $"{HealthTimeoutSeconds} 秒内端口 {_port} 上的后端没有就绪。日志见 {LogDirectory}。");
-    }
-
-    /// <summary>
-    /// 可能的端口，按优先级：壳偏好的 5180 → 后端默认的 5000 → 后端 appsettings 里写的。
-    /// 去重保序，最多取前几个，避免拿一堆端口去做 700ms×N 的探测。
-    /// </summary>
-    /// <returns>候选端口。</returns>
-    private List<int> CandidatePorts()
-    {
-        var ports = new List<int> { PreferredPort, BackendDefaultPort };
-        foreach (var configured in this.ReadConfiguredPorts())
-        {
-            if (!ports.Contains(configured))
-            {
-                ports.Add(configured);
-            }
-        }
-
-        return ports;
-    }
-
-    /// <summary>
-    /// 从后端的 appsettings 里读监听端口（<c>urls</c>/<c>Urls</c> 与 <c>Kestrel:Endpoints:*:Url</c>）。
-    /// 读不懂就返回空——这里只是"多一个候选"，不该因为它抛异常把启动拦住。
-    /// </summary>
-    /// <returns>配置里出现的端口。</returns>
-    private List<int> ReadConfiguredPorts()
-    {
-        var ports = new List<int>();
-        foreach (var fileName in new[] { "appsettings.json", "appsettings.Production.json" })
-        {
-            var path = Path.Combine(_appDir, fileName);
-            if (!File.Exists(path))
-            {
-                continue;
-            }
-
-            try
-            {
-                using var document = System.Text.Json.JsonDocument.Parse(
-                    File.ReadAllText(path),
-                    new System.Text.Json.JsonDocumentOptions
-                    {
-                        CommentHandling = System.Text.Json.JsonCommentHandling.Skip,
-                        AllowTrailingCommas = true,
-                    });
-
-                CollectPorts(document.RootElement, ports);
-            }
-            catch (Exception ex) when (ex is System.Text.Json.JsonException or IOException)
-            {
-                // 配置文件坏了由后端自己报（它有一整套错误提示），壳这边忽略即可
-            }
-        }
-
-        return ports;
-    }
-
-    private static void CollectPorts(System.Text.Json.JsonElement root, List<int> ports)
-    {
-        foreach (var key in new[] { "urls", "Urls" })
-        {
-            if (root.TryGetProperty(key, out var value) && value.ValueKind == System.Text.Json.JsonValueKind.String)
-            {
-                AddPortFromUrl(value.GetString(), ports);
-            }
-        }
-
-        if (!root.TryGetProperty("Kestrel", out var kestrel)
-            || !kestrel.TryGetProperty("Endpoints", out var endpoints)
-            || endpoints.ValueKind != System.Text.Json.JsonValueKind.Object)
-        {
-            return;
-        }
-
-        foreach (var endpoint in endpoints.EnumerateObject())
-        {
-            if (endpoint.Value.ValueKind == System.Text.Json.JsonValueKind.Object
-                && endpoint.Value.TryGetProperty("Url", out var url)
-                && url.ValueKind == System.Text.Json.JsonValueKind.String)
-            {
-                AddPortFromUrl(url.GetString(), ports);
-            }
-        }
-    }
-
-    private static void AddPortFromUrl(string? url, List<int> ports)
-    {
-        if (string.IsNullOrWhiteSpace(url))
-        {
-            return;
-        }
-
-        foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(url, ":([0-9]{2,5})"))
-        {
-            if (int.TryParse(match.Groups[1].Value, out var port) && port > 0 && port < 65536 && !ports.Contains(port))
-            {
-                ports.Add(port);
-            }
-        }
     }
 
     /// <inheritdoc />
@@ -297,27 +200,6 @@ internal sealed class BackendLauncher : IDisposable
         // 关掉 Job 句柄：即便上面的 Kill 没生效（进程树里有权限异常的孙进程），这里还会再收一次
         _job?.Dispose();
         _job = null;
-    }
-
-    private string? LocateBackendExe()
-    {
-        var sameDir = Path.Combine(_appDir, BackendExeName);
-        if (File.Exists(sameDir))
-        {
-            return sameDir;
-        }
-
-        var parent = Directory.GetParent(_appDir)?.FullName;
-        if (parent is not null)
-        {
-            var inParent = Path.Combine(parent, BackendExeName);
-            if (File.Exists(inParent))
-            {
-                return inParent;
-            }
-        }
-
-        return null;
     }
 
     private void StartBackend(string exePath)
