@@ -204,6 +204,9 @@
 
         <!-- 启动体检：能力缺失（如浏览器未装）只提示，不拦启动 -->
         <div id="capabilityBanner" style="display:none;background:#fff8e1;border-left:4px solid #ffb300;padding:12px 16px;margin:10px 0;border-radius:4px;font-size:14px;color:#5d4037;"></div>
+
+        <!-- 改版告警：字段规则连续多页取不到才亮，避免"抓了一晚上全是空壳"第二天才发现 -->
+        <div id="extractionAlertBanner" style="display:none;background:#fdecea;border-left:4px solid #d32f2f;padding:12px 16px;margin:10px 0;border-radius:4px;font-size:14px;color:#8e1b16;"></div>
         
         <!-- 控制面板 -->
         <div class="control-panel">
@@ -301,6 +304,8 @@
 
         // 图表和数据
         let performanceChart;
+        // 告警轮询计数：5 秒一次太吵，每 6 拍（约 30 秒）刷一次
+        let alertTicks = 0;
         let statsData = {
             timestamps: [],
             memory: [],
@@ -360,11 +365,81 @@
         document.addEventListener('DOMContentLoaded', async function() {
             initializeChart();
             await loadCapabilities();
+            await loadExtractionAlerts();
             await connectSignalR();
             await loadInitialData();
             await refreshServerStatus();
             setInterval(updateStatistics, 5000);
         });
+
+        // 改版告警：后端在"同一字段连续 N 页取不到"时才给 structureAlerts，
+        // 页面只负责把它摆到最显眼的位置，别让用户翻错误统计才发现数据是空的
+        async function loadExtractionAlerts() {
+            const banner = document.getElementById('extractionAlertBanner');
+            if (!banner) return;
+
+            try {
+                const response = await fetch('/api/Monitor/diagnostics/selectors?top=20');
+                if (!response.ok) return;
+
+                const data = await response.json();
+                const alerts = data.structureAlerts || data.StructureAlerts || [];
+                if (alerts.length === 0) {
+                    banner.style.display = 'none';
+                    return;
+                }
+
+                const items = alerts.slice(0, 5)
+                    .map(a => '<li>' + escapeHtml(a.message || a.Message || '') + '</li>')
+                    .join('');
+                const more = alerts.length > 5 ? `<li>还有 ${alerts.length - 5} 条，见 /api/Monitor/diagnostics/selectors</li>` : '';
+
+                banner.innerHTML = '<strong>抽取可能失效：以下字段连续多页没取到，站点大概率改版了</strong>'
+                    + '<ul style="margin:8px 0 0 18px;padding:0;">' + items + more + '</ul>'
+                    + '<div style="margin-top:8px;font-size:13px;">去 <a href="/Config">配置</a> 改选择器（支持 CSS 与 XPath），改完点右边的按钮清空统计重新观测。</div>'
+                    + '<div style="margin-top:8px;"><button id="resetSelectorStats" onclick="resetSelectorDiagnostics()" '
+                    + 'style="background:#d32f2f;color:#fff;border:none;border-radius:4px;padding:6px 12px;cursor:pointer;font-size:13px;">改完了，清空统计</button></div>';
+                banner.style.display = 'block';
+            } catch (error) {
+                console.warn('Extraction alert check failed:', error);
+            }
+        }
+
+        // 清空命中统计：改完选择器后旧告警必须能手动消掉，否则横幅会一直挂着
+        async function resetSelectorDiagnostics() {
+            const button = document.getElementById('resetSelectorStats');
+            if (button) {
+                button.disabled = true;
+                button.textContent = '正在清空…';
+            }
+
+            try {
+                const response = await fetch('/api/Monitor/diagnostics/selectors/reset', { method: 'POST' });
+                if (!response.ok) {
+                    addLogEntry(`清空统计失败：HTTP ${response.status}（该接口只允许本机访问）`, 'error');
+                    if (button) {
+                        button.disabled = false;
+                        button.textContent = '改完了，清空统计';
+                    }
+                    return;
+                }
+
+                addLogEntry('已清空选择器命中统计，后续命中率重新累计', 'success');
+                await loadExtractionAlerts();
+            } catch (error) {
+                addLogEntry('清空统计失败：' + error.message, 'error');
+                if (button) {
+                    button.disabled = false;
+                    button.textContent = '改完了，清空统计';
+                }
+            }
+        }
+
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
 
         // 能力体检：缺浏览器/缺密钥这类问题要在开跑前就摆到页面上
         async function loadCapabilities() {
@@ -439,6 +514,8 @@
                 connection.on('CrawlCompleted', (data) => {
                     addLogEntry(`完成：${pick(data, 'url', 'Url')} · ${formatSize(pick(data, 'contentLength', 'ContentLength'))} · 发现 ${pick(data, 'discoveredUrlCount', 'DiscoveredUrlCount')} 个链接`, 'success');
                     updateUrlList(data);
+                    // 每抓完一页都可能刚好越过"连续未命中"阈值，顺便刷一次告警（不阻塞事件处理）
+                    loadExtractionAlerts();
                 });
 
                 connection.on('CrawlError', (data) => {
@@ -613,6 +690,11 @@
             }
 
             await refreshServerStatus();
+
+            alertTicks = (alertTicks + 1) % 6;
+            if (alertTicks === 0) {
+                await loadExtractionAlerts();
+            }
         }
 
         function updateStatusDisplay(status) {

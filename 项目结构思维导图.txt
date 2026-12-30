@@ -40,8 +40,9 @@
     │   │   ├── BaseExtractors.cs
     │   │   ├── ElementFingerprintMatcher.cs # 元素相似度打分（自愈用）
     │   │   ├── FileSelectorFingerprintStore.cs # 选择器指纹落盘
+    │   │   ├── CssSelectorTranslator.cs     # CSS → XPath 翻译（不引第三方库，子集实现）
     │   │   ├── HtmlTextCollector.cs         # HTML 正文抽取
-    │   │   └── SelectorExtractor.cs         # 配置驱动字段抽取 + XPath 失效自愈
+    │   │   └── SelectorExtractor.cs         # 配置驱动字段抽取（XPath/CSS）+ 失效自愈
     │   ├── Health
     │   │   ├── CrawlerHealthCheck.cs        # /health 依赖的探活
     │   │   └── HealthCheckService.cs
@@ -1303,3 +1304,14 @@ CrawlerMonitor
    - 中文化不能一把替换: 状态值英文枚举同时拼 CSS 类名（.status-running），改中文会让状态灯全退化成灰；错误类型 .error-type-network 同理。新增 statusLabels / errorTypeLabelOf 只做显示映射，语义标识保持英文
    - 实测（第97项）: 本地 5199 逐页核对——首页「抓取监控台」+ 开始抓取/暂停/继续/停止抓取 + 状态「空闲」；配置七标签页（基础/域名/性能/反爬/代理/存储/种子网址）字段与说明全中文；错误统计「空壳页（无正文）」「错误率」等；残留拉丁词仅 CrawlerFramework、robots.txt、目录名、SQLite、示例网址；build 0 错误、单测 1037 通过
    - 工具侧坑: 内置浏览器里 .fade 的 opacity 过渡不推进（无头环境无帧），面板查 DOM 一切正常但 opacity 恒 0；截图时 style.transition='none'; style.opacity='1' 即可，真实浏览器正常
+
+【第98项】CSS 选择器 + 改版告警（2026-12-30，未发版）
+- 起因: 对照公众号文章里 AggPanSearch / ScrapySharp / AngleSharp 的做法，本项目缺"抽取表达能力"与"失效告警"两块
+- 新增: CrawlerCore/Extractors/CssSelectorTranslator.cs（标签/*/#id/.class 整词、属性 [a] = ~= ^= $= *= |=、后代/子代/相邻兄弟/一般兄弟/逗号分组、:first-child/:last-child/:only-child/:nth-child(n|odd|even)/:first-of-type/:last-of-type/:not(简单选择器)；:has 等明确报错）
+- 配置: SelectorFieldRule 新增 Css 字段（填了不再走 XPath，两者都填按 CSS 执行并打警告）；SelectorExtractor 翻译结果进进程内缓存（>512 清空）
+- 关键坑: CrawlerServiceCollectionExtensions.ReadSelectorExtraction 以前要求 XPath 非空才收规则 → 纯 CSS 规则被静默丢弃（页面表现：配了规则 attempts 恒为 0）。已改为 Name 非空且 XPath/Css 至少一个非空
+- 告警: SelectorHitDiagnostics 增加 ConsecutiveMisses（命中清零、Error 不计不清）+ StructureAlertMinConsecutiveMisses=5；快照输出 structureAlertCount / structureAlertHostCount / structureAlerts（level=rule|host，host 级需同域名 ≥2 条规则同时达阈值）
+- 接线: MonitorController diagnostics/selectors 返回新字段并调整 Hint 优先级；首页 index.cshtml 新增 extractionAlertBanner（加载时 + 每抓完一页 + 每 30 秒各刷一次），横幅内嵌「改完了，清空统计」按钮调 POST diagnostics/selectors/reset
+- 实测: 本机静态站 6 页 + 规则 title(h1.title)/price(.price)，关自适应 → price 连续 6 页未命中，alerts=1、横幅显示「127.0.0.1 的字段「price」连续 6 页没取到…」，点清空后 attempts=0、横幅消失；自适应开着时同页 price 被指纹救到 label 节点（hitRate=1、不告警），说明误伤风险来自自适应本身而不是告警
+- 单测: 1037 → 1074（CssSelectorTranslatorTests 18 例、SelectorExtractor CSS 4 例、SelectorHitDiagnostics 告警 7 例）
+- 边界: 标签名按小写匹配；:not 只接受单层简单选择器；阈值 5 是常量未做成配置；告警与统计均为内存态，重启归零

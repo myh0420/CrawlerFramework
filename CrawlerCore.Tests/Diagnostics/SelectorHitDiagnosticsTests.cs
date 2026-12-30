@@ -165,4 +165,137 @@ public sealed class SelectorHitDiagnosticsTests
         Assert.Single(diagnostics.Snapshot(0).Rules);
         Assert.Single(diagnostics.Snapshot(-5).Rules);
     }
+
+    /// <summary>
+    /// 连续未命中不到阈值不算改版：偶发的列表页、登录墙不该报警。
+    /// </summary>
+    [Fact]
+    public void Snapshot_BelowThreshold_NoAlert()
+    {
+        var diagnostics = new SelectorHitDiagnostics();
+
+        for (var i = 0; i < SelectorHitDiagnostics.StructureAlertMinConsecutiveMisses - 1; i++)
+        {
+            diagnostics.Record("a.com", "price", SelectorHitKind.Miss);
+        }
+
+        var snapshot = diagnostics.Snapshot();
+
+        Assert.Equal(0, snapshot.StructureAlertCount);
+        Assert.Empty(snapshot.StructureAlerts);
+    }
+
+    /// <summary>
+    /// 连续未命中达阈值即告警，且消息里要说清是哪个域名、哪条规则、连续几页。
+    /// </summary>
+    [Fact]
+    public void Snapshot_ConsecutiveMisses_TriggersRuleAlert()
+    {
+        var diagnostics = new SelectorHitDiagnostics();
+
+        for (var i = 0; i < SelectorHitDiagnostics.StructureAlertMinConsecutiveMisses; i++)
+        {
+            diagnostics.Record("a.com", "price", SelectorHitKind.Miss, "https://a.com/p/" + i);
+        }
+
+        var snapshot = diagnostics.Snapshot();
+        var alert = Assert.Single(snapshot.StructureAlerts);
+
+        Assert.Equal(1, snapshot.StructureAlertCount);
+        Assert.Equal(1, snapshot.StructureAlertHostCount);
+        Assert.Equal("rule", alert.Level);
+        Assert.Equal("a.com", alert.Host);
+        Assert.Equal(SelectorHitDiagnostics.StructureAlertMinConsecutiveMisses, alert.ConsecutiveMisses);
+        Assert.Contains("price", alert.Message, StringComparison.Ordinal);
+        Assert.Contains("a.com", alert.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 中间命中一次就要把连续计数清零：否则一周里零星几次失败会攒成一条假告警。
+    /// </summary>
+    [Fact]
+    public void Snapshot_HitResetsConsecutiveMisses()
+    {
+        var diagnostics = new SelectorHitDiagnostics();
+
+        for (var i = 0; i < SelectorHitDiagnostics.StructureAlertMinConsecutiveMisses - 1; i++)
+        {
+            diagnostics.Record("a.com", "price", SelectorHitKind.Miss);
+        }
+
+        diagnostics.Record("a.com", "price", SelectorHitKind.Exact);
+        for (var i = 0; i < SelectorHitDiagnostics.StructureAlertMinConsecutiveMisses - 1; i++)
+        {
+            diagnostics.Record("a.com", "price", SelectorHitKind.Miss);
+        }
+
+        var stat = Assert.Single(diagnostics.Snapshot().Rules);
+
+        Assert.Equal(SelectorHitDiagnostics.StructureAlertMinConsecutiveMisses - 1, stat.ConsecutiveMisses);
+        Assert.Empty(diagnostics.Snapshot().StructureAlerts);
+    }
+
+    /// <summary>
+    /// 同一域名多条规则一起哑火要比单条更严重：整站告警排在明细前面，且只算一个域名。
+    /// </summary>
+    [Fact]
+    public void Snapshot_TwoRulesOnSameHost_AddsHostAlert()
+    {
+        var diagnostics = new SelectorHitDiagnostics();
+
+        foreach (var rule in new[] { "price", "title" })
+        {
+            for (var i = 0; i < SelectorHitDiagnostics.StructureAlertMinConsecutiveMisses; i++)
+            {
+                diagnostics.Record("a.com", rule, SelectorHitKind.Miss);
+            }
+        }
+
+        var snapshot = diagnostics.Snapshot();
+
+        Assert.Equal(3, snapshot.StructureAlertCount);
+        Assert.Equal(1, snapshot.StructureAlertHostCount);
+        Assert.Equal("host", snapshot.StructureAlerts[0].Level);
+        Assert.Equal(2, snapshot.StructureAlerts[0].RuleCount);
+    }
+
+    /// <summary>
+    /// 解析异常既不算命中也不算未命中：它不清零连续计数，也不累加，避免把配置错当成改版。
+    /// </summary>
+    [Fact]
+    public void Snapshot_ErrorDoesNotResetOrIncrementConsecutiveMisses()
+    {
+        var diagnostics = new SelectorHitDiagnostics();
+
+        for (var i = 0; i < 3; i++)
+        {
+            diagnostics.Record("a.com", "price", SelectorHitKind.Miss);
+        }
+
+        diagnostics.Record("a.com", "price", SelectorHitKind.Error);
+
+        var stat = Assert.Single(diagnostics.Snapshot().Rules);
+
+        Assert.Equal(3, stat.ConsecutiveMisses);
+        Assert.Equal(1, stat.Errors);
+    }
+
+    /// <summary>
+    /// Reset 之后告警必须跟着消失，否则改完选择器页面还挂着旧警告。
+    /// </summary>
+    [Fact]
+    public void Reset_ClearsAlerts()
+    {
+        var diagnostics = new SelectorHitDiagnostics();
+        for (var i = 0; i < SelectorHitDiagnostics.StructureAlertMinConsecutiveMisses; i++)
+        {
+            diagnostics.Record("a.com", "price", SelectorHitKind.Miss);
+        }
+
+        Assert.NotEmpty(diagnostics.Snapshot().StructureAlerts);
+
+        diagnostics.Reset();
+
+        Assert.Empty(diagnostics.Snapshot().StructureAlerts);
+    }
 }

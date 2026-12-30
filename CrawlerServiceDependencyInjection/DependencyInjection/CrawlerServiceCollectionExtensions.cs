@@ -749,7 +749,12 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
             {
                 var name = ruleSection["Name"];
                 var xpath = ruleSection["XPath"];
-                if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(xpath))
+                var css = ruleSection["Css"];
+
+                // 只填 css 的规则也是合法规则：以前这里要求 xpath 非空，
+                // 纯 CSS 规则会被静默丢掉，页面表现就是"配了选择器却一条统计都没有"
+                if (string.IsNullOrWhiteSpace(name) ||
+                    (string.IsNullOrWhiteSpace(xpath) && string.IsNullOrWhiteSpace(css)))
                 {
                     continue;
                 }
@@ -757,7 +762,8 @@ namespace CrawlerFramework.CrawlerServiceDependencyInjection.DependencyInjection
                 config.Rules.Add(new SelectorFieldRule
                 {
                     Name = name,
-                    XPath = xpath,
+                    XPath = xpath ?? string.Empty,
+                    Css = css,
                     Attribute = ruleSection["Attribute"],
                     Multiple = bool.TryParse(ruleSection["Multiple"], out var multiple) && multiple,
                 });

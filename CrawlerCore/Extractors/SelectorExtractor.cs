@@ -3,6 +3,7 @@
 namespace CrawlerFramework.CrawlerCore.Extractors;
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -13,12 +14,13 @@ using HtmlAgilityPack;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
-/// 配置驱动的字段抽取器：按 XPath 取字段，XPath 失效时用元素指纹自愈.
+/// 配置驱动的字段抽取器：按 XPath 或 CSS 选择器取字段，选择器失效时用元素指纹自愈.
 /// </summary>
 /// <remarks>
 /// 对标 Scrapling 的 adaptive 定位：第一次成功后把节点的结构特征存下来，
 /// 站点改版导致 XPath 取不到时，先试上次的绝对路径，再按结构相似度重找，
 /// 命中后把新路径写回指纹，下一次就不用重新匹配。
+/// CSS 规则在入口处翻译成 XPath 并缓存，后续走同一条路径，指纹机制对两种写法一视同仁。
 /// </remarks>
 public sealed class SelectorExtractor : IContentExtractor, IPlugin
 {
@@ -35,6 +37,12 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
     /// 旧路径命中的是外层容器），所以复用前必须再用指纹核一遍，比全量扫描的阈值更严.
     /// </remarks>
     private const double PathReuseMinScore = 0.7;
+
+    /// <summary>
+    /// CSS → XPath 的翻译缓存：同一条选择器每页都要用，别每页重解析一遍语法.
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, (string? XPath, string? Error)> CssTranslationCache =
+        new(StringComparer.Ordinal);
 
     private readonly SelectorExtractionConfig config;
 
@@ -76,7 +84,7 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
     public string Version => "1.0.0";
 
     /// <inheritdoc/>
-    public string Description => "按 XPath 抽取字段，选择器失效时用元素指纹重定位";
+    public string Description => "按 XPath 或 CSS 抽取字段，选择器失效时用元素指纹重定位";
 
     /// <inheritdoc/>
     public PluginType PluginType => PluginType.Extractor;
@@ -111,14 +119,53 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
         var url = downloadResult?.EffectiveUrl;
         foreach (var rule in this.config.Rules)
         {
-            if (string.IsNullOrWhiteSpace(rule.Name) || string.IsNullOrWhiteSpace(rule.XPath))
+            if (string.IsNullOrWhiteSpace(rule.Name))
+            {
+                continue;
+            }
+
+            var useCss = !string.IsNullOrWhiteSpace(rule.Css);
+            var xpath = rule.XPath;
+
+            if (useCss)
+            {
+                if (!string.IsNullOrWhiteSpace(rule.XPath))
+                {
+                    this.logger.LogWarning(
+                        "字段 {Rule} 同时配置了 xpath 与 css，按 css 执行：{Css}",
+                        rule.Name,
+                        rule.Css);
+                }
+
+                var (translated, error) = TranslateCss(rule.Css!);
+                if (translated == null)
+                {
+                    // CSS 写错属于配置错，别让它伪装成"未命中"，否则会误导成站点改版
+                    result.Data[$"{rule.Name}__error"] = error ?? "CSS 选择器无法翻译";
+                    this.diagnostics?.Record(
+                        host,
+                        rule.Name,
+                        CrawlerFramework.CrawlerEntity.Diagnostics.SelectorHitKind.Error,
+                        url);
+                    this.logger.LogWarning(
+                        "字段 {Rule} 的 CSS 选择器无法翻译（{Host}）：{Css} → {Error}",
+                        rule.Name,
+                        host,
+                        rule.Css,
+                        error);
+                    continue;
+                }
+
+                xpath = translated;
+            }
+            else if (string.IsNullOrWhiteSpace(xpath))
             {
                 continue;
             }
 
             try
             {
-                var nodes = SelectNodes(htmlDocument, rule.XPath);
+                var nodes = SelectNodes(htmlDocument, xpath);
                 var matchMode = nodes.Count > 0 ? "exact" : "miss";
 
                 if (nodes.Count == 0 && this.config.Adaptive)
@@ -132,10 +179,10 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
                 if (nodes.Count == 0)
                 {
                     this.logger.LogInformation(
-                        "字段 {Rule} 在 {Host} 未定位到元素（XPath 失效且未自愈）：{XPath}",
+                        "字段 {Rule} 在 {Host} 未定位到元素（选择器失效且未自愈）：{XPath}",
                         rule.Name,
                         host,
-                        rule.XPath);
+                        xpath);
                     continue;
                 }
 
@@ -181,6 +228,26 @@ public sealed class SelectorExtractor : IContentExtractor, IPlugin
         }
 
         return nodes.Where(node => node.NodeType == HtmlNodeType.Element).ToList();
+    }
+
+    /// <summary>
+    /// 把 CSS 选择器翻译成 XPath（带进程内缓存）.
+    /// </summary>
+    /// <param name="css">CSS 选择器.</param>
+    /// <returns>成功的 XPath，或失败原因.</returns>
+    private static (string? XPath, string? Error) TranslateCss(string css)
+    {
+        // 配置热改会把缓存顶大；上限只是护栏，清了重算成本很低
+        if (CssTranslationCache.Count > 512)
+        {
+            CssTranslationCache.Clear();
+        }
+
+        return CssTranslationCache.GetOrAdd(
+            css,
+            key => CssSelectorTranslator.TryTranslate(key, out var translated, out var error)
+                ? (translated, null)
+                : (null, error));
     }
 
     private static string ResolveHost(string? url)

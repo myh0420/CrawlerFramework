@@ -1350,7 +1350,56 @@ Invoke-RestMethod 'http://127.0.0.1:5391/api/Monitor/diagnostics/selectors?top=2
 
 口径是"规则 × 文档尝试次数"，不是页面数（一页 3 条规则就是 3 次）；`lastGood` 与 `adaptive` 都算救回但成本不同，接口同时给了两个原始计数。`POST /api/Monitor/diagnostics/selectors/reset`（仅回环）改完 XPath 后清零重测。
 
-> **边界**：① 默认关闭时不产生任何样本（`enabled` 会是 `true` 但 `attempts=0`，`hint` 提示去开）；② 只统计 XPath 规则，CSS 选择器与智能抽取不进；③ 内存态、重启归零，`reset` 是全局的不能按域名清。
+> **边界**：① 默认关闭时不产生任何样本（`enabled` 会是 `true` 但 `attempts=0`，`hint` 提示去开）；② XPath 规则与 CSS 规则都统计，智能抽取（AI 辅助）不进；③ 内存态、重启归零，`reset` 是全局的不能按域名清。
+
+### 7.9.1 CSS 选择器：F12 里复制出来的可以直接用
+
+以前 `rules` 只认 XPath，用户手上方便拿到的是 CSS（浏览器「Copy selector」）。现在每条规则多了 `css` 字段，填了就不再走 `xpath`：
+
+```json
+"rules": [
+  { "name": "title", "css": "h1.title" },
+  { "name": "links", "css": "a.item[href^='/p/']", "attribute": "href", "multiple": true },
+  { "name": "price", "xpath": "//div[@class='price']" }
+]
+```
+
+CSS 由 `CssSelectorTranslator` 翻译成 XPath 再交给 HtmlAgilityPack，翻译结果按选择器缓存，同一条规则每页不再重复解析语法。`lastGood` / `adaptive` 指纹自愈对 CSS 规则同样生效——规则类型不影响自愈，影响它的只是"第一次命中时存下的结构特征"。
+
+支持的子集（够覆盖常见站点，超出会明确报错而不是瞎猜）：
+
+| 类别 | 支持 |
+| --- | --- |
+| 基本 | 标签、`*`、`#id`、`.class`（整词匹配，`.btn` 不命中 `btn-primary`） |
+| 属性 | `[attr]`、`=`、`~=`、`^=`、`$=`、`*=`、`\|=`，值可带单/双引号或不带引号 |
+| 关系 | 后代（空格）、子代 `>`、相邻兄弟 `+`、一般兄弟 `~`、逗号分组 |
+| 伪类 | `:first-child`、`:last-child`、`:only-child`、`:nth-child(n\|odd\|even)`、`:first-of-type`、`:last-of-type`、`:not(简单选择器)` |
+| 不支持 | `:has`、`:contains`、`:nth-of-type(an+b)`、`nth-child(2n+1)` 这类公式写法 |
+
+写错的 CSS 记为 `errors` 而不是 `misses`：`misses` 会被改版告警当成"站点变了"，`errors` 只会进日志和错误计数——一条 `div:has(a)` 不该让首页弹"站点改版"。
+
+> **边界**：① 标签名按小写匹配（HAP 解析 HTML 后节点名就是小写）；② `:not()` 只接受单层简单选择器，`div:not(.a .b)` 会报错；③ 同一条规则同时写了 `xpath` 与 `css` 时按 `css` 执行并打一条警告；④ 翻译失败的那条规则本次不产出字段，只在结果里留 `<字段名>__error`。
+
+### 7.9.2 改版告警：别等第二天才发现抓了一晚上空壳
+
+命中率统计回答的是"长期准不准"，但抓取过程中没人会一直盯接口。现在按**连续未命中**判一次：同一 `(域名, 规则)` 连续 5 页都取不到，首页就出一条红色横幅；同域名两条以上规则同时连续哑火，额外加一条整站告警（比单条更像整站改版）。
+
+阈值取 5 的理由：正常站点偶尔有列表页、登录墙这类结构不同的页面，连续 5 页同一字段彻底取不到，基本只剩"改版/换模板"一种解释。
+
+```json
+"structureAlertCount": 1, "structureAlertHostCount": 1, "structureChanged": true,
+"structureAlerts": [{
+  "level": "rule", "host": "127.0.0.1", "ruleCount": 1,
+  "consecutiveMisses": 6, "attempts": 6, "hitRate": 0,
+  "lastUrl": "http://127.0.0.1:8123/p14.html",
+  "message": "127.0.0.1 的字段「price」连续 6 页没取到（累计 6 次、命中率 0%），站点可能改版了"
+}],
+"hint": "有 1 条规则连续 5 页未命中：站点可能改版，按 structureAlerts 去改选择器"
+```
+
+横幅上带一个「改完了，清空统计」按钮，直接调 `POST /api/Monitor/diagnostics/selectors/reset`（仅回环），不用自己去敲命令。
+
+> **边界**：① 阈值是常量 `StructureAlertMinConsecutiveMisses = 5`，没做成可配置——先跑一段时间看误报率再决定要不要放开；② 命中一次（`exact`/`lastGood`/`adaptive` 都算）立刻把连续计数清零；③ `errors` 既不清零也不累加，避免配置错被当成改版；④ 告警是内存态，重启归零；⑤ 只覆盖"配置了 `rules` 且开着抽取"的部署——没配规则的站点本来就没有字段可抽，谈不上改版。
 
 ### 7.10 薄正文诊断：`minContentLength` 终于有人读了
 

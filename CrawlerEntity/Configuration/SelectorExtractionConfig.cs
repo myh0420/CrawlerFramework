@@ -58,6 +58,16 @@ public class SelectorFieldRule
     public string XPath { get; set; } = string.Empty;
 
     /// <summary>
+    /// CSS 选择器（可选）。填了就用它，XPath 不再参与；两者都填时按 CSS 执行并打一条警告.
+    /// </summary>
+    /// <remarks>
+    /// 浏览器 F12 里 Copy selector 出来的就是这种写法（<c>.product .price</c>），
+    /// 由 <c>CssSelectorTranslator</c> 翻译成 XPath 后交给 HtmlAgilityPack。
+    /// 支持的子集见该翻译器的说明，<c>:has</c>、<c>:contains</c> 等不支持。
+    /// </remarks>
+    public string? Css { get; set; }
+
+    /// <summary>
     /// 取节点属性而不是文本（如 href / src / content）；为空取 InnerText.
     /// </summary>
     public string? Attribute { get; set; }

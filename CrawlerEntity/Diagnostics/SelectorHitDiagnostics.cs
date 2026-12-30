@@ -1,5 +1,7 @@
 // CrawlerEntity/Diagnostics/SelectorHitDiagnostics.cs
 using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
 
 namespace CrawlerFramework.CrawlerEntity.Diagnostics;
 
@@ -24,6 +26,20 @@ public sealed class SelectorHitDiagnostics
     /// 最多记录多少条（域名 + 规则）；超出后新条目被丢弃并计数，避免被扫描型爬虫撑爆内存。
     /// </summary>
     public const int MaxEntries = 500;
+
+    /// <summary>
+    /// 连续多少次未命中才算"站点改版"告警.
+    /// </summary>
+    /// <remarks>
+    /// 取 5 是因为正常站点偶尔有列表页、登录墙这类结构不同的页面；
+    /// 连续 5 页同一字段彻底取不到，基本只剩"改版/被换了模板"一种解释。
+    /// </remarks>
+    public const int StructureAlertMinConsecutiveMisses = 5;
+
+    /// <summary>
+    /// 单次快照最多返回多少条告警（首页横幅只展示前几条，其余靠 /diagnostics 接口看）.
+    /// </summary>
+    public const int MaxAlerts = 20;
 
     /// <summary>
     /// 按 (host, rule) 聚合；key 用分隔符拼接，比较时大小写不敏感。
@@ -103,6 +119,8 @@ public sealed class SelectorHitDiagnostics
         var misses = ordered.Sum(stat => stat.Misses);
         var errors = ordered.Sum(stat => stat.Errors);
 
+        var alerts = BuildAlerts(ordered);
+
         return new SelectorHitSnapshot
         {
             Attempts = attempts,
@@ -119,7 +137,38 @@ public sealed class SelectorHitDiagnostics
             RuleHostCount = ordered.Select(stat => stat.Host).Distinct(StringComparer.OrdinalIgnoreCase).Count(),
             DroppedEntries = (int)Interlocked.Read(ref this.dropped),
             Rules = ordered.Take(top).ToList(),
+            StructureAlertCount = alerts.Count,
+            StructureAlertHostCount = alerts.Select(alert => alert.Host).Distinct(StringComparer.OrdinalIgnoreCase).Count(),
+            StructureAlerts = alerts.Take(MaxAlerts).ToList(),
         };
+    }
+
+    /// <summary>
+    /// 按"连续未命中"生成改版告警：整站多条规则一起哑火要排在最前面.
+    /// </summary>
+    /// <param name="ordered">按尝试次数降序的规则统计.</param>
+    /// <returns>告警列表（未截断）.</returns>
+    private static List<StructureAlert> BuildAlerts(IReadOnlyList<SelectorRuleHitStat> ordered)
+    {
+        var alerting = ordered
+            .Where(stat => stat.ConsecutiveMisses >= StructureAlertMinConsecutiveMisses)
+            .ToList();
+
+        var alerts = new List<StructureAlert>();
+        foreach (var stat in alerting.OrderByDescending(stat => stat.ConsecutiveMisses))
+        {
+            alerts.Add(StructureAlert.ForRule(stat));
+        }
+
+        // 同一域名两条以上规则同时连续哑火，比单条规则失效更像整站改版
+        foreach (var group in alerting
+                     .GroupBy(stat => stat.Host, StringComparer.OrdinalIgnoreCase)
+                     .Where(group => group.Count() >= 2))
+        {
+            alerts.Insert(0, StructureAlert.ForHost(group.Key, group.ToList()));
+        }
+
+        return alerts;
     }
 
     /// <summary>
@@ -147,6 +196,7 @@ public sealed class SelectorHitDiagnostics
         private int adaptive;
         private int misses;
         private int errors;
+        private int consecutiveMisses;
 
         public Entry(string host, string rule)
         {
@@ -169,18 +219,24 @@ public sealed class SelectorHitDiagnostics
             {
                 case SelectorHitKind.Exact:
                     Interlocked.Increment(ref this.exact);
+                    Interlocked.Exchange(ref this.consecutiveMisses, 0);
                     break;
                 case SelectorHitKind.LastGood:
                     Interlocked.Increment(ref this.lastGood);
+                    Interlocked.Exchange(ref this.consecutiveMisses, 0);
                     break;
                 case SelectorHitKind.Adaptive:
                     Interlocked.Increment(ref this.adaptive);
+                    Interlocked.Exchange(ref this.consecutiveMisses, 0);
                     break;
                 case SelectorHitKind.Error:
+                    // 异常是"配置/代码错"，不是"页面结构变了"：只计错误数，不累加也不清零连续未命中，
+                    // 否则一条写错的 CSS 会被算成站点改版，真改版时又会被异常打断计数
                     Interlocked.Increment(ref this.errors);
                     break;
                 default:
                     Interlocked.Increment(ref this.misses);
+                    Interlocked.Increment(ref this.consecutiveMisses);
                     break;
             }
 
@@ -201,6 +257,7 @@ public sealed class SelectorHitDiagnostics
             var adaptive = Volatile.Read(ref this.adaptive);
             var misses = Volatile.Read(ref this.misses);
             var errors = Volatile.Read(ref this.errors);
+            var consecutive = Volatile.Read(ref this.consecutiveMisses);
 
             return new SelectorRuleHitStat
             {
@@ -212,6 +269,7 @@ public sealed class SelectorHitDiagnostics
                 Adaptive = adaptive,
                 Misses = misses,
                 Errors = errors,
+                ConsecutiveMisses = consecutive,
                 HitRate = Ratio(exact + lastGood + adaptive, total),
                 AdaptiveRescueRate = Ratio(lastGood + adaptive, total),
                 LastUrl = this.LastUrl,
@@ -318,6 +376,21 @@ public sealed class SelectorHitSnapshot
     public int DroppedEntries { get; set; }
 
     /// <summary>
+    /// Gets or sets 改版告警条数（连续未命中达阈值的规则 + 整站告警）.
+    /// </summary>
+    public int StructureAlertCount { get; set; }
+
+    /// <summary>
+    /// Gets or sets 涉及告警的域名数.
+    /// </summary>
+    public int StructureAlertHostCount { get; set; }
+
+    /// <summary>
+    /// Gets or sets 告警明细（整站告警在前，最多 <see cref="SelectorHitDiagnostics.MaxAlerts"/> 条）.
+    /// </summary>
+    public IReadOnlyList<StructureAlert> StructureAlerts { get; set; } = [];
+
+    /// <summary>
     /// Gets or sets 按尝试次数降序的规则明细.
     /// </summary>
     public IReadOnlyList<SelectorRuleHitStat> Rules { get; set; } = [];
@@ -364,6 +437,11 @@ public sealed class SelectorRuleHitStat
     public int Misses { get; set; }
 
     /// <summary>
+    /// Gets or sets 截止目前的连续未命中次数（命中一次即清零）.
+    /// </summary>
+    public int ConsecutiveMisses { get; set; }
+
+    /// <summary>
     /// Gets or sets 异常次数.
     /// </summary>
     public int Errors { get; set; }
@@ -387,4 +465,103 @@ public sealed class SelectorRuleHitStat
     /// Gets or sets 最近一次尝试时间（UTC）.
     /// </summary>
     public DateTime LastSeenAtUtc { get; set; }
+}
+
+/// <summary>
+/// 一条"可能改版"的告警：单条规则连续取不到，或整站多条规则一起取不到.
+/// </summary>
+public sealed class StructureAlert
+{
+    /// <summary>
+    /// Gets or sets 告警级别：<c>rule</c>（单条字段规则）或 <c>host</c>（整站）.
+    /// </summary>
+    public string Level { get; set; } = "rule";
+
+    /// <summary>
+    /// Gets or sets 域名.
+    /// </summary>
+    public string Host { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets 涉及规则数（<c>rule</c> 级别固定为 1）.
+    /// </summary>
+    public int RuleCount { get; set; }
+
+    /// <summary>
+    /// Gets or sets 最长连续未命中次数.
+    /// </summary>
+    public int ConsecutiveMisses { get; set; }
+
+    /// <summary>
+    /// Gets or sets 累计尝试次数.
+    /// </summary>
+    public int Attempts { get; set; }
+
+    /// <summary>
+    /// Gets or sets 总命中率.
+    /// </summary>
+    public double HitRate { get; set; }
+
+    /// <summary>
+    /// Gets or sets 最近一次尝试的页面地址.
+    /// </summary>
+    public string LastUrl { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets 最近一次尝试时间（UTC）.
+    /// </summary>
+    public DateTime LastSeenAtUtc { get; set; }
+
+    /// <summary>
+    /// Gets or sets 给人看的一句话说明.
+    /// </summary>
+    public string Message { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 由单条规则统计生成告警.
+    /// </summary>
+    /// <param name="stat">规则统计.</param>
+    /// <returns>告警.</returns>
+    internal static StructureAlert ForRule(SelectorRuleHitStat stat) => new()
+    {
+        Level = "rule",
+        Host = stat.Host,
+        RuleCount = 1,
+        ConsecutiveMisses = stat.ConsecutiveMisses,
+        Attempts = stat.Attempts,
+        HitRate = stat.HitRate,
+        LastUrl = stat.LastUrl,
+        LastSeenAtUtc = stat.LastSeenAtUtc,
+        Message = string.Format(
+            System.Globalization.CultureInfo.InvariantCulture,
+            "{0} 的字段「{1}」连续 {2} 页没取到（累计 {3} 次、命中率 {4:F0}%），站点可能改版了",
+            stat.Host,
+            stat.Rule,
+            stat.ConsecutiveMisses,
+            stat.Attempts,
+            stat.HitRate * 100),
+    };
+
+    /// <summary>
+    /// 由同一域名的多条告警规则生成整站告警.
+    /// </summary>
+    /// <param name="host">域名.</param>
+    /// <param name="stats">该域名下已连续未命中达阈值的规则.</param>
+    /// <returns>告警.</returns>
+    internal static StructureAlert ForHost(string host, IReadOnlyList<SelectorRuleHitStat> stats) => new()
+    {
+        Level = "host",
+        Host = host,
+        RuleCount = stats.Count,
+        ConsecutiveMisses = stats.Max(stat => stat.ConsecutiveMisses),
+        Attempts = stats.Sum(stat => stat.Attempts),
+        HitRate = stats.Average(stat => stat.HitRate),
+        LastUrl = stats.Select(stat => stat.LastUrl).LastOrDefault(url => !string.IsNullOrEmpty(url)) ?? string.Empty,
+        LastSeenAtUtc = stats.Max(stat => stat.LastSeenAtUtc),
+        Message = string.Format(
+            System.Globalization.CultureInfo.InvariantCulture,
+            "{0} 有 {1} 条字段规则同时连续未命中，整站结构可能改了（建议先去改选择器）",
+            host,
+            stats.Count),
+    };
 }

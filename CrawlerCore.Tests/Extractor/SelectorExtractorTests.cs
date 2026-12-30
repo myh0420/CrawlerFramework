@@ -200,6 +200,87 @@ public sealed class SelectorExtractorTests : IDisposable
         Assert.Equal("https://a.test/p/2", rule.LastUrl);
     }
 
+    /// <summary>
+    /// CSS 规则走同一条抽取路径：能取到值，命中方式照样记 exact.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task ExtractAsync_ByCss_ReturnsText()
+    {
+        var extractor = this.CreateExtractor(CssRule("price", "#main .price"));
+
+        var result = await extractor.ExtractAsync(
+            Load("<html><body><div id=\"main\"><span class=\"price\">¥99</span></div></body></html>"),
+            Page("https://a.test/p/1"));
+
+        Assert.Equal("¥99", result.Data["price"]);
+        Assert.Equal("exact", result.Data["price__match"]);
+    }
+
+    /// <summary>
+    /// CSS 规则也能取属性（浏览器里复制的选择器 + href 是最常见的组合）.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task ExtractAsync_ByCss_WithAttributeAndMultiple()
+    {
+        var extractor = this.CreateExtractor(CssRule("links", "a.item[href^='/p/']", attribute: "href", multiple: true));
+
+        var result = await extractor.ExtractAsync(
+            Load("<html><body><a class=\"item\" href=\"/p/1\">1</a><a class=\"item\" href=\"/p/2\">2</a><a class=\"item\" href=\"/x/3\">3</a></body></html>"),
+            Page("https://a.test/list"));
+
+        var links = Assert.IsType<List<string>>(result.Data["links"]);
+        Assert.Equal(new[] { "/p/1", "/p/2" }, links);
+    }
+
+    /// <summary>
+    /// 站点改版后 CSS 也会失效，指纹自愈对 CSS 规则同样生效.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task ExtractAsync_CssRuleAfterRedesign_UsesFingerprint()
+    {
+        var extractor = this.CreateExtractor(CssRule("price", ".price"));
+        await extractor.ExtractAsync(
+            Load("<html><body><div class=\"product\"><h1>声纹鉴定</h1><div class=\"price\">¥99</div></div></body></html>"),
+            Page("https://a.test/p/1"));
+
+        var reloaded = this.CreateExtractor(CssRule("price", ".price"));
+        var result = await reloaded.ExtractAsync(
+            Load("<html><body><div class=\"wrapper\"><div class=\"product\"><h2>声纹鉴定</h2><div class=\"price-v2\">¥128</div></div></div></body></html>"),
+            Page("https://a.test/p/2"));
+
+        Assert.Equal("¥128", result.Data["price"]);
+        Assert.Equal("adaptive", result.Data["price__match"]);
+    }
+
+    /// <summary>
+    /// 写错的 CSS 是配置错，必须显式报出来，不能悄悄当成"未命中"（那会被误读成站点改版）.
+    /// </summary>
+    /// <returns>异步任务.</returns>
+    [Fact]
+    public async Task ExtractAsync_InvalidCss_ReportsErrorAndDiagnostics()
+    {
+        var diagnostics = new SelectorHitDiagnostics();
+        var extractor = this.CreateExtractor(CssRule("price", "div:has(a)"), diagnostics: diagnostics);
+
+        var result = await extractor.ExtractAsync(
+            Load("<html><body><div class=\"price\">¥99</div></body></html>"),
+            Page("https://a.test/p/1"));
+
+        Assert.False(result.Data.ContainsKey("price"));
+        Assert.False(result.Data.ContainsKey("price__match"));
+        var error = Assert.IsType<string>(result.Data["price__error"]);
+        Assert.Contains(":has", error, StringComparison.Ordinal);
+
+        var stat = Assert.Single(diagnostics.Snapshot().Rules);
+        Assert.Equal(1, stat.Errors);
+        Assert.Equal(0, stat.Misses);
+        // 配置错不算"连续未命中"，否则一条写错的选择器会被报警成站点改版
+        Assert.Equal(0, stat.ConsecutiveMisses);
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {
@@ -218,6 +299,9 @@ public sealed class SelectorExtractorTests : IDisposable
 
     private static SelectorFieldRule Rule(string name, string xpath, string? attribute = null, bool multiple = false)
         => new() { Name = name, XPath = xpath, Attribute = attribute, Multiple = multiple };
+
+    private static SelectorFieldRule CssRule(string name, string css, string? attribute = null, bool multiple = false)
+        => new() { Name = name, Css = css, Attribute = attribute, Multiple = multiple };
 
     private static HtmlDocument Load(string html)
     {

@@ -1335,11 +1335,18 @@ public class MonitorController : ControllerBase
             snapshot.RuleHostCount,
             snapshot.DroppedEntries,
             snapshot.Rules,
+            // 连续未命中达阈值的规则：首页横幅据此提示"站点可能改版"
+            snapshot.StructureAlertCount,
+            snapshot.StructureAlertHostCount,
+            snapshot.StructureAlerts,
+            StructureChanged = snapshot.StructureAlertCount > 0,
             Hint = snapshot.Attempts == 0
                 ? "暂无样本。选择器抽取默认关闭：crawlerConfig:Parsing:SelectorExtraction:enabled=true 且有 rules 才会记录"
-                : snapshot.AdaptiveRescueRate >= 0.3
-                    ? "自适应救回率偏高：站点结构已经变了，靠指纹在续命，建议按 rules 明细去改 XPath"
-                    : "命中率正常：exact 占多数时说明 XPath 仍然准确",
+                : snapshot.StructureAlertCount > 0
+                    ? $"有 {snapshot.StructureAlertCount} 条规则连续 {SelectorHitDiagnostics.StructureAlertMinConsecutiveMisses} 页未命中：站点可能改版，按 structureAlerts 去改选择器"
+                    : snapshot.AdaptiveRescueRate >= 0.3
+                        ? "自适应救回率偏高：站点结构已经变了，靠指纹在续命，建议按 rules 明细去改 XPath"
+                        : "命中率正常：exact 占多数时说明选择器仍然准确",
             Timestamp = DateTime.UtcNow,
         };
     }
