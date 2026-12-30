@@ -1445,3 +1445,18 @@ CrawlerMonitor
 10. 回归实测：修复后重跑"中途保存"，页级生效行为不变（/ 与 /p4 无 author，/p3 起都有）；手改 appsettings.json 换成单条 idx/h1.title 规则、等 8 秒再抓，ExtractedData 里 idx=Index Page 且 title 键消失，说明 reload token 那条源仍有效。
 11. 测试：ConfigChanged_JsonStyleThenConfigurationStyle_KeepsReference（两条源给同一份规则、null vs "" 不再换引用）、Current_MutatedInPlace_IsNotDetected，1177 → 1179 通过。第一例做过反向验证：撤掉 Clone 归一后立刻失败（Assert.Same 不成立），证明用例抓得住这个缺陷。
 12. 边界：归一让 XPath/Attribute 的空统一成 ""，取属性判断用 string.IsNullOrWhiteSpace，行为不变；Css 未归一，若将来出现 "" 与 null 混用需一并归一；"页级生效"意味着同一轮 crawler_data 里可能一半页面带新字段，别当成站点结构变化喂给改版检测。
+
+【第109项】字段抽取五个标量搬上配置页 + 范围校验（2026-12-30，未发版）
+1. 缺口：7.10.6 之后这一节仍只有"启用 + 规则表"，adaptive/minScore/validateRescuedText/fingerprintPath/maxFingerprints 只能手改 appsettings.json；填错不报错，表现只是"字段永远抽不到"或"自愈从来没生效"。
+2. 页面：字段抽取面板加「选择器自愈」开关、「最低匹配分」数字（min 0.05 / max 1 / step 0.05）、「抢救后校验」开关、「指纹上限」数字、「指纹文件（相对路径）」文本框，一行四个 + 第二行路径，md 以下自动折行。
+3. collectFormData 从"只覆盖 enabled 与 rules"扩到覆盖这五项；新增 getFloatValue/getIntValue，输入框留空返回 null 由调用方回退原值——MinScore 是 double（非可空），传 null 会让服务端反序列化失败，用户看到的是"保存失败"而不是"某项没填"。
+4. 校验：ParsingRuleValidator 从"只看规则集"扩到"标量 + 规则集"——minScore 必须 0.05–1、maxFingerprints 必须 >0、fingerprintPath 必须相对路径且不含 ..；MinAllowedScore 常量 0.05，错误文案里直接带上范围与理由。
+5. 为什么卡绝对路径：fingerprintPath 决定往哪写文件，绝对路径会绕过"只落 D/E 盘"的约定。C:\…、/var/…、../outside/… 全部 400。
+6. 实测六条 400：minScore=2 / minScore=0 / maxFingerprints=0 / C:\temp\fp.json / /var/lib/fp.json / ../outside/fp.json，文案逐条对上；合法组合 minScore 0.7 + max 3000 + metadata/fp109.json + 两个开关关 → 200，文件与 GET 回读一致。
+7. 页面实测（真实控件输入，不是改文件）：五个控件按 GET 回填正确；改 minScore 0.65 / 上限 1500 / 路径 metadata/fp109.json / 两个开关关 → 点保存 → 状态条「配置已保存」→ 文件与 GET 一致 → 一条 reloaded 日志。
+8. 起效范围（重点）：enabled/rules/adaptive/minScore/validateRescuedText 保存即生效（每次变更重建 SelectorExtractor，这些值构造时读走）；fingerprintPath/maxFingerprints 要重启（FileSelectorFingerprintStore 在 DI 工厂只建一次，路径与上限是构造参数）。
+9. 路径要重启这条做了实证：页面存 metadata/fp109x.json 后不重启抓一轮，生成的是旧路径文件；重启再抓，fp109x.json 才出现（396B）。页面该项旁边已写「改路径或上限要重启服务（指纹文件在启动时打开）」。
+10. 重载日志补标量：Field selector rules reloaded: enabled=…, rules=…, adaptive=…, minScore=…, maxFingerprints=…。标量现在能从页面改，日志只说 rules=N 会让人以为"规则没变为什么重载"。
+11. 测试：ParsingRuleValidatorTests 加 8 例（minScore 三档越界、maxFingerprints=0、三种越界路径、合法组合含空路径），1180 → 1188 通过；页面端到端另测。
+12. 同批验证未验证项时发现的问题（未修，下一项）：双入口同时开（桌面壳+网页）会互相覆盖配置。① 5199 存 title,author,idx 后 5200 的 /api/config 仍显示 title；② 5200 再存 title 把 5199 的 author,idx 从文件抹掉；③ 但 5200 的实际抓取已用上文件里的 title,author（ExtractedData 里有 author）。即解析器跟文件走、/api/config 跟进程内存走、保存又是用内存覆盖整个文件。
+13. 同批压测（control/start 与保存同时发生，10 轮、保存延迟 50–2000ms）：翻转次数全部 ≤1，无"保存 300ms 后仍用旧版本"的页，无丢 title 的页；20 次保存对应 20 条 reloaded，空值归一修复在大批量下也成立。

@@ -131,6 +131,73 @@ public class ParsingRuleValidatorTests
         Assert.True(errors.Count >= 3, $"期望至少 3 条错误，实际 {errors.Count} 条：{string.Join(" / ", errors)}");
     }
 
+    /// <summary>
+    /// 最低匹配分越界要当场拒掉：填 2 就永远不命中，填 0 等于取消分数门槛.
+    /// </summary>
+    /// <param name="score">越界取值.</param>
+    [Theory]
+    [InlineData(2.0)]
+    [InlineData(0.0)]
+    [InlineData(-0.3)]
+    public void Validate_MinScoreOutOfRange_IsRejected(double score)
+    {
+        var config = WithRules(new SelectorFieldRule { Name = "title", Css = "h1" });
+        config.MinScore = score;
+
+        var errors = ParsingRuleValidator.Validate(config);
+
+        Assert.Contains(errors, e => e.Contains("最低匹配分", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// 指纹上限填 0 会让自愈一个指纹都存不下.
+    /// </summary>
+    [Fact]
+    public void Validate_MaxFingerprintsZero_IsRejected()
+    {
+        var config = WithRules(new SelectorFieldRule { Name = "title", Css = "h1" });
+        config.MaxFingerprints = 0;
+
+        var errors = ParsingRuleValidator.Validate(config);
+
+        Assert.Contains(errors, e => e.Contains("指纹数量上限", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// 指纹文件只许相对路径：绝对路径会写到配置目录外面（这台机器 C 盘只放系统）.
+    /// </summary>
+    /// <param name="path">越界路径.</param>
+    [Theory]
+    [InlineData(@"C:\temp\fp.json")]
+    [InlineData("/var/lib/fp.json")]
+    [InlineData(@"../outside/fp.json")]
+    public void Validate_FingerprintPathOutsideConfigDirectory_IsRejected(string path)
+    {
+        var config = WithRules(new SelectorFieldRule { Name = "title", Css = "h1" });
+        config.FingerprintPath = path;
+
+        var errors = ParsingRuleValidator.Validate(config);
+
+        Assert.Contains(errors, e => e.Contains("指纹文件路径", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// 合法的标量组合（含留空路径）不报错.
+    /// </summary>
+    [Fact]
+    public void Validate_LegalScalars_Pass()
+    {
+        var config = WithRules(new SelectorFieldRule { Name = "title", Css = "h1" });
+        config.MinScore = 0.55;
+        config.MaxFingerprints = 5000;
+        config.FingerprintPath = "metadata/selector_fingerprints.json";
+
+        Assert.Empty(ParsingRuleValidator.Validate(config));
+
+        config.FingerprintPath = string.Empty;
+        Assert.Empty(ParsingRuleValidator.Validate(config));
+    }
+
     private static SelectorExtractionConfig WithRules(params SelectorFieldRule[] rules)
     {
         var config = new SelectorExtractionConfig { Enabled = true };

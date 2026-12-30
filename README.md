@@ -1777,6 +1777,59 @@ CSS 选择器早在 `SelectorExtractor` 里支持了，但配置页一直没有�
 
 > **边界**：① 归一让 `XPath` / `Attribute` 的空值统一成 `""`，取属性判断用的是 `string.IsNullOrWhiteSpace`，行为不变。② `Css` 不归一（两条源天然一致：都是 JSON 里的字符串或 `null`）；若将来出现 `"Css": ""` 与 `null` 混用，需要把 `Css` 也加进归一。③ 「页级生效」意味着同一轮 `crawler_data` 里可能一半页面带新字段、一半不带，判断改版检测时别把它当成站点结构变化。
 
+### 7.10.8 五个标量搬上配置页，并当场校验范围
+
+7.10.6 让规则能在页面上改、保存即生效，但这一节还有五个标量只能手改 `appsettings.json`：`adaptive`、`minScore`、`validateRescuedText`、`fingerprintPath`、`maxFingerprints`。它们填错一个都不报错，表现只是"字段永远抽不到"或"自愈从来没生效"——比 CSS 写错更难查，因为 CSS 至少会在保存时被翻译器拒掉。
+
+这一节把它们搬上页面，并把范围校验放在保存路径上。
+
+**改动**
+
+| 位置 | 改动 |
+| --- | --- |
+| `Views/Config/Index.cshtml` | 字段抽取面板加「选择器自愈」开关、「最低匹配分」数字（`min 0.05 / max 1 / step 0.05`）、「抢救后校验」开关、「指纹上限」数字、「指纹文件（相对路径）」文本框；`collectFormData` 从"只覆盖 enabled 与 rules"扩到覆盖这五项 |
+| `Views/Config/Index.cshtml`（JS） | 新增 `getFloatValue` / `getIntValue`：输入框留空返回 `null`，由调用方回退到原值——`minScore` 是 `double`（非可空），传 `null` 会让服务端反序列化直接失败，用户看到的是"保存失败"而不是"某项没填" |
+| `CrawlerCore/Configuration/ParsingRuleValidator.cs` | 校验从"只看规则集"扩到"标量 + 规则集"：`minScore` 必须在 0.05–1、`maxFingerprints` 必须 > 0、`fingerprintPath` 必须是相对路径且不含 `..` |
+| `CrawlerCore/Configuration/SelectorExtractionConfigProvider.cs` | 重载日志补上标量（`adaptive` / `minScore` / `maxFingerprints`）：标量现在能从页面改，日志只说 `rules=N` 会让人以为"规则没变为什么重载" |
+
+**为什么指纹路径要卡绝对路径**：`fingerprintPath` 决定了往哪里写文件，而绝对路径会把它写到配置目录外面。这台机器的约定是"代码与产物只落 D/E 盘、C 盘只放系统"，一个能从网页填进来的绝对路径等于给这条约定开口子。校验直接拒掉 `C:\…`、`/var/…` 与含 `..` 的写法。
+
+**校验实测**（`POST /api/config`，改一项其余不变）
+
+| 提交值 | 结果 |
+| --- | --- |
+| `minScore: 2` | `400`：`最低匹配分 2 超出范围：只能填 0.05–1（低于 0.05 等于取消分数门槛，任何命中都算）` |
+| `minScore: 0` | `400`：同上文案 |
+| `maxFingerprints: 0` | `400`：`指纹数量上限 0 不合法：必须大于 0（填 0 会让选择器自愈一个指纹都存不下）` |
+| `fingerprintPath: C:\temp\fp.json` | `400`：`必须是相对路径（默认 metadata/selector_fingerprints.json），绝对路径会写到配置目录之外` |
+| `fingerprintPath: /var/lib/fp.json` | `400`：同上（`Path.IsPathRooted` 在 Windows 上对 `/` 开头也判绝对） |
+| `fingerprintPath: ../outside/fp.json` | `400`：`不允许出现 ..：指纹文件必须留在配置目录里，不能跳出去` |
+| 合法组合 `minScore 0.7 / max 3000 / metadata/fp109.json / 两个开关关` | `200`，文件与 `GET /api/config` 回读全部一致 |
+
+**页面实测**（浏览器里逐项输入，不是改文件）
+
+| 步骤 | 结果 |
+| --- | --- |
+| 打开「字段抽取」标签 | 五个控件按 `GET` 的值回填：`adaptive=true`、`minScore=0.55`、`validateRescuedText=true`、`fingerprintPath=metadata/selector_fingerprints.json`、`maxFingerprints=5000` |
+| 在控件上改：`minScore 0.65`、指纹上限 `1500`、路径 `metadata/fp109.json`、两个开关关 | 点「保存配置」→ 状态条 `配置已保存` |
+| 查文件与 `GET` | `adaptive=false / minScore=0.65 / validate=false / path=metadata/fp109.json / max=1500`，两边一致 |
+| 日志 | 一条 `Field selector rules reloaded: enabled=True, rules=1, adaptive=True, minScore=0.65, maxFingerprints=5000` |
+
+**哪些会热生效、哪些要重启**（这一条必须说清，不然又是"看着像成功"）
+
+| 项 | 保存后是否立即生效 | 依据 |
+| --- | --- | --- |
+| `enabled` / `rules` / `adaptive` / `minScore` / `validateRescuedText` | **是** | 每次变更都重建 `SelectorExtractor`，这些值在构造时被读走 |
+| `fingerprintPath` / `maxFingerprints` | **否，要重启** | `FileSelectorFingerprintStore` 在 DI 工厂里只建一次（7.10.6 里为了"刚开 enabled 那一轮也能抽到"刻意改成无条件创建），路径与上限是它的构造参数 |
+
+路径要重启这条做过实证：页面上把路径存成 `metadata/fp109x.json` 后**不重启**抓一轮，生成的是旧路径的文件；重启再抓，`metadata/fp109x.json` 才出现（396 B）。页面上这一项旁的提示文案已写明「改路径或上限要重启服务（指纹文件在启动时打开）」。
+
+单测新增 8 例（`ParsingRuleValidatorTests`：`minScore` 越界三档、`maxFingerprints=0`、三种越界路径、合法组合含空路径），全量 1180 → **1188 通过**。
+
+> **边界**：① `fingerprintPath` 留空视为"用默认"，不报错（`Read` 里空串会回落到默认路径）。② 校验只在"有 `Parsing` 节"时生效——七节老请求体走 `parsingPinned` 分支，用当前生效值补齐，不会被校验拦住。③ 页面数字框留空不会写 0，而是回退到原有值；想清零请显式填 0（`maxFingerprints=0` 会被拒，这是有意的）。④ `maxFingerprints` 改了不重启不会生效，但也不报错——只写配置、不改行为。
+
+**同批验证时发现的另一个问题（未修，列入下一项）**：两个入口同时开（桌面壳 + 网页，第 95 项做的双入口）会互相覆盖配置。三条实证：① `5199` 保存 `title,author,idx` 后，`5200` 的 `/api/config` 仍显示 `title`；② `5200` 随后保存 `title`，把 `5199` 的 `author,idx` 从文件里抹掉；③ 而 `5200` 的**实际抓取**却已经用上了文件里的 `title,author`（`ExtractedData` 里有 `author`）。也就是说：解析器跟文件走，`/api/config` 跟进程内存走，保存又是"用内存覆盖整个文件"。下一项要处理的是这三者的源不一致。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。

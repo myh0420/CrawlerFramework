@@ -267,6 +267,44 @@
                 <div class="form-text">关着时规则留在配置里但不参与抽取；没有规则时也没必要开</div>
             </div>
 
+            <!-- 这一节的标量参数：以前只能手改 appsettings.json，填错不报错、只表现为"永远抽不到" -->
+            <div class="row g-3 mb-2">
+                <div class="col-12 col-md-4">
+                    <div class="form-check form-switch pt-md-4">
+                        <input type="checkbox" class="form-check-input" name="Parsing.SelectorExtraction.Adaptive" id="parsingAdaptive">
+                        <label class="form-check-label" for="parsingAdaptive">选择器自愈</label>
+                    </div>
+                    <div class="form-text">取不到时按元素指纹重找</div>
+                </div>
+                <div class="col-6 col-md-2">
+                    <label class="form-label small mb-0" for="parsingMinScore">最低匹配分</label>
+                    <input type="number" class="form-control form-control-sm" name="Parsing.SelectorExtraction.MinScore"
+                           id="parsingMinScore" min="0.05" max="1" step="0.05" placeholder="0.55">
+                    <div class="form-text">0.05–1</div>
+                </div>
+                <div class="col-6 col-md-3">
+                    <div class="form-check form-switch pt-md-4">
+                        <input type="checkbox" class="form-check-input" name="Parsing.SelectorExtraction.ValidateRescuedText" id="parsingValidateRescued">
+                        <label class="form-check-label" for="parsingValidateRescued">抢救后校验</label>
+                    </div>
+                    <div class="form-text">核对取到的文字</div>
+                </div>
+                <div class="col-6 col-md-3">
+                    <label class="form-label small mb-0" for="parsingMaxFingerprints">指纹上限</label>
+                    <input type="number" class="form-control form-control-sm" name="Parsing.SelectorExtraction.MaxFingerprints"
+                           id="parsingMaxFingerprints" min="1" step="100" placeholder="5000">
+                    <div class="form-text">超限按最旧淘汰</div>
+                </div>
+            </div>
+            <div class="row g-3 mb-3">
+                <div class="col-12 col-md-6">
+                    <label class="form-label small mb-0" for="parsingFingerprintPath">指纹文件（相对路径）</label>
+                    <input type="text" class="form-control form-control-sm" name="Parsing.SelectorExtraction.FingerprintPath"
+                           id="parsingFingerprintPath" placeholder="metadata/selector_fingerprints.json">
+                    <div class="form-text">留空用默认；绝对路径或带 .. 会被拒。<span class="text-warning">改路径或上限要重启服务</span>（指纹文件在启动时打开）</div>
+                </div>
+            </div>
+
             <table class="table table-sm align-middle">
                 <thead>
                     <tr>
@@ -384,6 +422,11 @@
             // 字段抽取（Parsing 是后建模的一节，老版本配置文件里可能整节缺失）
             const parsing = (config.CrawlerConfig.Parsing || {}).SelectorExtraction;
             setCheckbox('Parsing.SelectorExtraction.Enabled', parsing ? parsing.enabled : false);
+            setCheckbox('Parsing.SelectorExtraction.Adaptive', parsing ? parsing.adaptive : true);
+            setValue('Parsing.SelectorExtraction.MinScore', parsing ? parsing.minScore : 0.55);
+            setCheckbox('Parsing.SelectorExtraction.ValidateRescuedText', parsing ? parsing.validateRescuedText : true);
+            setValue('Parsing.SelectorExtraction.FingerprintPath', parsing ? parsing.fingerprintPath : '');
+            setValue('Parsing.SelectorExtraction.MaxFingerprints', parsing ? parsing.maxFingerprints : 5000);
             renderParsingRules(parsing && Array.isArray(parsing.rules) ? parsing.rules : []);
         }
 
@@ -533,11 +576,21 @@
                 seedUrls: getTextareaArray('Seeds.SeedUrlsText')
             });
 
-            // Parsing：只覆盖"启用"和规则表；自适应阈值、指纹路径等仍在页面上手改文件的那几项原样带回去
-            const parsing = crawler.Parsing || {};
-            crawler.Parsing = Object.assign({}, parsing, {
-                SelectorExtraction: Object.assign({}, parsing.SelectorExtraction, {
+            // Parsing：覆盖"启用 + 五个标量 + 规则表"。标量以前只能手改文件，
+            // 填错不报错、只表现为"永远抽不到"，现在搬到页面上并与保存同一套校验
+            const parsingSection = crawler.Parsing || {};
+            const se = parsingSection.SelectorExtraction || {};
+            crawler.Parsing = Object.assign({}, parsingSection, {
+                SelectorExtraction: Object.assign({}, se, {
                     enabled: getCheckbox('Parsing.SelectorExtraction.Enabled'),
+
+                    // 数字框留空时回退到原值：MinScore 是 double（非可空），
+                    // 传 null 会让服务端反序列化直接失败，用户看到的是"保存失败"而不是"某项没填"
+                    adaptive: getCheckbox('Parsing.SelectorExtraction.Adaptive'),
+                    minScore: getFloatValue('Parsing.SelectorExtraction.MinScore') ?? se.minScore ?? 0.55,
+                    validateRescuedText: getCheckbox('Parsing.SelectorExtraction.ValidateRescuedText'),
+                    fingerprintPath: getValue('Parsing.SelectorExtraction.FingerprintPath').trim() || null,
+                    maxFingerprints: getIntValue('Parsing.SelectorExtraction.MaxFingerprints') ?? se.maxFingerprints ?? 5000,
                     rules: collectParsingRules()
                 })
             });
@@ -575,6 +628,25 @@
         function getNumberValue(name) {
             const value = getValue(name);
             return value ? parseInt(value) : 0;
+        }
+
+        // 空输入返回 null（交给调用方回退到原值），避免把"没填"变成 0
+        function getFloatValue(name) {
+            const value = getValue(name).trim();
+            if (value === '') {
+                return null;
+            }
+            const parsed = parseFloat(value);
+            return isNaN(parsed) ? null : parsed;
+        }
+
+        function getIntValue(name) {
+            const value = getValue(name).trim();
+            if (value === '') {
+                return null;
+            }
+            const parsed = parseInt(value, 10);
+            return isNaN(parsed) ? null : parsed;
         }
 
         function getCheckbox(name) {

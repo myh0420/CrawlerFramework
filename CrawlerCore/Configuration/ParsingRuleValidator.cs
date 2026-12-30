@@ -16,14 +16,44 @@ namespace CrawlerFramework.CrawlerCore.Configuration
     public static class ParsingRuleValidator
     {
         /// <summary>
-        /// 校验规则集：字段名必填且不重复、CSS/XPath 至少一个、CSS 必须能翻译.
+        /// 最低匹配分的下界：再低就等于取消分数门槛（任何命中都算），失去自愈的判别力.
+        /// </summary>
+        public const double MinAllowedScore = 0.05;
+
+        /// <summary>
+        /// 校验整节字段抽取配置：标量范围 + 规则集.
         /// </summary>
         /// <param name="extraction">字段抽取配置.</param>
         /// <returns>错误列表（空表示通过）.</returns>
         public static List<string> Validate(SelectorExtractionConfig? extraction)
         {
             var errors = new List<string>();
-            if (extraction?.Rules == null)
+            if (extraction == null)
+            {
+                return errors;
+            }
+
+            // 标量先验。这些值配错不会抛异常，只会让抽取"静默不工作"：
+            // minScore 填成 2 就永远不命中，maxFingerprints 填 0 就一个指纹都存不下。
+            if (double.IsNaN(extraction.MinScore) || extraction.MinScore < MinAllowedScore || extraction.MinScore > 1)
+            {
+                errors.Add(
+                    $"最低匹配分 {extraction.MinScore} 超出范围：只能填 {MinAllowedScore}–1"
+                    + $"（低于 {MinAllowedScore} 等于取消分数门槛，任何命中都算）");
+            }
+
+            if (extraction.MaxFingerprints <= 0)
+            {
+                errors.Add($"指纹数量上限 {extraction.MaxFingerprints} 不合法：必须大于 0（填 0 会让选择器自愈一个指纹都存不下）");
+            }
+
+            var pathError = ValidateFingerprintPath(extraction.FingerprintPath);
+            if (pathError != null)
+            {
+                errors.Add(pathError);
+            }
+
+            if (extraction.Rules == null)
             {
                 return errors;
             }
@@ -61,6 +91,33 @@ namespace CrawlerFramework.CrawlerCore.Configuration
             }
 
             return errors;
+        }
+
+        /// <summary>
+        /// 指纹文件路径只许相对路径：绝对路径会把文件写到配置目录外面（这台机器上 C 盘只放系统）.
+        /// </summary>
+        /// <param name="path">配置里的路径.</param>
+        /// <returns>错误文案；合法时返回 null.</returns>
+        private static string? ValidateFingerprintPath(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                // 留空等于用默认值，合法
+                return null;
+            }
+
+            if (path.Contains("..", StringComparison.Ordinal))
+            {
+                return $"指纹文件路径「{path}」不允许出现 ..：指纹文件必须留在配置目录里，不能跳出去";
+            }
+
+            if (Path.IsPathRooted(path))
+            {
+                return $"指纹文件路径「{path}」必须是相对路径（默认 metadata/selector_fingerprints.json），"
+                    + "绝对路径会写到配置目录之外";
+            }
+
+            return null;
         }
     }
 }

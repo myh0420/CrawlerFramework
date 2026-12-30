@@ -184,7 +184,7 @@ namespace CrawlerFramework.CrawlerCore.Configuration
                     // 不归一的话 IsEquivalent 会认为"规则变了"，每次回看配置都白重建一次提取器。
                     Name = rule.Name ?? string.Empty,
                     XPath = rule.XPath ?? string.Empty,
-                    Css = rule.Css,
+                    Css = rule.Css ?? string.Empty,
                     Attribute = rule.Attribute ?? string.Empty,
                     Multiple = rule.Multiple,
                 });
@@ -272,9 +272,14 @@ namespace CrawlerFramework.CrawlerCore.Configuration
             Volatile.Write(ref this.current, snapshot);
 
             this.logger?.LogInformation(
-                "Field selector rules reloaded: enabled={Enabled}, rules={Count}",
+                "Field selector rules reloaded: enabled={Enabled}, rules={Count}, adaptive={Adaptive}, minScore={MinScore}, maxFingerprints={MaxFingerprints}",
                 snapshot?.Enabled ?? false,
-                snapshot?.Rules.Count ?? 0);
+                snapshot?.Rules.Count ?? 0,
+                snapshot?.Adaptive ?? false,
+                snapshot?.MinScore ?? 0d,
+                snapshot?.MaxFingerprints ?? 0);
         }
     }
 }
+
+

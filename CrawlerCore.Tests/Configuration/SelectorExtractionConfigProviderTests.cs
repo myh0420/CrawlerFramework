@@ -193,6 +193,36 @@ public class SelectorExtractionConfigProviderTests
         Assert.Equal("h2.mutated", provider.Current!.Rules[0].Css);
     }
 
+    /// <summary>
+    /// 空 Css 的两种写法（null 与 ""）不该被判成"规则变了".
+    /// </summary>
+    /// <remarks>
+    /// 归一前这条会失败：IsEquivalent 用 string.Equals(Ordinal) 比，"" 与 null 不相等，
+    /// 于是同一条规则会被当成新规则，白换引用、白重建抽取器。
+    /// </remarks>
+    [Fact]
+    public void ConfigChanged_CssEmptyVersusNull_KeepsReference()
+    {
+        var configService = new FakeConfigService();
+        var provider = BuildProvider(new Dictionary<string, string?>(), configService);
+
+        configService.Raise(new SelectorExtractionConfig
+        {
+            Enabled = true,
+            Rules = { new SelectorFieldRule { Name = "t", Css = null } },
+        });
+        var first = provider.Current;
+
+        configService.Raise(new SelectorExtractionConfig
+        {
+            Enabled = true,
+            Rules = { new SelectorFieldRule { Name = "t", Css = string.Empty } },
+        });
+
+        Assert.Same(first, provider.Current);
+        Assert.Equal(string.Empty, provider.Current!.Rules[0].Css);
+    }
+
     private static SelectorExtractionConfig WithRules(params (string Name, string Css)[] rules)
     {
         var config = new SelectorExtractionConfig { Enabled = true };
