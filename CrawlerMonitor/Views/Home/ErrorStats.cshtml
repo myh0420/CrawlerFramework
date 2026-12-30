@@ -103,7 +103,14 @@
 </head>
 <body>
     <div class="container">
-        <h1>错误统计看板</h1>
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+            <h1 style="margin:0;">错误统计看板</h1>
+            <div style="font-size:14px;">
+                <a href="/" style="color:#0d6efd;text-decoration:none;">← 返回监控台</a>
+                <span style="color:#ccc;">|</span>
+                <a href="/Config" style="color:#0d6efd;text-decoration:none;">去配置选择器</a>
+            </div>
+        </div>
         
         <!-- 刷新按钮 -->
         <div style="margin-bottom: 20px;">
@@ -166,7 +173,13 @@
         <!-- 错误类型分布 -->
         <div class="card">
             <h2>错误类型分布</h2>
-            <canvas id="errorDistributionChart" width="400" height="200"></canvas>
+            <!--
+              修前这里是裸 canvas（width=400 height=200）放在宽度自适应、高度不限的 .card 里：
+              Chart.js 的 responsive 会把画布改成"容器宽 × 容器宽"（实测 1110×1110 正方形 / 后来 680×680），
+              饼心被推到视口外；而且尺寸反复变化会重清画布 —— 结果图区一片空白（实测画布不透明像素 0）。
+              现在改成固定画布尺寸 + 关掉 responsive 与动画：尺寸由 canvas 属性定，不再有 resize 来回清画布。
+            -->
+            <canvas id="errorDistributionChart" width="680" height="340" style="width: 680px; max-width: 100%; height: auto;"></canvas>
         </div>
 
         <!-- 本进程死信账本：上面的概览读的是落库历史，而 HTTP/传输失败从来不落库，
@@ -268,7 +281,11 @@
                     }]
                 },
                 options: {
-                    responsive: true,
+                    // 关掉 responsive：容器没有确定高度时，Chart.js 会把画布改成正方形并反复 resize，
+                    // 每次 resize 先清画布再等下一帧重画，结果是"数据有、图是空白"。
+                    // 也不做动画：这页每 10 秒刷新一次，动画只会让人看到尺子在跳。
+                    responsive: false,
+                    animation: false,
                     plugins: {
                         legend: {
                             position: 'right',

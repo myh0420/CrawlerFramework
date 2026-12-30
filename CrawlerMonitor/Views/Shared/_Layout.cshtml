@@ -23,11 +23,15 @@
                         <li class="nav-item">
                             <a class="nav-link text-dark" asp-area="" asp-controller="Home" asp-action="Index">首页</a>
                         </li>
+                        @* 错误统计原来是个"孤儿页"：只有路由、没有入口，只能手输 /Home/ErrorStats *@
                         <li class="nav-item">
-                            <a class="nav-link text-dark" asp-area="" asp-controller="Home" asp-action="Privacy">关于</a>
+                            <a class="nav-link text-dark" asp-area="" asp-controller="Home" asp-action="ErrorStats">错误统计</a>
                         </li>
                         <li class="nav-item">
                             <a class="nav-link text-dark" asp-area="" asp-controller="Config" asp-action="Index">配置</a>
+                        </li>
+                        <li class="nav-item">
+                            <a class="nav-link text-dark" asp-area="" asp-controller="Home" asp-action="Privacy">关于</a>
                         </li>
                         @* <li class="nav-item">
                             <a class="nav-link text-dark" asp-area="" asp-controller="TestConfig" asp-action="Index">TestConfig</a>

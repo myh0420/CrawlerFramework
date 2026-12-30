@@ -1607,3 +1607,24 @@ CrawlerMonitor
 16. 实测5（上一条里关壳）：不弹确认框（OwnsRunningBackend=false），壳退出、后端 pid 不变仍存活、8899 /health 200——第116项边界④由"未测"转"已测"。
 17. 工具踩坑：CloseMainWindow 触发确认框后 SendKeys 'y' 不可靠（AppActivate 未必把焦点给模态框）；改用 EnumWindows 找类 #32770 的对话框、EnumChildWindows 找标题「是(&Y)」的 Button、SendMessage(BM_CLICK=0x00F5) 点中，稳定复现。
 18. 边界（仍未解决）：安装包没重打包，装 1.1.0 的用户拿到的仍是旧代码（含 7.10.14/7.10.15/本节）；非 Windows 平台没跑过壳（EnableWindowsTargeting 只保证编译，WinForms 与 WebView2 都不跨平台）；"同目录有 exe"这一支只有用例覆盖，没搭过那种布局实测。
+
+【第118项】错误统计页是「孤儿页」：补入口，并修掉它一直空白的分布图
+1. 起因：用户问「ErrorStats 页面入口在哪」，查下来没有入口——路由在 HomeController.cs:90（ErrorStats() 直接 return View()），页面在 Views/Home/ErrorStats.cshtml，但 _Layout.cshtml:24-33 的导航只有 首页／关于／配置／TestConfig（最后一项还被注释掉），首页 index.cshtml 也无任何链接指向它。
+2. 另一半缺口：ErrorStats.cshtml 自己是独立完整 HTML，没有返回链接——进了这页只能靠浏览器后退。
+3. 补入口（导航）：_Layout.cshtml 加「错误统计」，顺序顺带调成 首页／错误统计／配置／关于（原顺序把「关于」夹在首页后面）。
+4. 补入口（首页两处）：标题「抓取监控台」右侧加「错误统计 →」；抓取进度里的「错误：0」改成链接「错误：0 →」，title 为「看错误类型分布与最近错误」。
+5. 补出口（页面内）：ErrorStats 标题行加「← 返回监控台」「| 去配置选择器」。
+6. 实测入口（服务端渲染）：首页 HTML 里导航 <a href="/Home/ErrorStats">错误统计</a> 与 <a href="/Home/ErrorStats">错误：…→</a> 都在。
+7. 实测入口（浏览器 AX）：首页 AX 出现 3 个 /Home/ErrorStats 链接（导航、标题行、进度条），点导航与点「错误：0 →」都落到 http://127.0.0.1:5199/Home/ErrorStats，标题「错误统计 - 抓取监控」。
+8. 顺手发现的既有缺陷：补完入口截图取证时，「错误类型分布」是一大片空白。
+9. 取证1（接口有数据）：/api/monitor/errors/distribution 返回 200 {"distribution":[{"errorType":"Network","count":2,"percentage":100}],"totalProcessed":5,"totalErrors":2,"errorRate":40}。
+10. 取证2（Chart 正常）：往页面世界注入 <script> 探针（隔离世界 evaluate 读不到页面全局变量）读到 chartType=function、inst=exists、data=[2]、labels=["网络"]、canvas 1110×1110、dpr=1 —— 实例与数据都对。
+11. 取证3（画布是空的）：getImageData 采样 12703 点，不透明像素 0 —— 一帧都没画。
+12. 取证4（尺寸异常）：HTML 里 width=400 height=200 的 canvas 被 Chart.js 改成 1110×1110（正方形，等于容器宽）。
+13. 取证5：控制台无 JS 异常，只有 CrawlerMonitor.styles.css 404（既有）。
+14. 根因：responsive:true + 容器没有确定高度 → Chart.js 把画布改成「容器宽×容器宽」，尺寸反复变化，每次 resize 先清画布再等下一帧重画，最后停在「已清空、未重画」。
+15. 改法1：canvas 改 width="680" height="340" + style="width:680px;max-width:100%;height:auto"（窄屏等比缩、宽屏不放大）。
+16. 改法2：options 加 responsive:false + animation:false（这页 10 秒自动刷新，动画只会看到尺子在跳）。
+17. 中途试错：先只加 position:relative;height:340px 的容器，实测 canvas 仍是 680×680、不透明像素 0（没解决），才改成固定画布尺寸 + 关 responsive。
+18. 修后实测：canvas 属性与 CSS 都是 680×340；采样 6249 点中不透明 2487 点（≈40%，与饼图占面积相符）；主色 0,123,255（配置里 Network 的蓝）；canvas 底 900 ≤ 卡片底 921，不溢出；截图里饼图与图例「网络」都出来了。
+19. 边界：只在 1280×960、dpr 1 的内置浏览器验过，窄屏/高分屏没实看；现网只有 2 条网络错误，分布图只有「网络」一种类型，多类型配色与图例换行没验；Chart.js 版本没动；入口加在导航与首页，其它页共用导航栏未逐页点；页面仍是完整 HTML 又套了 _Layout（双层 html/body），属更大重构，本项不碰。
