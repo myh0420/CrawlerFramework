@@ -75,30 +75,40 @@ internal sealed class BackendLauncher : IDisposable
     /// <param name="progress">进度文案回调（显示在窗口的覆盖层上）。</param>
     /// <param name="cancellationToken">取消令牌（窗口被关掉时用）。</param>
     /// <returns>一句适合放在状态栏里的结论。</returns>
+    /// <remarks>
+    /// 编排规则本身在 <see cref="BackendConnector"/>（有单测覆盖）：复用候选的顺序、端口被占的报错、
+    /// 超时、进程提前退出这四条分支以前只能靠真机撞，现在都能在测试里驱动。
+    /// 这里只负责把真实依赖（探测、拉起进程、系统时钟）接上去。
+    /// </remarks>
     public async Task<string> EnsureBackendAsync(IProgress<string> progress, CancellationToken cancellationToken)
     {
-        // 先看有没有已经在跑的本产品后端：壳偏好的 5180、后端默认的 5000、配置文件里写的端口，
-        // 谁健康就复用谁。修前只认 5180，于是"后端自己在 5000 上跑得好好的"会被判成"没后端"，
-        // 壳再拉一个实例、继续在 5180 上死等 120 秒——用户看到的就是"明明能开页面，壳却说连不上"。
-        var candidates = DesktopBackendLocator.CandidatePorts(_appDir);
-        foreach (var candidate in candidates)
-        {
-            // 先做 TCP 预检再发 HTTP：端口根本没人监听时，HTTP 探活会白等满 3 秒超时。
-            // 实测这台机器上 5000 端口是「静默丢包」而不是"拒绝"，一次 HTTP 探活 2.1 秒，
-            // 两个候选叠加就把启动拖慢到 5.7 秒——日志里"桌面壳启动后端"那一行比壳进程
-            // 创建晚 5.7 秒，就是这段。TCP 预检上限 250ms，端口没人听时直接跳过。
-            if (!await IsPortListeningAsync(candidate, cancellationToken).ConfigureAwait(false))
-            {
-                continue;
-            }
+        var connector = new BackendConnector(
+            DesktopBackendLocator.CandidatePorts(_appDir),
+            DesktopBackendLocator.PreferredPort,
+            IsPortListeningAsync,
+            IsBackendHealthyAsync,
+            (port, _) => Task.FromResult(this.StartBackendForPort(port)),
+            TimeSpan.FromSeconds(HealthTimeoutSeconds),
+            TimeSpan.FromMilliseconds(HealthPollMilliseconds),
+            () => DateTimeOffset.UtcNow,
+            (delay, token) => Task.Delay(delay, token));
 
-            if (await IsBackendHealthyAsync(candidate, cancellationToken).ConfigureAwait(false))
-            {
-                _port = candidate;
-                return $"已连接到运行中的后端（端口 {candidate}）";
-            }
-        }
+        var result = await connector
+            .EnsureAsync(progress, $"日志见 {this.LogDirectory}。", cancellationToken)
+            .ConfigureAwait(false);
 
+        _port = result.Port;
+        return result.Message;
+    }
+
+    /// <summary>
+    /// 定位后端可执行文件并拉起它，返回一个"还在不在、退出码是多少"的句柄。
+    /// </summary>
+    /// <param name="port">后端监听端口（由编排器定）。</param>
+    /// <returns>进程句柄。</returns>
+    private IBackendProcessHandle StartBackendForPort(int port)
+    {
+        // 只在"确实要拉起"时才找 exe：后端已经在跑的时候不该因为 exe 不在就报错
         var exePath = DesktopBackendLocator.LocateBackendExe(_appDir);
         if (exePath is null)
         {
@@ -109,39 +119,8 @@ internal sealed class BackendLauncher : IDisposable
                 + $"当前查找起点：{_appDir}");
         }
 
-        // 端口被别的程序占着时不要硬启：硬启只会得到 "address already in use"，用户看不懂
-        _port = DesktopBackendLocator.PreferredPort;
-        if (await IsPortListeningAsync(_port, cancellationToken).ConfigureAwait(false))
-        {
-            throw new InvalidOperationException(
-                $"端口 {_port} 已被占用，但响应的不是 CrawlerFramework 后端。" + Environment.NewLine +
-                "请先关掉占用该端口的程序，再重开桌面窗口。");
-        }
-
-        progress.Report($"正在启动本地服务（端口 {_port}）…");
-        StartBackend(exePath);
-
-        var deadline = DateTime.UtcNow.AddSeconds(HealthTimeoutSeconds);
-        while (DateTime.UtcNow < deadline)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            if (await IsBackendHealthyAsync(_port, cancellationToken).ConfigureAwait(false))
-            {
-                return $"本地服务已就绪（端口 {_port}）";
-            }
-
-            if (_process is { HasExited: true })
-            {
-                throw new InvalidOperationException(
-                    $"后端启动后退出，退出码 {_process.ExitCode}。日志见 {LogDirectory}。");
-            }
-
-            await Task.Delay(HealthPollMilliseconds, cancellationToken).ConfigureAwait(false);
-        }
-
-        throw new TimeoutException(
-            $"{HealthTimeoutSeconds} 秒内端口 {_port} 上的后端没有就绪。日志见 {LogDirectory}。");
+        this.StartBackend(exePath, port);
+        return new ProcessHandle(_process!);
     }
 
     /// <inheritdoc />
@@ -184,7 +163,7 @@ internal sealed class BackendLauncher : IDisposable
         _job = null;
     }
 
-    private void StartBackend(string exePath)
+    private void StartBackend(string exePath, int port)
     {
         try
         {
@@ -222,7 +201,7 @@ internal sealed class BackendLauncher : IDisposable
         // 端口由壳显式指定，别让后端按自己的 appsettings 走默认 5000：
         // 修前就是这里没传 --urls，壳在 5180 上等一个永远不存在的 /health。
         startInfo.ArgumentList.Add("--urls");
-        startInfo.ArgumentList.Add($"http://127.0.0.1:{_port}");
+        startInfo.ArgumentList.Add($"http://127.0.0.1:{port}");
 
         var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
         process.OutputDataReceived += (_, e) => AppendBackendLine(e.Data);
@@ -254,6 +233,45 @@ internal sealed class BackendLauncher : IDisposable
         catch
         {
             // 写日志失败不影响后端运行
+        }
+    }
+
+    /// <summary>把 <see cref="Process"/> 收成编排器要的那个最小视角（还在不在、退出码）。</summary>
+    private sealed class ProcessHandle : IBackendProcessHandle
+    {
+        private readonly Process _process;
+
+        public ProcessHandle(Process process) => _process = process;
+
+        public bool HasExited
+        {
+            get
+            {
+                try
+                {
+                    return _process.HasExited;
+                }
+                catch (InvalidOperationException)
+                {
+                    // 进程对象已被释放：当作已退出，让编排走那条报错分支而不是崩在这里
+                    return true;
+                }
+            }
+        }
+
+        public int ExitCode
+        {
+            get
+            {
+                try
+                {
+                    return _process.ExitCode;
+                }
+                catch (InvalidOperationException)
+                {
+                    return -1;
+                }
+            }
         }
     }
 }

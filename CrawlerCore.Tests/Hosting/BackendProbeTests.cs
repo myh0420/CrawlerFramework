@@ -10,6 +10,7 @@ using System.Net.Sockets;
 using System.Text;
 using CrawlerFramework.CrawlerCore.Hosting;
 using Xunit;
+using Xunit.Abstractions;
 
 /// <summary>
 /// 桌面壳那两条探测规则：端口上有没有人、那个人是不是我们的后端。
@@ -23,6 +24,10 @@ using Xunit;
 public sealed class BackendProbeTests
 {
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromMilliseconds(250);
+
+    private readonly ITestOutputHelper _output;
+
+    public BackendProbeTests(ITestOutputHelper output) => _output = output;
 
     /// <summary>端口上真有人监听时，预检要认出来（否则壳会跳过所有候选端口，改成自己再拉一个实例）。</summary>
     [Fact]
@@ -152,6 +157,77 @@ public sealed class BackendProbeTests
         var healthy = await BackendProbe.IsBackendHealthyAsync(server.Port, NewClient(), CancellationToken.None);
 
         Assert.True(healthy);
+    }
+
+    /// <summary>
+    /// 连接挂起时按 timeout 收手，而不是等 TCP 自己的默认超时（Windows 上约 21 秒）。
+    /// </summary>
+    /// <remarks>
+    /// <para>构造方式：监听队列只留 1 个位置（<c>Start(backlog: 1)</c>），随后发起一批不读不关的连接把队列塞满，
+    /// 之后再 connect 就排不进去——这正是"连得慢"的最小复现。</para>
+    /// <para>断言取的是**耗时上界**：队列要塞不满（不同系统的 SYN 队列策略不一样），这条就退化成
+    /// "连得上、也很快"；只要耗时不到秒级，就说明没有掉进 TCP 默认超时。</para>
+    /// </remarks>
+    [Fact]
+    public async Task IsPortListeningAsync_HonoursTimeout_WhenConnectStalls()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start(backlog: 1);
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var holders = new List<TcpClient>();
+        try
+        {
+            for (var i = 0; i < 8; i++)
+            {
+                var client = new TcpClient();
+                try
+                {
+                    await client.ConnectAsync(IPAddress.Loopback, port, CancellationToken.None)
+                        .AsTask()
+                        .WaitAsync(TimeSpan.FromMilliseconds(300), CancellationToken.None);
+                }
+                catch
+                {
+                    client.Dispose();
+                    continue;
+                }
+
+                // 不读不关：占住队列位置
+                holders.Add(client);
+            }
+
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            var listening = await BackendProbe.IsPortListeningAsync(
+                port,
+                TimeSpan.FromMilliseconds(250),
+                CancellationToken.None);
+            stopwatch.Stop();
+
+            this._output.WriteLine(
+                $"占位连接 {holders.Count}/8 个，probe 结果 {listening}，耗时 {stopwatch.ElapsedMilliseconds} ms");
+
+            if (holders.Count >= 1)
+            {
+                // 队列真的被塞满了：这时 probe 必须按 timeout 收手、并如实回答"连不上"
+                Assert.False(listening);
+                Assert.InRange(stopwatch.ElapsedMilliseconds, 200, 2000);
+            }
+
+            Assert.True(
+                stopwatch.Elapsed < TimeSpan.FromSeconds(5),
+                $"探测耗时 {stopwatch.ElapsedMilliseconds} ms（占位连接 {holders.Count} 个、结果 {listening}）：250 ms 上限没生效");
+        }
+        finally
+        {
+            foreach (var holder in holders)
+            {
+                holder.Dispose();
+            }
+
+            listener.Stop();
+            listener.Dispose();
+        }
     }
 
     private static HttpClient NewClient() => new() { Timeout = TimeSpan.FromSeconds(5) };
