@@ -1692,3 +1692,21 @@ CrawlerMonitor
 19. 踩坑1：无头截图命令带 2>$null 会"exit=0 但文件不生成"，改 2>&1 | Out-Null 才正常写盘，且每次都要 Get-ChildItem 核对文件长度。--force-device-scale-factor=1 会让截图完全不落盘，弃用。
 20. 踩坑2：皮肤块改不动页面内联样式（页面 <style> 后加载，同特异性页面赢）——治本是把页面颜色全改 var()，确实要覆盖的（卡片 border/box-shadow 原本带 !important）才用 !important。
 21. 边界：皮肤切换是硬切没有过渡动画；四套皮肤只在 chromium（1440 与 iframe 定宽 390）里看过，桌面壳 WebView2 没截图；环形图现网只有 Network 一类，9 类齐全时的分隔缝/图例两行折行/9 色标签在 comic 黑描边下的观感没验；paper 与 ember 的表单校验态（.is-invalid、.alert 系）只按 CSS 推断、没触发一次后端 400 看真实红框；comic 网点在 4K/高分屏下会不会显得脏没验；没有 @media print 打印样式；配置页 9 个 tab 只逐个比对过「基础」，其余 8 个仍靠变量被动跟随；皮肤没有"跟随系统 prefers-color-scheme"这一档。
+
+【第122项】打 1.3.0 安装包并发布：顺带修掉冒烟脚本「误判 + 误杀」
+1. 起因：第 98–121 项一直没进 release（最新 v1.2.0 停在「界面全中文」）；用户指令「打包推送」= 打包 + 发布到 GitHub。
+2. 版本号策略：crawlerframework.iss 用 #ifndef MyAppVersion + ISCC 的 /DMyAppVersion=1.3.0 传入，仓库里没有任何版本号文件要改；同一工作区可打任意版本，不会出现「代码是新的、包装写旧版本号」。
+3. 两条路径：本地手工（publish ×2 → ISCC → 上传，但本机没装 gh）与 CI（push tag v* → release.yml 自动构建 → 真装冒烟 → 建 release 传资产）。选 CI，好处不是省事，是「能打出包」与「装完能跑」被强制绑在一起：冒烟不过就不上传不发布。
+4. 本机先验：publish CrawlerMonitor（self-contained + single-file + R2R，460 MB / 569 文件）、清 crawler_data、清空 Seeds.seedUrls、删 pdb；publish CrawlerDesktop 到 publish\desktop（166 MB）；ISCC 压缩 205~274 秒出 138.9 MB 安装包。
+5. 第一次冒烟失败：「桌面壳退出后后端 CrawlerMonitor 仍在运行」，但 5180 空着、TEMP 目录无残留 —— 真正在跑的是我另开的调试后端（Debug\net9.0\win-x64，5199）。
+6. 根因：冒烟脚本用 Get-Process -Name 'CrawlerMonitor' 全局按进程名判断，把别的实例算成了本次壳拉起的后端。
+7. 更危险的同一写法：降级分支里 Get-Process -Name 'CrawlerMonitor' | Kill() 会直接杀掉用户正在用的实例；CI 上只有一份，永远暴露不出来。
+8. 修法：新增 Get-BackendProcess -AppDir，按「进程路径以本次安装目录开头」过滤（$_.Path 取不到按不匹配处理，权限不足不报错）；壳退出校验与降级清理三处调用全部换掉。
+9. 最强回归证据：改完后本机 5199 调试实例全程在跑，冒烟通过且那个实例没被碰 —— 同一台机器既有干扰源又通过。
+10. 端到端实测：装 → 壳起 → /health 200（79 秒，单文件自包含首启解压慢）→ 壳退后端随退出（5180 释放）→ 卸载主程序移除 + crawler_data 清空。
+11. 安装包内不能带抓取数据：冒烟断言 crawler_data 只有空目录、0 文件；publish 后手工删过一次（Remove-Item 报「目录不是空的」但里面 0 文件，改用 cmd rd /s /q）。
+12. 安装版说明书补第 8 节（186 → 237 行）：四套皮肤在哪切、CSS 选择器 selectorType/rule 怎么写 + 写错会报错而不是当成没抽到、错误统计三个入口、socks5 两种写法、429 与超时两段拆分、改版提示、桌面壳超时三种原因。用户上一版反馈过「1.1.0 说明不清楚」。
+13. release.yml 的 notes 增「1.3.0 新增」段，与说明书同源。
+14. 发布结果：run 52888171050 十二步全 success（含 Smoke test the installer 与 Publish release）；release v1.3.0 资产 CrawlerFramework-1.3.0-win-x64.exe 145,704,713 B + SHA256SUMS.txt，state=uploaded。
+15. 踩坑：ISCC 报 x64 架构标识已废弃（自动替换为 x64os），不影响产物、官方建议 x64compatible，本次未改（要连带验 Win10 老版本）；只改使用说明也要重跑 ISCC（约 3.5 分钟）并再跑一次冒烟，保证发出去的包就是被验过的那个。
+16. 边界：CI 是 windows-latest，没在真实 Win10/Win11 用户机上静默装过；SmartScreen「未知发布者」无法本地验证；CI 与本机打的包字节不一定相同，只有 CI 那份被 CI 冒烟验过；无桌面会话环境（Server Core）下壳起不来与降级分支未实测；本机冒烟时「动态渲染 Ok」是因为本机全局设了 PLAYWRIGHT_BROWSERS_PATH，不能据此认为用户机上也 Ok。
