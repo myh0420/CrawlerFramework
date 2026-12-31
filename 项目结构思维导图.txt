@@ -1820,3 +1820,29 @@ CrawlerMonitor
   ⑤ 产物：D:\Work\_run128\{long-table4.pdf, shell-err.pdf, shell-cfg.pdf, tabs\parsing.pdf, attach.ps1, inject-rows.js}
   ⑥ 验收：构建 0 错、单测 1234 通过 / 0 失败、真 PDF 4 份
   ⑦ 未达标已定位：Retrying<=6（阈值 10 次 > 单 URL 最坏 9 次）、一轮<=60 秒（重投 TTL 600 秒既有设计）
+
+【第129项】桌面壳打印入口 + 跨页取证 + 两条验收线实测
+  ① CrawlerDesktop\MainForm.cs：补打印入口（原来一个都没有）
+    - 新增 PrintCurrentPage() -> core.ShowPrintUI(CoreWebView2PrintDialogKind.Browser)
+    - 工具条「打印」按钮 + 托盘「打印当前页」+ AreBrowserAcceleratorKeysEnabled=true（Ctrl+P 才到得了壳）
+    - API 按版本对：1.0.2903 是同步 ShowPrintUI，没有 ShowPrintUIAsync（CS1061）
+    - 真发 Ctrl+P：SetForegroundWindow -> 点内容区 -> SendKeys ^p -> 截全屏；对话框默认带页眉页脚 -> 2 张纸
+  ② 300 行跨页：22 页，thead 每页重复，tbody tr break-inside:avoid 让行不被撕开（第2/3/12/22 页抽查）
+  ③ Config 8 页签壳内逐份 PDF（tabs-shell.ps1，回读 .tab-pane.active 确认切换生效）
+    - basic/domains/performance/antibot/proxy/storage/seeds 各 1 页正常
+    - 打印时 .fade 停在「有 active 没 show」（transitionend 不推进）-> opacity 0 纸上全空；
+      print 段加 .tab-pane.fade { opacity: 1 !important } 兜底（antibot 56226 -> 78030 即此）
+    - parsing 2 页：内容完整但整块跳第 2 页，第 1 页只剩标题页签；break-inside:auto 无效、无 break-before 规则，原因未定位
+    - 取证时序：点页签后 900ms 打印会拿到没 show 的中间态，等 2.5 秒才稳
+  ④ 方案 5.2 两条验收线实测（oneurl-probe.ps1，单 URL 坏种子 + maxRetries=2 + 退避 500ms）
+    - 一轮 92.4 秒自然 idle；Retrying 9 次、熔断 0 次；请求数 =(1+r)^2 = 9
+    - 「Retrying ≤6」不可能达标：熔断要连续 10 次错误 > 单 URL 上限 9，永远撞不到；阈值不改则互斥
+    - 「一轮 ≤60 秒」不达标：92.4 秒来自双层重试 + 重投 TTL 600 秒的既有机制，属设计变更
+  ⑤ 产物：D:\Work\_run128\{ctrlp.png, long-300.pdf, shell-err.pdf, shell-cfg.pdf, tabs-shell4\*.pdf, attach.ps1, tabs-shell.ps1, oneurl-probe.ps1, inject-300.js}
+  ⑥ 验收：构建 0 错、单测 1234 通过、真 PDF 12 份
+  ⑦ 未解决：parsing 第 1 页空白（原因未定位）；壳内 Ctrl+P 带页眉页脚（对话框可关）
+  ⑧ 两条用例 flaky 修掉（上一批新写）
+    - CircuitBreakerVetoTests#Download_WhenCircuitOpensDuringRetries 与 RunCancellationTests#Download_WithoutInjectedToken
+    - 真因：DroppingServer 的断连可能被分类成 Network（可兜底）或 ConnectError（不可兜底），次数随负载变
+    - 改法：次数只锁 >=1，语义改用确定性断言（DenyByCircuitOpen + 旧签名 false / IsCanceled==false）
+    - 连跑 4 次全量：1234 通过 / 0 失败，四次全绿

@@ -178,6 +178,41 @@ internal sealed class MainForm : Form
         }
     }
 
+    /// <summary>
+    /// 打印当前页。WebView2 默认不弹打印对话框 —— 壳里原来连一个入口都没有，
+    /// 想留纸质凭证只能截图、或者「在浏览器打开」同一个地址再按 Ctrl+P。
+    /// 这里把工具条、托盘菜单、Ctrl+P 三处都接上，走 WebView2 自带的打印对话框。
+    /// </summary>
+    private void PrintCurrentPage()
+    {
+        var core = _webView.CoreWebView2;
+        if (core is null)
+        {
+            MessageBox.Show(
+                "页面还没加载完，等监控页出来再打。",
+                "打印",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+
+        try
+        {
+            // WebView2 的打印 API 在 1.0.2903 里是同步的 ShowPrintUI（另有 async 的 PrintToPdfAsync 走无对话框直出 PDF）。
+            // Browser = 用户看得见的打印对话框；System = 系统打印面板。
+            core.ShowPrintUI(CoreWebView2PrintDialogKind.Browser);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                $"没能打开打印对话框：{ex.Message}" + Environment.NewLine + Environment.NewLine
+                + "备用办法：工具条的「在浏览器打开」，在系统浏览器里按 Ctrl+P。",
+                "打印",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+    }
+
     private ToolStrip BuildToolStrip()
     {
         var strip = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(6, 2, 6, 2) };
@@ -194,6 +229,9 @@ internal sealed class MainForm : Form
         var browser = new ToolStripButton("在浏览器打开") { ToolTipText = "用系统默认浏览器打开同一个服务（桌面与 Web 两个入口共用后端）" };
         browser.Click += (_, _) => OpenInBrowser();
 
+        var print = new ToolStripButton("打印") { ToolTipText = "打印当前页（Ctrl+P 同效），出纸质凭证用" };
+        print.Click += (_, _) => PrintCurrentPage();
+
         var appData = new ToolStripButton("数据目录") { ToolTipText = "打开 crawler_data 所在目录" };
         appData.Click += (_, _) => OpenFolder(Path.Combine(_backend.LogDirectory, ".."));
 
@@ -203,6 +241,8 @@ internal sealed class MainForm : Form
         strip.Items.Add(reload);
         strip.Items.Add(new ToolStripSeparator());
         strip.Items.Add(browser);
+        strip.Items.Add(new ToolStripSeparator());
+        strip.Items.Add(print);
         strip.Items.Add(new ToolStripSeparator());
         strip.Items.Add(appData);
         strip.Items.Add(logs);
@@ -223,6 +263,7 @@ internal sealed class MainForm : Form
         var menu = new ContextMenuStrip();
         menu.Items.Add("打开窗口", null, (_, _) => RestoreFromTray());
         menu.Items.Add("在浏览器打开", null, (_, _) => OpenInBrowser());
+        menu.Items.Add("打印当前页", null, (_, _) => PrintCurrentPage());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出", null, (_, _) =>
         {
@@ -254,6 +295,9 @@ internal sealed class MainForm : Form
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.IsStatusBarEnabled = false;
             core.Settings.IsZoomControlEnabled = false;
+            // Ctrl+P 走 WebView2 自己的浏览器快捷键，落到 ShowPrintUIAsync(Browser)；
+            // 关掉它键盘就全被页面吃掉，壳里除了工具条那个按钮再没别的打印入口。
+            core.Settings.AreBrowserAcceleratorKeysEnabled = true;
             core.NewWindowRequested += OnNewWindowRequested;
             core.NavigationCompleted += OnNavigationCompleted;
             _webView.ZoomFactor = 1.0;

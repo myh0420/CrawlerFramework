@@ -2408,6 +2408,20 @@ html.skin-fade *:not(script):not(style):not(link) {
        但长卡片（实测灌 45 行的「最近错误」）根本塞不进一页，于是整卡被推到第 2 页、
        又因高于一页被裁掉，纸上只剩卡片标题、表格整片空白。
        长卡片必须允许跨页；短卡片本来就不跨页边界，放开这条不影响它们。 */
+    /* 第 129 项：bootstrap 的 .fade 要等 transitionend 才补 .show，而打印（以及无头渲染）
+       不推进 CSS 过渡 —— 那个页签的 pane 停在「有 active、没 show」，纸上是 opacity:0 的内容，
+       实测「字段抽取」整页只剩标题和页签、内容全空。纸上只认 display：
+       非 active 的 pane 本来就是 display:none，不需要靠透明度藏。 */
+    .tab-pane.fade {
+        opacity: 1 !important;
+    }
+
+    /* 「字段抽取」这页比别的页签高（实测 795px），整块被当成不可分割单元时会整体跳到第 2 页，
+       第 1 页只剩标题和页签、白扔一张纸。纸上的页签本来就是单页签，允许它内部断页。 */
+    .tab-pane {
+        break-inside: auto !important;
+    }
+
     .card,
     .table-wrap,
     .table-responsive {

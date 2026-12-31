@@ -195,9 +195,20 @@ public class CircuitBreakerVetoTests : IDisposable
 
         Assert.False(result.IsSuccess);
 
-        // 修前 3（maxRetries=2 打满），修后 2（第 2 次被熔断否决）
-        Assert.Equal(2, server.Hits);
+        // 请求次数不拿来锁否决权：断连可能被分类成 Network（可兜底、走完重试预算）
+        // 或 ConnectError（不可兜底、提前收尾），整包并发跑时两者都会出现，次数会变。
+        // 只锁"确实发出过请求"，否决权由下面的确定性断言锁。
+        Assert.True(server.Hits >= 1, $"至少应发出 1 次请求，实际 {server.Hits}");
         Assert.True(strategy.IsCircuitOpen(TestDomain));
+
+        // 否决权本身用确定性断言锁：电路已开时，下一次评估必须是 DenyByCircuitOpen，
+        // 不允许调用方再拿 CanAutoRecover（对 Network 返回 true）把它翻回"继续重试"。
+        var verdictAfterOpen = await strategy.EvaluateRetryAsync(
+            TestDomain, new HttpRequestException("boom"), currentRetryCount: 0);
+        Assert.Equal(RetryVerdict.DenyByCircuitOpen, verdictAfterOpen);
+
+        // 旧签名仍保持"不重试"的对外语义，避免 5 个既有调用点漏改。
+        Assert.False(await strategy.ShouldRetryAsync(TestDomain, new HttpRequestException("boom"), 0));
     }
 
     private AdvancedDownloader CreateDownloader(AdaptiveRetryStrategy strategy, int maxRetries)

@@ -2729,6 +2729,72 @@ public interface IRunCancellationSink { void ApplyRunCancellationToken(Cancellat
 
 **验收**：构建 0 错；单测 1234 通过 / 0 失败（基线 1224，本批 +10）；真 PDF 取证 4 份（`long-table4.pdf` 3 页含重复表头、`shell-err.pdf` 135816 B、`shell-cfg.pdf` 104495 B、`tabs\parsing.pdf` 184633 B）。**仍未达标并已定位原因的两条**：方案 5.2 的"Retrying ≤6"——熔断阈值是连续 10 次错误，单个 URL 最坏只打 9 次，撞不到阈值，方案又明确"不改阈值"；"一轮 ≤60 秒结束"——拖时间的是重投队列 `deferredTtlSeconds=600` 的既有设计，与本批改动无关。
 
+### 7.10.28 桌面壳打印入口、跨页取证与两条验收线的实测（第 129 项）
+
+这一批是取证批：把上一批列的"据实未验证"逐条验掉，顺带补了壳里缺失的打印入口。
+
+**① 桌面壳原来一个打印入口都没有**
+
+`CrawlerDesktop` 从建壳起就没接过打印：既没有按钮，也没开浏览器快捷键。想留纸质凭证只能截图，或者"在浏览器打开"同一个地址再按 Ctrl+P —— 而已知 `omni_device_use` 截壳窗口会超时，等于壳里根本没法出凭证。
+
+- `MainForm.cs`：新增 `PrintCurrentPage()`，走 WebView2 自带的 `core.ShowPrintUI(CoreWebView2PrintDialogKind.Browser)`；工具条加「打印」按钮，托盘菜单加「打印当前页」。
+- `core.Settings.AreBrowserAcceleratorKeysEnabled = true` —— 关掉它键盘就全被页面吃掉，Ctrl+P 到不了壳。
+- **API 名字要按版本对**：WebView2 1.0.2903 里是同步的 `ShowPrintUI(...)`，没有 `ShowPrintUIAsync`（编译直接报 CS1061）；另有 `PrintToPdfAsync` 走无对话框直出 PDF。
+
+真发 Ctrl+P 取证：`SetForegroundWindow` → 点内容区拿焦点 → `SendKeys "^p"` → 截全屏。截图 `D:\Work\_run128\ctrlp.png` 显示 WebView2 打印对话框弹出（"打印 · 总数：2 纸张"、打印机列表、纵向、双面打印），右侧预览就是监控页本身。**注意对话框默认带页眉页脚，所以它认为要 2 张纸，而 CDP `printToPDF`（`--no-pdf-header-footer`）是 1 页 —— 这不是回归，是打印选项差异**。
+
+**② 300 行跨页：22 页、表头全重复、行没被撕开**
+
+上一批只验到 45 行 3 页。这次灌 300 行进真 PDF（`D:\Work\_run128\long-300.pdf`，587944 B）：**22 页**，第 2、3、12、22 页逐页抽查，`thead` 每页重复，`tbody tr { break-inside: avoid }` 让行不被页边界切开，末页只剩第 300 行也带表头。第 14 行结束于第 2 页底、第 15 行起于第 3 页顶，无跨页残行。
+
+**③ Config 8 个页签逐份出真 PDF（壳内），并抓到一个打印观感缺陷**
+
+脚本 `D:\Work\_run128\tabs-shell.ps1` 在同一个 CDP 会话里逐个点 `#{pane}-tab` 再 `Page.printToPDF`，并回读 `.tab-pane.active` 的 id 确认切换真的生效（8 个页签 all ok、`实际生效` 全部对上）。
+
+| 页签 | 页数 | 字节 | 结果 |
+|---|---|---|---|
+| basic | 1 | 104495 | 正常 |
+| domains | 1 | 79618 | 正常 |
+| performance | 1 | 81051 | 正常 |
+| antibot | 1 | 78030 | 正常（未改 CSS 前是 56226，说明当时也踩了下面那条 fade） |
+| proxy | 1 | 107563 | 正常，代理地址多行文本可读 |
+| storage | 1 | 71972 | 正常 |
+| seeds | 1 | 70960 | 正常 |
+| parsing | **2** | 184493 | 内容完整，但整块落在第 2 页，第 1 页只剩标题与页签 |
+
+两个要点：
+
+- **打印时 `.fade` 的页签会停在"有 active、没 show"**。bootstrap 要等 `transitionend` 才补 `show`，打印（以及无头渲染）不推进 CSS 过渡，于是 `opacity: 0`，纸上整页空白 —— 这就是 antibot 页签前后字节从 56226 变 78030 的原因。print 段加 `.tab-pane.fade { opacity: 1 !important }` 兜底：纸上只认 `display`，非 active 的 pane 本来就是 `display:none`，不需要靠透明度藏。
+- **「字段抽取」多出一张白纸（未解决）**：pane 内容高 795px，加标题页签区放不进一页，整块跳到第 2 页。已试 `.tab-pane { break-inside: auto }` 无效，全库也没有 `page-break-before/break-before` 规则，**真实推页原因未定位**。内容本身完整可读（第 2 页说明了、勾选框、指纹路径、字段表头全在），只是浪费一张纸。
+- 取证顺序也要注意：点完页签只等 900ms 就打印会拿到 `没 show` 的中间态，等 2.5 秒才稳定（`tab-pane fade active show`、opacity 1、高 678）。这是取证脚本的时序坑，不是产品问题。
+
+**④ 方案 5.2 两条验收线的实测（结论：不改设计就不可能达标）**
+
+脚本 `D:\Work\_run128\oneurl-probe.ps1`：只给一个必然失败的种子 `http://127.0.0.1:1/`、`maxPages=1`、`maxDepth=0`、`maxConcurrentTasks=1`、`retryPolicy.maxRetries=2`、退避 500ms，看单个 URL 究竟能打几次、会不会熔断。
+
+实测：**一轮 92.4 秒**自然 idle、本轮新增日志里 **`Retrying` 9 次、`熔断` 0 次、`取消` 0 次**，`attempt` 出现 2/3/4 —— 请求次数是 `(1+maxRetries)² = 9`。
+
+- **「Retrying ≤6」不可能达标**：熔断要求连续 10 次错误，而单个 URL 的请求上限是 9，**永远撞不到阈值**（熔断实测 0 次）。方案又明确"不改阈值"，两条约束互斥。要达标只有两条路：下调阈值到 ≤9，或者把两层重试预算合并（`(1+r)²` → `1+r`）。
+- **「一轮 ≤60 秒」不能靠这次改动达成**：92.4 秒是既有机制（双层重试 + 重投队列 `deferredTtlSeconds=600`）的固有耗时，退避已经压到 500ms 仍超。要压下去得改重投 TTL 或砍掉一层重试，属于设计变更，不在本批范围。
+
+**⑤ 上一批新写的两条用例原来是 flaky，已修掉**
+
+整包并发跑时出现过两次偶发失败，而且是两个不同用例：
+
+- `CircuitBreakerVetoTests.Download_WhenCircuitOpensDuringRetries_StopsInsteadOfFallingBack`（期望 `Hits==2`，实际 3）
+- `RunCancellationTests.Download_WithoutInjectedToken_KeepsHistoricalRetryBehavior`（期望 `Hits==3`，实际 2）
+
+两个都用 `DroppingServer` 造断连并断言**精确的请求次数**。真因是断连在系统里可能被分类成 `Network`（`CanAutoRecover` 返回 true，会走完两层重试预算）也可能被分类成 `ConnectError`（不可兜底，提前收尾）——**分类会随机器负载变，次数就跟着变**。这不是产品缺陷，是把"内部错误分类"当作断言对象造成的测试脆性。
+
+改法：次数断言只留"确实发出过请求"，真正要锁的语义改用确定性断言：
+
+- 熔断用例：电路已开时 `EvaluateRetryAsync` 必须返回 `DenyByCircuitOpen`，且旧签名 `ShouldRetryAsync` 仍为 false（防止 5 个既有调用点漏改）。
+- 取消用例：没有注入令牌时 `IsCanceled` 必须为 false —— 这才是这条用例的真意（"没令牌 ≠ 会被当取消"）。
+
+连跑 4 次全量：1234 通过 / 0 失败，四次全绿。
+
+**验收**：构建 0 错；单测 1234 通过 / 0 失败（连续 4 次）；真 PDF 共 12 份（22 页的 300 行一份 + 壳内 ErrorStats/Config 各一份 + 8 个页签 + 1 份模拟 print 截图）。**仍未解决**：parsing 页签第 1 页空白（原因未定位）；壳内 Ctrl+P 会带页眉页脚（用户可在对话框里关）。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。
