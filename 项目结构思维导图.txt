@@ -1741,3 +1741,19 @@ CrawlerMonitor
 10. PDF 迭代三轮留档：print-paper-err.pdf 115413 B（修前，2 列 5 行 + 环心浅灰）→ pdf2-err.pdf 122824 B（5 列已好、环心仍浅灰）→ pdf3-err.pdf 123198 B（终版，5 列 2 行 + 环心黑色可读）。
 11. 边界：首页打印 PDF 未逐页看过（只验指标排布与首页字段，未核分页位置）；120ms 淡入中间帧仍抓不到（无头浏览器不推进 transition）；4K 只验布局未验系统缩放（--force-device-scale-factor 在本机静默失败）。
 12. 收尾：关壳（5180 释放、后端 5199 保留）、单测 1224 通过 0 失败、脱敏扫描 0 命中。抓取配置里 AntiBot.enableDetection=false 与指向本机页面的 seeds 是造数据临时状态，发布前需恢复。
+
+【第125项】把 5 条「未验证」验掉：验出 1 个真缺陷并修好，另发现 2 个新缺陷
+1. 首页 PDF 打出来是空数据（「已停止 / 0」）：`--print-to-pdf` 漏了 `--virtual-time-budget=12000`，Edge 在页面 JS 跑完前就打印。补上后 139697 B → 147800 B，才是 10 条数据的真实观感。这是「验打印必须先验参数」的硬教训。
+2. 真缺陷（已修）：.grid-2 是 repeat(auto-fit, minmax(320px,1fr))，A4 打印视口约 700 CSS px，auto-fit 算出 2 列、每列仅 340px；而 .url-table 有 min-width:520px，溢出 180px。屏幕上 .table-wrap 是 overflow:auto 有滚动条，纸上没有滚动条 → 溢出即被裁，真 PDF 里「状态」只剩半个字、「类型/大小」整列不见。
+3. 修法（print 段）：.grid-2 钉 1fr 单栏；.url-table 去 min-width + table-layout:fixed + 按 56%/12%/18%/14% 固定列宽；.table-wrap overflow 改 visible；单元格 word-break:break-all（固定列宽后长 URL 必须能断行）。修后真 PDF 4 列完整、8 行全在。
+4. CDP 实测证据：wrapW=340, wrapScrollW=520, wrapOverflow=180；同时 mediaPrint=true、bodyBg=rgb(255,255,255)、navDisplay=none（print 样式确实生效）。
+5. beforeprint「在本机验不了」的正解：① Emulation.setEmulatedMedia(print) + A4 视口 794×1123 + deviceScaleFactor:2 截图，看 print 渲染的真实像素；② 先 ctx.clearRect 清空 canvas，再手动 window.dispatchEvent(new Event("beforeprint"))，读 toDataURL 长度变化 —— 实测 before:52638 → cleared:19778 → afterBeforeprint:52638，处理器把清空的 canvas 完整画回来。
+6. 9 类环形图在 print 渲染下：9 色齐全、扇区可辨、环心 97 可读、图例排成一行（A4 宽+小字号；屏幕 1440 下是两行，属正常差异不是回归）。
+7. 4K/高分屏：绕开命令行 --force-device-scale-factor（本机静默失败），走 CDP Emulation.setDeviceMetricsOverride 的 deviceScaleFactor:2，得到 3840×2160 真 2x 渲染，文字边缘锐利不是位图放大。
+8. 新缺陷①（未修）：熔断器开口后仍继续重试。日志里同一 URL 先「Circuit breaker is open ... skipping retry attempt (current: 2, consecutive errors: 10)」，紧接着又「Retrying http://127.0.0.1:1/ (attempt 4) after 8000ms delay」。熔断器的 skip 决议没被下载器重试循环采纳，退避 2s→4s→8s→16s 一直涨；整轮 128 秒仍未结束、totalProcessed 卡在 10、55 次 Retrying / 17 次熔断跳过 / 0 次进死信。
+9. 新缺陷②（未修）：stop 不能打断在途重试退避。15 秒超时；70 秒超时后才返回 200。语义是「停止调度新任务」，已进 Task.Delay 退避的那条不被打断。两者修法都要先定设计（熔断开口是否直接判终局进死信、stop 是否传取消令牌穿透到退避等待），涉及 AdaptiveRetryStrategy 与 AdvancedDownloader.DownloadWithRetryAsync 协作，风险量与 UI 改动不同级，先记账下批做。
+10. 桌面壳复用语义（实测）：手动在 5180 起后端 PID 28460 → 起壳 → 起壳后无新增 CrawlerMonitor 进程（4716、28460 不变）＝确立复用；关壳后 28460 仍存活、5180 仍 200 ＝ 与设计一致，是设计不是缺陷。
+11. 配置还原：进 /api/config 按字段还原，不整份覆盖备份（备份是旧 schema，整份盖会丢 respectCrawlDelay/maxEntries/allowedHosts 等字段）。还原后 seedUrls=[]、allowedDomains=[]、maxPages=1000、maxDepth=3、requestDelay=0.5s、respectRobotsTxt=true、enableDetection=true。
+12. 工具链三个坑：Edge 带新 --user-data-dir 起 headless 会弹「同步确认」页（edge://sync-confirmation-dialog/）占满视口，必须加 --disable-sync，否则 CDP 读到的 DOM 是空的（title=""、canvas:false），会误判成页面没渲染；chromium-1148 的 Page.printToPDF 会挂死（2 分钟无返回，与命令行 --print-to-pdf 同病）；Edge headless 在 CDP 下 Page.navigate 后 Runtime.evaluate 返回空，导航不稳。本机做打印取证只能用「print 媒体 + 截图」。
+13. 边界：--print-to-pdf 会清空 canvas 且不派发 beforeprint，所以命令行 PDF 里趋势图与环形图扇区都空白；但 print 渲染截图证明 canvas 本身能出版，手动派发也证明处理器有效 —— 真实浏览器 Ctrl+P 路径正确，命令行路径验不了。只重打了 Home/Index 的 PDF，ErrorStats/Config 未重打（列结构不同、未受影响）。
+14. 收尾：关壳、清 chromium（用户 Edge 31 个进程未碰）、构建 0 错、单测 1224 通过 0 失败、脱敏 460 文件 0 命中。构建前必须先停 CrawlerMonitor/CrawlerDesktop，否则 MSB 文件锁会把 build 挂住 5 分钟以上无输出。

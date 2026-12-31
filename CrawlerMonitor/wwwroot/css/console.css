@@ -2190,6 +2190,45 @@ html.skin-fade *:not(script):not(style):not(link) {
         font-size: 10.5px !important;
     }
 
+    /* .grid-2 用的是 repeat(auto-fit, minmax(320px, 1fr))：A4 打印视口约 700 CSS px，
+       auto-fit 算得出 2 列，每列只剩约 340 px；而 .url-table 有 min-width: 520px，
+       横向溢出 180 px，在纸上被裁掉 —— 第 125 项出真 PDF 才看见「状态」列只剩半个字、
+       「类型 / 大小」整列不见。纸上不需要并排，改成单栏堆叠，表格按百分比列宽铺满整行。 */
+    .grid-2 {
+        grid-template-columns: 1fr !important;
+        gap: 10px !important;
+    }
+
+    /* 屏幕上 .table-wrap 是 overflow:auto 给横向滚动的；纸上没有滚动条，溢出就是被裁 */
+    .table-wrap {
+        overflow: visible !important;
+    }
+
+    .url-table {
+        min-width: 0 !important;
+        width: 100% !important;
+        table-layout: fixed !important;
+    }
+
+    .url-table th:nth-child(1),
+    .url-table td:nth-child(1) { width: 56% !important; }
+
+    .url-table th:nth-child(2),
+    .url-table td:nth-child(2) { width: 12% !important; }
+
+    .url-table th:nth-child(3),
+    .url-table td:nth-child(3) { width: 18% !important; }
+
+    .url-table th:nth-child(4),
+    .url-table td:nth-child(4) { width: 14% !important; }
+
+    /* 固定列宽后长 URL 必须能断行，否则又变成溢出 */
+    .url-table th,
+    .url-table td {
+        word-break: break-all;
+        overflow-wrap: anywhere;
+    }
+
     /* 屏幕上的装饰与交互：纸上没有意义 */
     .app-nav,
     .app-footer,

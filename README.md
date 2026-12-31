@@ -2550,6 +2550,35 @@ Exception: 桌面壳退出后后端 CrawlerMonitor 仍在运行
 
 > **边界与未验证**：① **`chromium-1148` 的 `--print-to-pdf` 会挂死**（17 个实例全卡，已按可执行文件路径精确清掉、没碰用户浏览器）——本机出 PDF 只用 Edge。② **Edge headless 打印不派发 `beforeprint`**，所以任何依赖 `beforeprint` 的打印适配在本机都验不了；canvas 类内容只能改成「屏幕也生效」的 HTML 覆盖层。③ **WebView2 截图依赖 `--remote-allow-origins`**：不加上这条，`/json/list` 能读但 ws 握手会被拒；`Invoke-RestMethod` 读 `/json` 会超时，要用 `curl.exe`。④ **壳的 WebView2 进程与系统 SearchHost 的 `msedgewebview2.exe` 混在同一进程列表里**（user-data-dir 指向 `MicrosoftWindows.Client.CBS_*`），不能按进程名判断壳的内核是否带调试参数。⑤ **首页打印 PDF 未逐页看过**（只验了指标排布与首页字段，未核分页位置）。⑥ 桌面壳「复用非壳拉起的外部后端时，关壳不会停掉那个实例」这条语义未改，属既有设计。⑦ 抓取配置里 `AntiBot.enableDetection=false`、seeds 指向本机页面，是在造数据的临时状态，发布前需恢复。
 
+### 7.10.24 把上一批列的 5 条未验证逐条验掉：验出 1 个真缺陷并修好，另发现 2 个新缺陷
+
+上一批收尾时留了 5 条没验的账。这一批全部验掉，方式与结论如下。
+
+| 上批列的未验证项 | 这次验的方式 | 结果 |
+|---|---|---|
+| 首页打印 PDF 没逐页看，分页 / 切页位置未验 | **先发现 `--print-to-pdf` 漏了 `--virtual-time-budget`**，打出来的 PDF 是空数据（「已停止 / 0」）；补上 12000ms 后才拿到有 10 条数据的两页 PDF，逐页看 | 验出**真缺陷：表格横向溢出被裁**（见下）。分页本身正常：第一页 head+hero+指标+趋势+最近活动，第二页网址表 |
+| `beforeprint` 相关打印适配在本机验不了 | 两条路：① `Emulation.setEmulatedMedia(print)` + A4 视口 794×1123 + `deviceScaleFactor:2` 截图，看 print 渲染的真实像素；② **先 `clearRect` 清空 canvas，再手动 `window.dispatchEvent(new Event("beforeprint"))`**，读 `toDataURL` 长度变化 | **验成了**：`before:52638 → cleared:19778 → afterBeforeprint:52638`，处理器把清空的 canvas 完整画回来。9 类环形图在 print 渲染下 9 色齐全、图例一行、环心 97 可读 |
+| 4K 只验布局没验系统缩放（`--force-device-scale-factor` 静默失败） | 绕开命令行参数，走 CDP `Emulation.setDeviceMetricsOverride` 的 `deviceScaleFactor:2` | 得到 **3840×2160** 真 2x 渲染（不是位图放大，文字边缘锐利），1920 CSS px 布局正常 |
+| 抓取配置仍是造数据的临时状态 | 进 `/api/config` 按字段还原，**不整份覆盖备份** | `seedUrls=[]`、`allowedDomains=[]`、`maxPages=1000`、`maxDepth=3`、`requestDelay=0.5s`、`respectRobotsTxt=true`、`enableDetection=true` 全部还原 |
+| 桌面壳「复用外部后端时关壳不停它」的语义未改 | 手动在 5180 起一个后端（PID 28460）→ 起壳 → 关壳，全程记录进程表 | **验成**：起壳后无新增 `CrawlerMonitor` 进程（4716、28460 不变）＝确立复用；关壳后 28460 仍存活、5180 仍 200 ＝ 语义与设计一致 |
+
+**修掉的真缺陷：首页打印时网址表横向溢出 180px 被裁**
+
+`.grid-2` 用的是 `repeat(auto-fit, minmax(320px, 1fr))`。A4 打印视口约 700 CSS px，`auto-fit` 算得出 2 列，每列只剩约 **340 px**；而 `.url-table` 有 `min-width: 520px`，于是溢出 **180 px**（CDP 实测 `wrapW=340, wrapScrollW=520, wrapOverflow=180`）。屏幕上 `.table-wrap` 是 `overflow:auto` 有滚动条，纸上没有滚动条，溢出就是被裁 —— 真 PDF 里「状态」列只剩半个字、「类型 / 大小」整列不见。
+
+修法（print 段）：`.grid-2` 钉成单栏 `1fr`；`.url-table` 去掉 `min-width`、`table-layout:fixed`、按 56% / 12% / 18% / 14% 固定列宽；`.table-wrap` 的 `overflow` 改 `visible`；单元格加 `word-break:break-all`（固定列宽后长 URL 必须能断行）。修后真 PDF 4 列完整、8 行数据全在。
+
+**新发现的两个真缺陷（这批没动，因为动的是下载器核心）**
+
+| # | 现象 | 证据 |
+|---|---|---|
+| 1 | **熔断器开口后仍继续重试** | 日志里同一 URL 先 `Circuit breaker is open for 127.0.0.1, skipping retry attempt (current: 2, consecutive errors: 10)`，紧接着又 `Retrying http://127.0.0.1:1/ (attempt 4) after 8000ms delay`。熔断器的 skip 决议没被下载器的重试循环采纳，退避 2s→4s→8s→16s 一直涨。整轮抓取 128 秒仍未结束，`totalProcessed` 卡在 10 不动，55 次 `Retrying` / 17 次熔断跳过 / 0 次进死信 |
+| 2 | **`stop` 不能打断在途的重试退避** | `POST /api/Monitor/control/stop` 在 15 秒时超时；换 70 秒超时才返回 200。语义是「停止调度新任务」，但已进入 `Task.Delay` 退避的那条不会被打断，用户按「停止」要等几十秒 |
+
+这两条的正确修法都要先定设计（熔断开口时直接判终局失败进死信？`stop` 是否要传取消令牌穿透到下载器的退避等待？），涉及 `AdaptiveRetryStrategy` 与 `AdvancedDownloader.DownloadWithRetryAsync` 的协作，与 UI 层的改动不是一个风险量级，所以先记账、下批做。
+
+> **边界与未验证**：① **`--print-to-pdf` 会清空 canvas 且不派发 `beforeprint`**：命令行打印出的 PDF 里，首页趋势图与环形图扇区都是空白。但 print 媒体渲染截图证明 canvas 本身能照常出版，手动派发 `beforeprint` 也证明处理器能把清空的 canvas 画回去 —— 所以真实浏览器 Ctrl+P（会派发 `beforeprint`）路径是正确的，命令行路径验不了。② **Edge 带新 `--user-data-dir` 起 headless 会弹「同步确认」页**（`edge://sync-confirmation-dialog/`）占满视口，必须加 `--disable-sync`；不加时 CDP 连上去读到的 DOM 是空的（`title=""`、`canvas:false`），会误判成页面没渲染。③ **chromium-1148 的 `Page.printToPDF` 会挂死**（与命令行 `--print-to-pdf` 同病），2 分钟无返回；Edge 的 headless 导航在 CDP 下不稳定（`Page.navigate` 后 `Runtime.evaluate` 返回空）。本机做打印取证只能用「print 媒体 + 截图」，出 PDF 只能走 Edge 命令行。④ **`--virtual-time-budget` 是 `--print-to-pdf` 的必需参数**：漏了它 Edge 会在页面 JS 跑完前就打印，出来的是「已停止 / 0」的空数据页面（139697 B），不是真实观感；补 12000ms 后才是 147800 B 的有数据版本。⑤ 9 类环形图在 print 渲染下是**图例一行**（A4 宽 + 小字号），屏幕 1440 下是两行，属正常差异，不是回归。⑥ 修完首页表格后只重打了 `Home/Index` 的 PDF，`ErrorStats` 与 `Config` 的 PDF 未重打（它们的表格列结构不同，未受影响）。⑦ 两个待定语义仍未改：「累积 totalUrls 与本轮 processedCount 是否合并成一个」已拆成两个字段（上一批），「复用外部后端时关壳不停它」确认是设计而非缺陷。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。
