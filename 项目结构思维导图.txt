@@ -1669,3 +1669,26 @@ CrawlerMonitor
 19. 踩坑4（数字溢出格）：40.00% 在 105px 格里 32/27/25px 都顶出右边界（百分比被切一半）→ 错误页指标 24px + nowrap；32px 只给首页 Hero（格宽 380）。
 20. 踩坑5（窄屏按钮变一列）：.hero-actions 同时是 .control-panel（@media480 里 display:grid 两列）和页面内 display:flex——页面 <style> 在 console.css 之后加载，flex 赢，加 .btn{width:100%} 就成四行 → 在页面自己的 560 断点里显式写 .hero-actions{display:grid;grid-template-columns:1fr 1fr}。
 21. 边界：只验 1440 与 iframe 定宽 390，1280/1920/平板竖屏没看；没做浅色主题切换（console.css 硬写暗色，site.css 仍在但已不被引用）；Hero 三个指标真实跑起来后的密集数字观感没验；环形图现网只有 Network 一类（totalErrors=2），9 类真实分布的分隔缝与图例换行没验；扫光/呼吸点/扫描线只在静态截图确认存在，没录循环；prefers-reduced-motion 没在真机"减少动态效果"下验；桌面壳 WebView2 里没截图；配置页另外 7 个 tab 只靠统一 CSS 被动对齐，没逐个点开。
+
+【第121项】四套可切换皮肤：漫画描边 / 纸墨 / 琥珀工业，配色全部收进 CSS 变量
+1. 起因：用户看完第120项暗色霓虹后回「方向对，再加一个漫画描边风的，或者多来几套可以切换的皮肤」——方向通过，新增诉求是皮肤系统 + 漫画描边 + 可切换多套。
+2. 采用 <html data-skin="cyan|comic|paper|ember"> 作为总开关，默认 cyan；顶栏右侧四个色点（.skin-dot，内联 background 就是该皮肤的渐变色样）一键切换，选中态用 box-shadow 描一圈当前肤色的环。
+3. 持久化：切的时候写 localStorage['cf-skin']，_Layout 的 <head> 里有一段极早执行的内联脚本读它并 setAttribute，保证首屏绘制前就定好皮肤，不会先闪一下默认配色；同时同步 <meta name="theme-color">（WebView2 边框/贴边地址栏会露出这条）。
+4. 跨页保持 + 图表跟随：切换时派发 window CustomEvent('cf:skinchange')，首页性能趋势图与错误页环形图各自监听，重取 CSS 变量后 update('none') 重画——不重建图表、不刷新页面（刷新会把"最近活动"日志清空）。
+5. 四套皮肤的结构性差异（不是只换色，这是第119项被否的教训）：comic 换的是线宽与投影（3px 纯黑描边 + 5px 硬投影 5px 5px 0 #14110c、10px 圆角、零发光零动画）；ember 换的是纹样与描边（1px琥珀色描边、指标卡左侧一道琥珀刻线、进度条改 repeating-linear-gradient 斜纹条、卡片顶部扫光从青换琥珀）；paper 换的是分层手段（用 1px 细边 #e4ded1 而不是阴影堆叠）；只有 cyan 保留发光。
+6. comic 明细：米黄纸底 #f5efe0 + 14px 网点（radial-gradient 1px 点阵）；顶栏白底 3px 黑边 + box-shadow 0 3px 0 #ffd93d,0 6px 0 #14110c 做双层描边（画在元素外侧，纯 CSS 不占布局、不压后续元素）；导航激活项黄底黑框硬投影；tab 黄底黑边；表头黑底白字；主按钮红底黑字；空图表画成虚线"空白画格"（虚线必须画在 ::after 遮罩自己的 border 上，给父元素加 outline 会被遮罩整片盖住）。
+7. 变量化改造（关键）：第119/120项遗留的硬编码颜色全部挖成 var()——.hero 背景→--hero-bg、渐变字→--num-gradient、图表空态遮罩→--chart-empty-bg/--chart-empty-text/--scan-line、进度条→--brand/--brand-2/--glow、日志四级色→--ok/--warn/--danger-soft、性能图曲线网格刻度→--chart-1/--chart-2/--chart-fill-1/--chart-fill-2/--chart-grid/--chart-text/--chart-legend。原因：页面 <style> 在 console.css 之后加载，同特异性下页面赢，皮肤块改不动它们。
+8. 错误类型 9 色统一成一组 --et-network…--et-other 变量，CSS 的 .error-type-* 标签与 Chart.js 环形图读同一组值（JS 用 getComputedStyle 读），换皮肤时标签和环必然一致，不会"标签青、图例红"；JS 映射也从数组下标改成"类型名→变量名"，后端只返回一种类型时不串色。
+9. 修掉真实缺陷①：暗色说明小字 --text-3 #64748b 在 #0b1119 上实测只有 3.98:1（低于 WCAG 小字线 4.5，第120项没单独量这项）→ 提到 #7a8aa3 = 5.41:1，主/次/说明三级变 16.27/7.84/5.41。
+10. 修掉真实缺陷②：other 类型标签 #64748b 底 + #e2e8f0 浅字只有 3.6:1 → 底改 #5a6779 + 字 #f1f5f9 = 5.25:1。
+11. 修掉真实缺陷③：updateErrorDistribution 里整体替换 legend.labels 对象时没带上 usePointStyle/pointStyle，圆点变回方块 → 替换时一并写入。
+12. 修掉真实缺陷④：环形图在整宽 1150px 卡片里"像没画完"（环直径被高度限制只有 ~200px，左右各空 400px）→ 新增 .chart-box-ring{max-width:480px;margin:0 auto;height:340px}，radius 62%→80%，环直径约 270px。
+13. 修掉真实缺陷⑤：ember 卡片顶部挂着一条青色扫光——.card::before 的颜色写在伪元素里，换底色时漏了 → 皮肤块补 [data-skin="ember"] .card::before 换琥珀渐变。
+14. 对比度交付前全部实测（小字线 4.5 / 自定舒适线 6.0），20 个关键组合不达标 0 项：comic 主字 18.50、次级 11.78、说明 7.27、说明/纸底 6.45、主按钮黑字 4.77（白字只有 3.88 所以按钮改黑字）、hover 6.12、other 标签 5.10；paper 主/次/说明 16.23/7.15/5.44、说明/米白底 4.99、parse/timeout/other 标签 5.33/5.28/5.22（原 #3f8f5a 3.97、#a86a00 4.44、#7d8c88 3.51 都不达标）；ember 15.58/8.00/5.24、other 5.75；cyan 16.27/7.84/5.41。
+15. 实测：build 0 错（1 个增量警告）；单测 1224 通过 / 0 失败；四页 × 四皮肤 16 个组合全部 200，1440 截图见 D:\Work\_run121\f2-*.png 与 final-*.png。
+16. 换肤确实切过去了（探针取证，不看肉眼）：comic 下 rootBg=rgb(245,239,224)、h1color=rgb(20,17,12)、h1 fill=rgb(20,17,12)（渐变字退回实色）；cyan 下 h1 fill=rgba(0,0,0,0)（渐变字仍生效）——说明皮肤之间没有互相污染。
+17. 卡片按皮肤变（探针读 computed style）：comic bw=3px bc=rgb(20,17,12) radius=10px shadow=rgb(20,17,12) 5px 5px 0；paper bw=1px bc=rgb(228,222,209) radius=12px；ember bw=1px bc=rgb(245,158,11,.2)；cyan bw=1px bc=rgba(255,255,255,.075)。进度条 comic h=14px bw=2px，其余 h=6px bw=0。
+18. 窄屏：iframe 定宽 390 下四套皮肤 scrollWidth=390 / clientWidth=390，探针 over=8 全是 .table-wrap 内 .url-table 及 thead/tr（min-width 520，容器内预期滚动）。
+19. 踩坑1：无头截图命令带 2>$null 会"exit=0 但文件不生成"，改 2>&1 | Out-Null 才正常写盘，且每次都要 Get-ChildItem 核对文件长度。--force-device-scale-factor=1 会让截图完全不落盘，弃用。
+20. 踩坑2：皮肤块改不动页面内联样式（页面 <style> 后加载，同特异性页面赢）——治本是把页面颜色全改 var()，确实要覆盖的（卡片 border/box-shadow 原本带 !important）才用 !important。
+21. 边界：皮肤切换是硬切没有过渡动画；四套皮肤只在 chromium（1440 与 iframe 定宽 390）里看过，桌面壳 WebView2 没截图；环形图现网只有 Network 一类，9 类齐全时的分隔缝/图例两行折行/9 色标签在 comic 黑描边下的观感没验；paper 与 ember 的表单校验态（.is-invalid、.alert 系）只按 CSS 推断、没触发一次后端 400 看真实红框；comic 网点在 4K/高分屏下会不会显得脏没验；没有 @media print 打印样式；配置页 9 个 tab 只逐个比对过「基础」，其余 8 个仍靠变量被动跟随；皮肤没有"跟随系统 prefers-color-scheme"这一档。

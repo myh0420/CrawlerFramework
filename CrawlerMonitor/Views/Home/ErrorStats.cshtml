@@ -8,37 +8,42 @@
     <script src="~/lib/chartjs/chart.umd.min.js"></script>
     <style>
     /* 页面级只留错误统计特有的：指标网格、错误表、类型标签、时间戳。
-       字体/颜色/卡片/按钮统一走 wwwroot/css/console.css。 */
+       字体/颜色/卡片/按钮统一走 wwwroot/css/console.css。
+       颜色全部取 var()：类型标签与环形图共用 --et-* 这一组变量，换皮肤两边同步。 */
     .card { padding: 20px; margin-bottom: 16px; }
     .card h2 { margin-bottom: 14px; font-size: 15px; }
     .card:last-child { margin-bottom: 0; }
     .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 12px; }
-    .stat-item { min-width: 0; padding: 11px 14px; border-radius: 12px; background: rgba(255, 255, 255, .028); border: 1px solid rgba(255, 255, 255, .055); }
-    .stat-value { font-size: 24px; font-weight: 700; letter-spacing: -.03em; font-variant-numeric: tabular-nums; line-height: 1.18; white-space: nowrap; background: linear-gradient(180deg, #ffffff 0%, #9fd7e4 100%); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; color: #f4fafe; }
+    .stat-item { min-width: 0; padding: 11px 14px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border); }
+    .stat-value { font-size: 24px; font-weight: 700; letter-spacing: -.03em; font-variant-numeric: tabular-nums; line-height: 1.18; white-space: nowrap; background: var(--num-gradient); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; color: var(--text); }
     .stat-label { margin-top: 5px; color: var(--text-3); font-size: 12.5px; line-height: 1.35; }
     .error-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    .error-table th { text-align: left; padding: 9px 12px; background: rgba(255, 255, 255, .035); color: #8b9bb0; font-size: 12px; font-weight: 600; letter-spacing: .04em; border-bottom: 1px solid var(--border); white-space: nowrap; }
-    .error-table td { padding: 9px 12px; border-bottom: 1px solid rgba(255, 255, 255, .05); vertical-align: top; color: #b9c5d6; word-break: break-word; }
+    .error-table th { text-align: left; padding: 9px 12px; background: var(--surface-2); color: var(--text-3); font-size: 12px; font-weight: 600; letter-spacing: .04em; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    .error-table td { padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; color: var(--text-2); word-break: break-word; }
     .error-table tbody tr:last-child td { border-bottom: 0; }
-    .error-table tbody tr:hover td { background: rgba(34, 211, 238, .05); }
-    .error-type { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; color: #04161d; white-space: nowrap; }
-    .error-type-network { background-color: #22d3ee; }
-    .error-type-parse { background-color: #34d399; }
-    .error-type-antibot { background-color: #fb7185; }
-    .error-type-timeout { background-color: #fbbf24; }
-    .error-type-storage { background-color: #a78bfa; }
-    .error-type-config { background-color: #4ade80; }
-    .error-type-concurrency { background-color: #fb923c; }
-    .error-type-http { background-color: #f472b6; }
-    .error-type-other { background-color: #64748b; color: #e2e8f0; }
-    .error-type-unknown { background-color: #64748b; color: #e2e8f0; }
+    .error-table tbody tr:hover td { background: var(--brand-soft); }
+    .error-type { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; color: var(--et-ink); white-space: nowrap; }
+    .error-type-network { background-color: var(--et-network); }
+    .error-type-parse { background-color: var(--et-parse); }
+    .error-type-antibot { background-color: var(--et-antibot); }
+    .error-type-timeout { background-color: var(--et-timeout); }
+    .error-type-storage { background-color: var(--et-storage); }
+    .error-type-config { background-color: var(--et-config); }
+    .error-type-concurrency { background-color: var(--et-concurrency); }
+    .error-type-http { background-color: var(--et-http); }
+    .error-type-other { background-color: var(--et-other); }
+    .error-type-unknown { background-color: var(--et-other); }
+    .error-type-other, .error-type-unknown { color: var(--et-other-ink); }
     .status-code { display: inline-block; padding: 1px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
-    .status-code-4xx { background-color: var(--warn-soft); color: #fcd34d; }
-    .status-code-5xx { background-color: var(--danger-soft); color: #fda4af; }
-    .status-code-other { background-color: rgba(255, 255, 255, .07); color: #94a3b8; }
+    .status-code-4xx { background-color: var(--warn-soft); color: var(--warn); }
+    .status-code-5xx { background-color: var(--danger-soft); color: var(--danger); }
+    .status-code-other { background-color: var(--surface-2); color: var(--text-2); }
     .timestamp { font-size: 12.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
     .empty-cell { padding: 22px 12px !important; text-align: center !important; color: var(--text-3) !important; font-size: 13px; }
     .chart-box { position: relative; width: 100%; height: 260px; }
+    /* 环形图限宽居中：卡片宽 1150 时环直径受高度限制只有 ~200px，
+       放在整宽画布里会左右各空 400px，看着像没画完 */
+    .chart-box-ring { max-width: 480px; margin: 0 auto; height: 340px; }
     #errorDistributionChart { max-width: 100%; }
     @@media (max-width: 860px) {
         .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
@@ -58,7 +63,7 @@
 </div>
 
         <!-- 存储降级提示：拿不到历史数据时不能把 0 当成"没有错误" -->
-        <div id="degradedNotice" class="card" style="display:none; border-left: 3px solid #fbbf24;">
+        <div id="degradedNotice" class="card" style="display:none; border-left: 3px solid var(--warn);">
             <h2 id="degradedTitle" style="margin-bottom:8px;">存储数据不可用</h2>
             <div id="degradedBody" style="line-height:1.6;"></div>
         </div>
@@ -119,7 +124,7 @@
               第 119 项：改成父容器 .chart-box 给死高度(340px) + maintainAspectRatio:false，
               这样宽度仍随容器走（窄屏不留大片空白），高度稳定不会再抖。
             -->
-            <div class="chart-box">
+            <div class="chart-box chart-box-ring">
                 <canvas id="errorDistributionChart"></canvas>
             </div>
         </div>
@@ -199,10 +204,17 @@
             setInterval(refreshData, 10000); // 每10秒自动刷新
         });
 
+        // 读 CSS 变量（换皮肤后取到的是新皮肤的值）
+        function cssVar(name, fallback) {
+            const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+            return v || fallback;
+        }
+
         // 初始化错误分布图表
         function initializeChart() {
             // 环形图中心写总数：暗色下空白圆心太空，写一个数才像仪表盘。
             // 用插件在 chartArea 中心绘制，legend 占位后位置仍然准。
+            // 颜色每次绘制时现取，换皮肤不用重建图表。
             const centerText = {
                 id: 'centerText',
                 afterDraw(chart) {
@@ -217,38 +229,29 @@
                     ctx.textAlign = 'center';
                     ctx.textBaseline = 'middle';
                     ctx.font = '700 30px system-ui, -apple-system, "Microsoft YaHei", sans-serif';
-                    ctx.fillStyle = '#eaf6fb';
+                    ctx.fillStyle = cssVar('--text', '#eaf6fb');
                     ctx.fillText(String(total), cx, cy - 9);
                     ctx.font = '500 12px system-ui, -apple-system, "Microsoft YaHei", sans-serif';
-                    ctx.fillStyle = '#64748b';
+                    ctx.fillStyle = cssVar('--text-3', '#64748b');
                     ctx.fillText('错误总计', cx, cy + 17);
                     ctx.restore();
                 }
             };
 
             const ctx = document.getElementById('errorDistributionChart').getContext('2d');
+            const ringBorder = cssVar('--surface-solid', '#0b1119');
             errorDistributionChart = new Chart(ctx, {
                 type: 'doughnut',
                 data: {
                     labels: [],
                     datasets: [{
                         data: [],
-                        backgroundColor: [
-                            '#22d3ee', // Network
-                            '#34d399', // Parse
-                            '#fb7185', // AntiBot
-                            '#fbbf24', // Timeout
-                            '#a78bfa', // Storage
-                            '#4ade80', // Config
-                            '#fb923c', // Concurrency
-                            '#f472b6', // Http
-                            '#64748b'  // Other / Unknown
-                        ],
-                        // 暗底描边：多类时有分隔缝，单类时不会是一整块刺眼的纯色
-                        borderColor: '#0b1119',
+                        backgroundColor: errorTypeColors(['network', 'parse', 'antibot', 'timeout', 'storage', 'config', 'concurrency', 'http', 'other']),
+                        // 与卡片同色的描边：多类时有分隔缝，单类时不会是一整块刺眼的纯色
+                        borderColor: ringBorder,
                         borderWidth: 2,
                         hoverOffset: 6,
-                        hoverBorderColor: '#0b1119'
+                        hoverBorderColor: ringBorder
                     }]
                 },
                 plugins: [centerText],
@@ -260,8 +263,8 @@
                     maintainAspectRatio: false,
                     animation: false,
                     cutout: '68%',
-                    // 环不要顶满卡片高度，留一圈边更好看
-                    radius: '62%',
+                    // 环不要顶满卡片高度，留一圈边更好看；限宽后容器 480×340，80% 约等于直径 270px
+                    radius: '80%',
                     plugins: {
                         legend: {
                             // 图例一律放底部一行：放右侧时它会被推到 canvas 最右，离环很远
@@ -274,7 +277,7 @@
                                 usePointStyle: true,
                                 pointStyle: 'circle',
                                 font: { size: 12 },
-                                color: '#94a3b8'
+                                color: cssVar('--chart-legend', '#94a3b8')
                             }
                         },
                         tooltip: {
@@ -387,9 +390,10 @@
             const state = body?.storageState;
 
             // 确定性故障（权限/路径/容量）重试不会恢复：红条 + 明确说"要人处理"
-            card.style.borderLeftColor = retryable ? '#fbbf24' : '#fb7185';
+            // 颜色取皮肤变量，浅色皮肤下原来的亮黄/亮粉会糊在米白底上
+            card.style.borderLeftColor = retryable ? cssVar('--warn', '#fbbf24') : cssVar('--danger', '#fb7185');
             title.textContent = retryable ? '存储数据暂时读不到' : '存储数据不可用——需要处理';
-            title.style.color = retryable ? '#fcd34d' : '#fda4af';
+            title.style.color = retryable ? cssVar('--warn', '#fcd34d') : cssVar('--danger', '#fda4af');
 
             const parts = [body?.error || body?.historyNote || fallbackText || '存储数据读不到'];
             if (partial) {
@@ -478,19 +482,45 @@
 
         // 更新错误分布图表
         // 配色按错误类型固定取，不按数组下标：后端只返回有数据的类型时，下标会串色。
-        const ERROR_TYPE_COLORS = {
-            'network': '#22d3ee',
-            'parse': '#34d399',
-            'antibot': '#fb7185',
-            'timeout': '#fbbf24',
-            'storage': '#a78bfa',
-            'config': '#4ade80',
-            'concurrency': '#fb923c',
-            'http': '#f472b6',
-            'other': '#64748b',
-            'unknown': '#64748b'
+        // 颜色值来自 CSS 变量 --et-*，与页面上 .error-type-* 标签共用同一组，
+        // 换皮肤时标签和环形图不会各说各话。
+        const ERROR_TYPE_VARS = {
+            'network': '--et-network',
+            'parse': '--et-parse',
+            'antibot': '--et-antibot',
+            'timeout': '--et-timeout',
+            'storage': '--et-storage',
+            'config': '--et-config',
+            'concurrency': '--et-concurrency',
+            'http': '--et-http',
+            'other': '--et-other',
+            'unknown': '--et-other'
         };
-        const ERROR_TYPE_FALLBACK_COLORS = ['#22d3ee', '#34d399', '#fb7185', '#fbbf24', '#a78bfa', '#4ade80', '#fb923c', '#f472b6', '#64748b'];
+        const ERROR_TYPE_FALLBACK_VARS = ['--et-network', '--et-parse', '--et-antibot', '--et-timeout', '--et-storage', '--et-config', '--et-concurrency', '--et-http', '--et-other'];
+
+        function errorTypeColors(rawTypes) {
+            return rawTypes.map(function (t, i) {
+                const name = ERROR_TYPE_VARS[String(t).toLowerCase()] || ERROR_TYPE_FALLBACK_VARS[i % ERROR_TYPE_FALLBACK_VARS.length];
+                return cssVar(name, '#64748b');
+            });
+        }
+
+        // 换皮肤后重算环形图配色与图例文字（不重建图表，不丢当前数据）
+        function applyErrorChartTheme() {
+            if (!errorDistributionChart) { return; }
+            const ds = errorDistributionChart.data.datasets[0];
+            const ring = cssVar('--surface-solid', '#0b1119');
+            ds.borderColor = ring;
+            ds.hoverBorderColor = ring;
+            if (errorDistributionChart.$rawTypes) {
+                ds.backgroundColor = errorTypeColors(errorDistributionChart.$rawTypes);
+            }
+            const labels = errorDistributionChart.options.plugins.legend.labels;
+            labels.color = cssVar('--chart-legend', '#94a3b8');
+            errorDistributionChart.update('none');
+        }
+
+        window.addEventListener('cf:skinchange', applyErrorChartTheme);
 
         function updateErrorDistribution(distribution) {
             const items = pick(distribution, 'distribution', 'Distribution');
@@ -499,18 +529,22 @@
             const rawTypes = items.map(item => String(pick(item, 'errorType', 'ErrorType') || ''));
             const labels = items.map(item => errorTypeLabelOf(item && (item.errorType || item.ErrorType)));
             const data = items.map(item => pick(item, 'count', 'Count'));
-            const colors = rawTypes.map((t, i) => ERROR_TYPE_COLORS[t.toLowerCase()] || ERROR_TYPE_FALLBACK_COLORS[i % ERROR_TYPE_FALLBACK_COLORS.length]);
+            const colors = errorTypeColors(rawTypes);
 
+            errorDistributionChart.$rawTypes = rawTypes;
             errorDistributionChart.data.labels = labels;
             errorDistributionChart.data.datasets[0].data = data;
             errorDistributionChart.data.datasets[0].backgroundColor = colors;
-            // 类型多于 6 种时图例会自动折行，这里只保证间距不挤
+            // 类型多于 6 种时图例会自动折行，这里只保证间距不挤；
+            // 注意这里会整体替换 labels 配置，usePointStyle 必须保留，否则圆点会变回方块。
             errorDistributionChart.options.plugins.legend.labels = {
-                boxWidth: 12,
-                boxHeight: 12,
-                padding: 10,
+                boxWidth: 10,
+                boxHeight: 10,
+                padding: 12,
+                usePointStyle: true,
+                pointStyle: 'circle',
                 font: { size: 12 },
-                color: '#4b5563'
+                color: cssVar('--chart-legend', '#94a3b8')
             };
             errorDistributionChart.update();
         }

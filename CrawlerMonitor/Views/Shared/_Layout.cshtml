@@ -1,11 +1,26 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-skin="cyan">
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="dark light" />
     <meta name="theme-color" content="#070b10" />
     <title>@(ViewData["Title"] is null ? "CrawlerFramework" : ViewData["Title"] + " · CrawlerFramework")</title>
+    @* 皮肤必须在首屏绘制前定好，否则会闪一下默认配色。这里只读 localStorage，不做别的。 *@
+    <script>
+        (function () {
+            var allowed = ['cyan', 'comic', 'paper', 'ember'];
+            var theme = { cyan: '#070b10', comic: '#f5efe0', paper: '#f6f3ec', ember: '#120d09' };
+            try {
+                var saved = window.localStorage.getItem('cf-skin');
+                if (saved && allowed.indexOf(saved) !== -1) {
+                    document.documentElement.setAttribute('data-skin', saved);
+                    var meta = document.querySelector('meta[name="theme-color"]');
+                    if (meta) { meta.setAttribute('content', theme[saved] || '#070b10'); }
+                }
+            } catch (e) { /* 隐私模式下 localStorage 不可用，保持默认皮肤 */ }
+        })();
+    </script>
     <link rel="stylesheet" href="~/lib/bootstrap/dist/css/bootstrap.min.css" />
     @* 全站设计系统：字体、颜色、卡片、按钮、表格、提示条都在 console.css 里 *@
     <link rel="stylesheet" href="~/css/console.css" asp-append-version="true" />
@@ -26,6 +41,16 @@
                 <li><a class="@(active == "Config" ? "active" : null)" asp-controller="Config" asp-action="Index">配置</a></li>
                 <li><a class="@(active == "About" ? "active" : null)" asp-controller="Home" asp-action="Privacy">关于</a></li>
             </ul>
+            <div class="skin-switch" role="group" aria-label="界面皮肤">
+                <button type="button" class="skin-dot is-active" data-skin-set="cyan" title="暗色霓虹" aria-label="暗色霓虹"
+                        style="background:linear-gradient(135deg,#22d3ee,#0ea5e9)"></button>
+                <button type="button" class="skin-dot" data-skin-set="comic" title="漫画描边" aria-label="漫画描边"
+                        style="background:linear-gradient(135deg,#ffd93d,#e8452f)"></button>
+                <button type="button" class="skin-dot" data-skin-set="paper" title="纸墨" aria-label="纸墨"
+                        style="background:linear-gradient(135deg,#f6f3ec,#2f7a6b)"></button>
+                <button type="button" class="skin-dot" data-skin-set="ember" title="琥珀工业" aria-label="琥珀工业"
+                        style="background:linear-gradient(135deg,#fcd34d,#b45309)"></button>
+            </div>
         </div>
     </header>
 
@@ -40,6 +65,66 @@
     <script src="~/lib/jquery/dist/jquery.min.js"></script>
     <script src="~/lib/bootstrap/dist/js/bootstrap.bundle.min.js"></script>
     <script src="~/js/site.js" asp-append-version="true"></script>
+    @* 皮肤切换：改 data-skin + 记 localStorage + 广播事件让图表重取配色（不刷新页面，避免丢日志） *@
+    <script>
+        (function () {
+            var root = document.documentElement;
+            var dots = document.querySelectorAll('.skin-dot');
+            var SKINS = ['cyan', 'comic', 'paper', 'ember'];
+
+            function cssVar(name, fallback) {
+                var v = getComputedStyle(root).getPropertyValue(name).trim();
+                return v || fallback;
+            }
+
+            // 供各页面图表复用：从 CSS 变量取当前皮肤配色
+            window.cfTheme = function () {
+                return {
+                    grid: cssVar('--chart-grid', 'rgba(255,255,255,.055)'),
+                    text: cssVar('--chart-text', '#64748b'),
+                    legend: cssVar('--chart-legend', '#94a3b8'),
+                    c1: cssVar('--chart-1', '#22d3ee'),
+                    c2: cssVar('--chart-2', '#f472b6'),
+                    fill1: cssVar('--chart-fill-1', 'rgba(34,211,238,.16)'),
+                    fill2: cssVar('--chart-fill-2', 'rgba(244,114,182,.13)'),
+                    emptyText: cssVar('--chart-empty-text', '#8b9bb0')
+                };
+            };
+
+            function markActive(skin) {
+                for (var i = 0; i < dots.length; i++) {
+                    dots[i].classList.toggle('is-active', dots[i].getAttribute('data-skin-set') === skin);
+                }
+            }
+
+            // 浏览器 UI 的底色也跟着换（WebView2 边框、地址栏在贴边时会露出这条）
+            var THEME_COLORS = { cyan: '#070b10', comic: '#f5efe0', paper: '#f6f3ec', ember: '#120d09' };
+            function syncThemeColor(skin) {
+                var meta = document.querySelector('meta[name="theme-color"]');
+                if (meta) { meta.setAttribute('content', THEME_COLORS[skin] || '#070b10'); }
+            }
+
+            function apply(skin) {
+                if (SKINS.indexOf(skin) === -1) { skin = 'cyan'; }
+                root.setAttribute('data-skin', skin);
+                try { window.localStorage.setItem('cf-skin', skin); } catch (e) { }
+                markActive(skin);
+                syncThemeColor(skin);
+                try {
+                    window.dispatchEvent(new CustomEvent('cf:skinchange', { detail: { skin: skin } }));
+                } catch (e) { }
+            }
+
+            for (var i = 0; i < dots.length; i++) {
+                dots[i].addEventListener('click', function () {
+                    apply(this.getAttribute('data-skin-set'));
+                });
+            }
+
+            markActive(root.getAttribute('data-skin') || 'cyan');
+            syncThemeColor(root.getAttribute('data-skin') || 'cyan');
+        })();
+    </script>
     @await RenderSectionAsync("Scripts", required: false)
 </body>
 </html>
