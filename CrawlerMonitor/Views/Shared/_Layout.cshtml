@@ -3,55 +3,38 @@
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>@ViewData["Title"] - 抓取监控</title>
-    <script type="importmap"></script>
+    <title>@(ViewData["Title"] is null ? "CrawlerFramework" : ViewData["Title"] + " · CrawlerFramework")</title>
     <link rel="stylesheet" href="~/lib/bootstrap/dist/css/bootstrap.min.css" />
-    <link rel="stylesheet" href="~/css/site.css" asp-append-version="true" />
-    <link rel="stylesheet" href="~/CrawlerMonitor.styles.css" asp-append-version="true" />
+    @* 全站设计系统：字体、颜色、卡片、按钮、表格、提示条都在 console.css 里 *@
+    <link rel="stylesheet" href="~/css/console.css" asp-append-version="true" />
+    @* 页面各自的图表脚本与局部样式走这个 section（原来它们一个页面写一份 <head>，会输出两层 html/body） *@
+    @await RenderSectionAsync("Head", required: false)
 </head>
 <body>
-    <header>
-        <nav class="navbar navbar-expand-sm navbar-toggleable-sm navbar-light bg-white border-bottom box-shadow mb-3">
-            <div class="container-fluid">
-                <a class="navbar-brand" asp-area="" asp-controller="Home" asp-action="Index">CrawlerFramework 监控台</a>
-                <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target=".navbar-collapse" aria-controls="navbarSupportedContent"
-                        aria-expanded="false" aria-label="展开或收起导航">
-                    <span class="navbar-toggler-icon"></span>
-                </button>
-                <div class="navbar-collapse collapse d-sm-inline-flex justify-content-between">
-                    <ul class="navbar-nav flex-grow-1">
-                        <li class="nav-item">
-                            <a class="nav-link text-dark" asp-area="" asp-controller="Home" asp-action="Index">首页</a>
-                        </li>
-                        @* 错误统计原来是个"孤儿页"：只有路由、没有入口，只能手输 /Home/ErrorStats *@
-                        <li class="nav-item">
-                            <a class="nav-link text-dark" asp-area="" asp-controller="Home" asp-action="ErrorStats">错误统计</a>
-                        </li>
-                        <li class="nav-item">
-                            <a class="nav-link text-dark" asp-area="" asp-controller="Config" asp-action="Index">配置</a>
-                        </li>
-                        <li class="nav-item">
-                            <a class="nav-link text-dark" asp-area="" asp-controller="Home" asp-action="Privacy">关于</a>
-                        </li>
-                        @* <li class="nav-item">
-                            <a class="nav-link text-dark" asp-area="" asp-controller="TestConfig" asp-action="Index">TestConfig</a>
-                        </li> *@
-                    </ul>
-                </div>
-            </div>
-        </nav>
-    </header>
-    <div class="container">
-        <main role="main" class="pb-3">
-            @RenderBody()
-        </main>
-    </div>
-
-    <footer class="border-top footer text-muted">
-        <div class="container">
-            &copy; 2025 CrawlerFramework · <a asp-area="" asp-controller="Home" asp-action="Privacy">关于</a>
+    @{ var active = ViewData["ActiveNav"] as string ?? string.Empty; }
+    <header class="app-nav">
+        <div class="app-nav-inner">
+            <a class="app-brand" asp-controller="Home" asp-action="Index">
+                <span class="brand-mark">CF</span>
+                <span>CrawlerFramework</span>
+            </a>
+            <ul class="app-nav-links">
+                <li><a class="@(active == "Home" ? "active" : null)" asp-controller="Home" asp-action="Index">监控台</a></li>
+                <li><a class="@(active == "ErrorStats" ? "active" : null)" asp-controller="Home" asp-action="ErrorStats">错误统计</a></li>
+                <li><a class="@(active == "Config" ? "active" : null)" asp-controller="Config" asp-action="Index">配置</a></li>
+                <li><a class="@(active == "About" ? "active" : null)" asp-controller="Home" asp-action="Privacy">关于</a></li>
+            </ul>
         </div>
+    </header>
+
+    <main class="page" role="main">
+        @RenderBody()
+    </main>
+
+    <footer class="app-footer">
+        © 2025 CrawlerFramework · 本地抓取监控台 · <a asp-controller="Home" asp-action="Privacy">关于</a>
     </footer>
+
     <script src="~/lib/jquery/dist/jquery.min.js"></script>
     <script src="~/lib/bootstrap/dist/js/bootstrap.bundle.min.js"></script>
     <script src="~/js/site.js" asp-append-version="true"></script>

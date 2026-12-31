@@ -1,14 +1,17 @@
-<!-- CrawlerMonitor/Views/Config/Index.cshtml -->
 @{
     ViewData["Title"] = "抓取配置";
+    ViewData["ActiveNav"] = "Config";
 }
 
-<div class="container">
-    <h1>抓取配置</h1>
-    
-    <div class="alert alert-info">
-        <strong>配置管理</strong> — 改完点保存即生效，不用重启程序
+<div class="page-head">
+    <div>
+        <h1>抓取配置</h1>
+        <div class="subtitle">改完点保存即生效，不用重启程序</div>
     </div>
+    <div class="page-actions">
+        <a class="btn btn-ghost btn-sm" asp-controller="Home" asp-action="Index">← 回监控台</a>
+    </div>
+</div>
 
     <!-- 配置标签页 -->
     <ul class="nav nav-tabs" id="configTabs" role="tablist">
@@ -38,7 +41,7 @@
         </li>
     </ul>
 
-    <div class="tab-content p-3 border border-top-0" id="configTabsContent">
+    <div class="tab-content panel config-panel" id="configTabsContent">
         <!-- 基础配置 -->
         <div class="tab-pane fade show active" id="basic" role="tabpanel">
             <form id="basicForm">
@@ -387,7 +390,6 @@
             </div>
         </div>
     </div>
-</div>
 
 @section Scripts {
     <script>

@@ -1,223 +1,71 @@
 @{
+    Layout = "_Layout";
     ViewData["Title"] = "抓取监控";
+    ViewData["ActiveNav"] = "Home";
 }
 
-<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>@ViewData["Title"]</title>
+@section Head {
     <script src="~/lib/chartjs/chart.umd.min.js"></script>
     <script src="~/lib/signalr/signalr.min.js"></script>
     <style>
-        /* 上面修复后的 CSS 代码 */
-        body { 
-            font-family: Arial, sans-serif; 
-            margin: 0; 
-            padding: 20px; 
-            background: #f5f5f5; 
-        }
-        .container { 
-            max-width: 1200px; 
-            margin: 0 auto; 
-        }
-        .card { 
-            background: white; 
-            padding: 20px; 
-            margin: 10px 0; 
-            border-radius: 5px; 
-            box-shadow: 0 2px 4px rgba(0,0,0,0.1); 
-        }
-        .stats-grid { 
-            display: grid; 
-            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); 
-            gap: 15px; 
-        }
-        .stat-item { 
-            text-align: center; 
-            padding: 15px; 
-        }
-        .stat-value { 
-            font-size: 24px; 
-            font-weight: bold; 
-            color: #007bff; 
-        }
-        .stat-label { 
-            font-size: 14px; 
-            color: #666; 
-        }
-        .controls { 
-            display: flex; 
-            gap: 10px; 
-            margin: 20px 0; 
-        }
-        .btn { 
-            padding: 10px 20px; 
-            border: none; 
-            border-radius: 4px; 
-            cursor: pointer; 
-        }
-        .btn-start { 
-            background: #28a745; 
-            color: white; 
-        }
-        .btn-stop { 
-            background: #dc3545; 
-            color: white; 
-        }
-        .btn-pause { 
-            background: #ffc107; 
-            color: #212529; 
-        }
-        .btn-resume { 
-            background: #17a2b8; 
-            color: white; 
-        }
-        .log-container { 
-            max-height: 400px; 
-            overflow-y: auto; 
-            border: 1px solid #ddd; 
-            padding: 10px; 
-        }
-        .log-entry { 
-            padding: 5px; 
-            border-bottom: 1px solid #eee; 
-            font-family: 'Courier New', monospace;
-            font-size: 12px;
-        }
-        .log-error { 
-            color: #dc3545; 
-            background-color: #f8d7da;
-        }
-        .log-success { 
-            color: #28a745; 
-            background-color: #d4edda;
-        }
-        .log-warning { 
-            color: #856404; 
-            background-color: #fff3cd;
-        }
-        .log-info { 
-            color: #0c5460; 
-            background-color: #d1ecf1;
-        }
-        .control-panel {
-            display: flex;
-            gap: 10px;
-            margin: 20px 0;
-            padding: 15px;
-            background: #f8f9fa;
-            border-radius: 5px;
-            border: 1px solid #dee2e6;
-        }
-        .status-indicator {
-            display: inline-block;
-            width: 12px;
-            height: 12px;
-            border-radius: 50%;
-            margin-right: 8px;
-        }
-        .status-running {
-            background: #28a745;
-        }
-        .status-paused {
-            background: #ffc107;
-        }
-        .status-stopped {
-            background: #dc3545;
-        }
-        .status-error {
-            background: #dc3545;
-            animation: blink-animation 1s infinite;
-        }
-        @@keyframes blink-animation {
-            0% {
-                opacity: 1;
-            }
-            50% {
-                opacity: 1;
-            }
-            51% {
-                opacity: 0.3;
-            }
-            100% {
-                opacity: 0.3;
-            }
-        }
-        .url-table {
-            width: 100%;
-            border-collapse: collapse;
-            margin: 10px 0;
-        }
-        .url-table th,
-        .url-table td {
-            border: 1px solid #ddd;
-            padding: 8px;
-            text-align: left;
-        }
-        .url-table th {
-            background-color: #f2f2f2;
-            font-weight: bold;
-        }
-        .url-table tr:nth-child(even) {
-            background-color: #f9f9f9;
-        }
-        .url-table tr:hover {
-            background-color: #f5f5f5;
-        }
-        .progress-bar {
-            width: 100%;
-            height: 20px;
-            background-color: #e9ecef;
-            border-radius: 4px;
-            overflow: hidden;
-        }
-        .progress-fill {
-            height: 100%;
-            background-color: #007bff;
-            transition: width 0.3s ease;
-        }
-        @@media (max-width: 768px) {
-            .container {
-                padding: 10px;
-            }
-            .stats-grid {
-                grid-template-columns: 1fr 1fr;
-            }
-            .control-panel {
-                flex-direction: column;
-            }
-            .btn {
-                width: 100%;
-            }
-        }
-        /* 布局里的 footer 比视口宽出约 20px，页面会常驻一条横向滚动条；只抑制横向溢出 */
-        html {
-            overflow-x: clip;
-        }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
-            <h1 style="margin:0;">抓取监控台</h1>
-            <!-- 错误统计原来只能手输 /Home/ErrorStats，这里给一个显式入口 -->
-            <a href="/Home/ErrorStats" style="font-size:14px;color:#0d6efd;text-decoration:none;">错误统计 →</a>
-        </div>
+    /* 页面级只留监控台特有的：指标网格、进度条、日志区、图表高度。
+       字体/颜色/卡片/按钮/表格统一走 wwwroot/css/console.css。 */
+    .card { padding: 20px; margin-bottom: 16px; }
+    .card h2 { margin-bottom: 14px; font-size: 15px; }
+    .card > .panel-head { margin-bottom: 14px; }
+    .card > .panel-head h2 { margin-bottom: 0; }
+    .chart-box { position: relative; width: 100%; height: 260px; }
+    #performanceChart { max-width: 100%; }
+    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; }
+    .stat-item { min-width: 0; }
+    .stat-value { font-size: 26px; font-weight: 650; letter-spacing: -.02em; font-variant-numeric: tabular-nums; line-height: 1.2; }
+    .stat-label { margin-top: 4px; color: var(--text-3); font-size: 12.5px; }
+    .progress-bar { height: 8px; background: #eceff3; border-radius: 999px; overflow: hidden; }
+    .progress-fill { height: 100%; width: 0; border-radius: 999px; background: linear-gradient(90deg, #60a5fa, #2563eb); transition: width .4s ease; }
+    .log-container { max-height: 340px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); }
+    .log-entry { padding: 7px 12px; font-size: 12.5px; font-family: var(--mono); border-bottom: 1px solid var(--border-soft); color: var(--text-2); word-break: break-word; }
+    .log-entry:last-child { border-bottom: 0; }
+    .log-info { color: #334155; }
+    .log-error { color: #9f1239; background: #fff5f6; }
+    .log-success { color: #116b3a; background: #f2fbf6; }
+    .log-warning { color: #8a4b06; background: #fdf8ea; }
+    .log-container:empty::after { content: "暂无活动 — 抓取开始后这里会实时追加日志"; display: block; padding: 18px; color: var(--text-3); font-size: 13px; text-align: center; }
+    .empty-cell { padding: 22px 12px !important; text-align: center !important; color: var(--text-3) !important; font-size: 13px; }
+    @@media (max-width: 860px) {
+        .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+        .stat-value { font-size: 21px; }
+    }
+</style>
+}
+
+<div class="page-head">
+    <div>
+        <h1>抓取监控台</h1>
+        <div class="subtitle">本机运行的抓取服务 · 状态、进度与最近抓到的页面</div>
+    </div>
+    <div class="page-actions">
+        <a class="btn btn-ghost btn-sm" href="/Home/ErrorStats">错误统计 →</a>
+    </div>
+</div>
 
         <!-- 启动体检：能力缺失（如浏览器未装）只提示，不拦启动 -->
-        <div id="capabilityBanner" style="display:none;background:#fff8e1;border-left:4px solid #ffb300;padding:12px 16px;margin:10px 0;border-radius:4px;font-size:14px;color:#5d4037;"></div>
+        <div id="capabilityBanner" class="banner warn" style="display:none;"></div>
 
         <!-- 改版告警：字段规则连续多页取不到才亮，避免"抓了一晚上全是空壳"第二天才发现 -->
-        <div id="extractionAlertBanner" style="display:none;background:#fdecea;border-left:4px solid #d32f2f;padding:12px 16px;margin:10px 0;border-radius:4px;font-size:14px;color:#8e1b16;"></div>
-        
+        <div id="extractionAlertBanner" class="banner danger" style="display:none;"></div>
+
         <!-- 控制面板 -->
-        <div class="control-panel">
-            <button class="btn btn-start" onclick="startCrawler()">开始抓取</button>
-            <button class="btn btn-pause" onclick="pauseCrawler()">暂停</button>
-            <button class="btn btn-resume" onclick="resumeCrawler()">继续</button>
-            <button class="btn btn-stop" onclick="stopCrawler()">停止抓取</button>
+        <div class="card">
+            <div class="panel-head">
+                <h2>控制</h2>
+                <span class="panel-sub">开始 = 开新一轮；暂停 / 继续作用于当前这一轮</span>
+            </div>
+            <div class="control-panel">
+                <button class="btn btn-start" onclick="startCrawler()">开始抓取</button>
+                <button class="btn btn-pause" onclick="pauseCrawler()">暂停</button>
+                <button class="btn btn-resume" onclick="resumeCrawler()">继续</button>
+                <button class="btn btn-stop" onclick="stopCrawler()">停止抓取</button>
+            </div>
         </div>
 
         <!-- 状态显示 -->
@@ -257,17 +105,22 @@
             <div class="progress-bar">
                 <div class="progress-fill" id="progressFill" style="width: 0%"></div>
             </div>
-            <div style="display: flex; justify-content: space-between; margin-top: 5px;">
+            <div class="progress-legend">
                 <span>已处理：<span id="processedCount">0</span></span>
                 <span>队列中：<span id="queuedCount">0</span></span>
-                <a href="/Home/ErrorStats" style="color:inherit;text-decoration:none;" title="看错误类型分布与最近错误">错误：<span id="errorCount">0</span> →</a>
+                <a href="/Home/ErrorStats" title="看错误类型分布与最近错误">错误：<span id="errorCount">0</span> →</a>
             </div>
         </div>
 
         <!-- 图表 -->
         <div class="card">
-            <h2>性能趋势</h2>
-            <canvas id="performanceChart" width="400" height="200"></canvas>
+            <div class="panel-head">
+                <h2>性能趋势</h2>
+                <span class="panel-sub">内存占用与已抓页面数，保留最近 60 个采样点</span>
+            </div>
+            <div class="chart-box">
+                <canvas id="performanceChart"></canvas>
+            </div>
         </div>
 
         <!-- 最近活动 -->
@@ -281,7 +134,7 @@
         <!-- URL 列表 -->
         <div class="card">
             <h2>已抓取网址</h2>
-            <div id="urlListContainer">
+            <div id="urlListContainer" class="table-wrap">
                 <table class="url-table">
                     <thead>
                         <tr>
@@ -293,13 +146,13 @@
                         </tr>
                     </thead>
                     <tbody id="urlList">
-                        <!-- URL list will be populated by JavaScript -->
+                        <tr id="urlListEmpty"><td colspan="5" class="empty-cell">还没有抓到页面 — 点「开始抓取」后这里会逐条出现</td></tr>
                     </tbody>
                 </table>
             </div>
         </div>
-    </div>
 
+@section Scripts {
     <script>
         // SignalR连接
         const connection = new signalR.HubConnectionBuilder()
@@ -480,26 +333,45 @@
                         {
                             label: '内存占用 (MB)',
                             data: statsData.memory,
-                            borderColor: 'rgb(255, 99, 132)',
-                            backgroundColor: 'rgba(255, 99, 132, 0.1)',
-                            tension: 0.1,
+                            borderColor: '#f97316',
+                            backgroundColor: 'rgba(249, 115, 22, 0.10)',
+                            borderWidth: 2,
+                            pointRadius: 0,
+                            tension: 0.25,
                             fill: true
                         },
                         {
                             label: '已抓取页面数',
                             data: statsData.urls,
-                            borderColor: 'rgb(54, 162, 235)',
-                            backgroundColor: 'rgba(54, 162, 235, 0.1)',
-                            tension: 0.1,
+                            borderColor: '#2563eb',
+                            backgroundColor: 'rgba(37, 99, 235, 0.10)',
+                            borderWidth: 2,
+                            pointRadius: 0,
+                            tension: 0.25,
                             fill: true
                         }
                     ]
                 },
                 options: {
+                    // 父容器 .chart-box 有确定高度(260px)，maintainAspectRatio:false 才不会出现
+                    // 第 118 项那种"容器无高度 → 画布反复变尺寸 → 停在已清空未重画"的白板。
                     responsive: true,
+                    maintainAspectRatio: false,
+                    interaction: { mode: 'index', intersect: false },
+                    plugins: {
+                        legend: {
+                            labels: { boxWidth: 14, boxHeight: 3, font: { size: 12 }, color: '#4b5563' }
+                        }
+                    },
                     scales: {
+                        x: {
+                            grid: { color: 'rgba(16, 24, 40, 0.05)' },
+                            ticks: { maxTicksLimit: 8, font: { size: 11 }, color: '#8b95a1' }
+                        },
                         y: {
-                            beginAtZero: true
+                            beginAtZero: true,
+                            grid: { color: 'rgba(16, 24, 40, 0.05)' },
+                            ticks: { font: { size: 11 }, color: '#8b95a1' }
                         }
                     },
                     animation: {
@@ -760,7 +632,11 @@
 
         function updateUrlList(data) {
             const urlList = document.getElementById('urlList');
-            
+
+            // 第一条真实数据到来时去掉"还没有抓到页面"占位行
+            const emptyRow = document.getElementById('urlListEmpty');
+            if (emptyRow) emptyRow.remove();
+
             // 创建新行
             const row = document.createElement('tr');
             
@@ -851,5 +727,4 @@
             }
         }
     </script>
-</body>
-</html>
+}

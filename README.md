@@ -2198,7 +2198,56 @@ CSS 选择器早在 `SelectorExtractor` 里支持了，但配置页一直没有�
 
 修后实测：canvas 属性与 CSS 都是 680×340；画布采样 6249 点中不透明 **2487 点（约 40%，与饼图占面积相符）**；主色 `0,123,255`（配置里 Network 的蓝）；canvas 底 900 ≤ 卡片底 921，不溢出。
 
-> **边界**：① 只在 1280×960、dpr 1 的内置浏览器里验过，窄屏与高分屏没实看；② 现网只有 2 条网络错误，分布图只出现「网络」一种类型，多类型配色与图例换行没验；③ Chart.js 版本没动；④ 入口加在导航与首页，其它页共用导航栏，未逐页点过；⑤ 页面 HTML 结构没动（它和首页一样自成一个完整 HTML 又套了 `_Layout`，会出现双层 `html/body`，浏览器容得下，但不干净 —— 这属于更大的重构，本项不碰）。
+### 7.10.18 全站视觉重做：一套设计系统 + 拆掉双层 html/body
+
+「把所有的页面重新设计一下，现在的丑丑的」—— 这不是换配色，是把四个页面各自为政的样式收拾成一套系统。
+
+**根因：每个页面都自成一个完整 HTML，又套了 `_Layout`**
+
+`index.cshtml`（855 行）和 `ErrorStats.cshtml`（579 行）都是 `<!DOCTYPE html><html><head><body>` 开头、`</body></html>` 结尾，同时又在自己顶部写 `Layout = "_Layout"`。Razor 会把页面整体塞进 `_Layout` 的 `<main>` 里，于是浏览器收到的是**两层 `html` 和 `body`**。浏览器容得下，但这是结构错，也解释了为什么每个页面都得在 `<head>` 里重复引一遍 Chart.js、重复写一份 `.card / .btn / .stats-grid`：
+
+| 页面 | 改前 | 重复内容 |
+| --- | --- | --- |
+| `Views/Home/index.cshtml` | 855 行，自带 `<!DOCTYPE>`，内联 `<style>` 187 行 | Chart.js + signalr、`.card`、`.btn`、`.stats-grid`、进度条、日志区 |
+| `Views/Home/ErrorStats.cshtml` | 579 行，自带 `<!DOCTYPE>`，内联 `<style>` 93 行 | Chart.js、`.card`、`.btn`、`.stats-grid`、错误类型标签、错误表 |
+| `Views/Config/Index.cshtml` | 1073 行，已套 `_Layout`（无 doctype） | Bootstrap `nav-tabs` 原色、`alert-info` 青色提示条 |
+| `Views/Home/Privacy.cshtml` | 26 行裸 HTML | 无 |
+
+**做法**
+
+| 层 | 改动 |
+| --- | --- |
+| 新增 `wwwroot/css/console.css`（约 750 行） | 一套设计令牌：`--bg/--surface/--border/--text-1~3/--brand/--ok/--warn/--danger/--radius/--shadow/--mono`；顶栏 `.app-nav`（sticky + 毛玻璃 + 品牌方块 + 当前页高亮）、页面骨架 `.page/.page-head`、面板 `.panel/.panel-head/.panel-title/.panel-sub`、指标 `.metric-*`、按钮 8 色变体、状态 `.pill`、进度条、`.table-clean/.table-wrap`、日志、`.banner`、表单、`.empty` 空态、响应式断点（860 / 480）、`prefers-reduced-motion` |
+| `_Layout.cshtml`（60 → 73 行） | 去 `site.css`、引 `console.css`；导航加 `brand-mark` 与 `ActiveNav` 高亮；新增 `@RenderSectionAsync("Head")` 让页面级脚本/样式有地方放；`<main class="page">` 统一宽度；footer 换成 `.app-footer` |
+| `index.cshtml` | 去掉 doctype/html/head/body 外壳，内联样式 187 → 34 行（只留指标网格、进度条、日志、图表盒），脚本搬进 `@section Scripts`；新增「控制」卡片（原来四个按钮裸挂在页面流里）；性能趋势图改 `.chart-box`（死高度 260px）+ `maintainAspectRatio:false`；网址表包 `.table-wrap` |
+| `ErrorStats.cshtml` | 同样去外壳，内联样式 93 → 40 行；错误类型饼图改 `.chart-box`（死高度 340px）+ `responsive:true` + `radius:'76%'`（118 项关掉 responsive 是因为容器没高度，现在父容器有死高度，可以放心让它随宽度走，窄屏不再留一大片空白）；图例窄屏(<620px)自动挪到底部；配色按错误类型固定映射（不按数组下标，后端只返回部分类型时不会串色） |
+| `Config/Index.cshtml` | 删掉外挂 `.container`（它与 `_Layout` 的 `.page` 形成双容器，宽屏时内容比顶栏宽）；标题行换 `page-head`（带「← 回监控台」）；`alert-info` 换 `banner`；`nav-tabs` 由 `console.css` 重绘成胶囊式（灰底容器 + 选中白底投影）；`tab-content` 换 `.panel` |
+| `Privacy.cshtml` | 重排成 2×2 面板 + 文档排版（`.doc-list/.doc-p`），补「← 回监控台」 |
+| 空态 | 首页「已抓取网址」与错误页「最近错误」在原位放一行占位说明，第一条数据到来/渲染时移除；「最近活动」用 `:empty::after` 出提示 |
+
+**实测（本机 5199，chromium-1148 无头截图）**
+
+| 检查项 | 结果 |
+| --- | --- |
+| 双层外壳 | 四个页面（`/`、`/Home/ErrorStats`、`/Config`、`/Home/Privacy`）修后 `<!DOCTYPE`=1、`<html`=1、`<body`=1 |
+| 静态样式 | `/css/console.css` 200，14257 B |
+| 横向溢出（iframe 定宽 390） | 首页 `scrollWidth=373 / clientWidth=373`；错误统计 373/373；配置 373/373；关于 373/373 —— 无横向溢出。错误统计里仍有 5 个元素 `right>391`，全部是 `.table-wrap` 内的 `.error-table`（6 列，容器内横向滚动，预期） |
+| 横向溢出（768） | 错误统计 751/751，无溢出 |
+| 多类型配色 | 注入 9 类（Network/Timeout/AntiBot/Http/Parse/Storage/Config/Concurrency/Other）后饼图 9 段各自成色，采样主色 `37,99,235` / `217,119,6` / `225,29,72` / `219,39,119` / `13,148,136` / `124,58,237` / `22,163,74` / `234,88,12` / `156,184,245`，与配置的 9 个色值逐一相符 |
+| 饼图真的画了 | 768 下 canvas `681×340`，`getImageData` 采样 231540 点，不透明 **94523（40.8%）**；390 下 `303×340`，不透明 **67916/103020（65.9%，图例挪到下方后饼占比更大）** |
+| 窄屏布局 | 390 下：控制按钮 2×2、指标 2 列、饼图图例两行、配置页 8 个 tab 折成 2 行、字段单列、无横向滚动 |
+| 桌面布局 | 1440 下：顶栏 1240 居中、卡片等宽对齐、性能趋势图占满卡片宽、饼图带留白 |
+
+**踩坑记录**
+
+| 坑 | 事实 | 处理 |
+| --- | --- | --- |
+| 无头截图视口 ≠ `--window-size` | 本机系统 DPI 125%：传 `--window-size=390,844` + `--force-device-scale-factor=2`，页面里读到的 `innerWidth` 是 **487**（不是 390），所以 `@media (max-width:480px)` 不命中，截图看着"溢出"其实是我量错了视口 | 用 `<iframe style="width:390px">` 定宽取证（iframe 内 media query 按 iframe 宽度算），并读 `scrollWidth/clientWidth` 判断真溢出 |
+| 长说明撑破卡片 | `.panel-head` 里 `justify-content:space-between` + 一句长说明（「开始 = 开新一轮；暂停 / 继续作用于当前这一轮」）不换行，把卡片顶宽 | `.panel-head{flex-wrap:wrap}` + `.panel-head>*{min-width:0}` |
+| 表格撑破页面 | 网址表 5 列、错误表 6 列，`th{white-space:nowrap}` 让 min-content 宽到 520/377 | 包 `.table-wrap{overflow:auto}`，表内横向滚动；错误表单元格加 `word-break:break-word` |
+| 饼图在白板与"太大"之间 | 118 项为治白板关掉了 `responsive`，代价是窄屏按位图等比缩、图例字号小到 6px | 现在父容器 `.chart-box` 有死高度，`responsive:true + maintainAspectRatio:false` 不会再反复改尺寸；实测不透明像素 40.8%~65.9%，无白板 |
+
+> **边界与未验证**：① `Config/Index.cshtml` 只做了「外壳 + 标题 + tab + 表单控件 + 提示条」的重绘，它内部 8 个 tab 里的字段密度、按钮位置没有逐个重排（1073 行，属下一批）；② 多类型配色是用页面内注入的假数据验的渲染，不是让服务真跑出 9 种错误；③ 只验了 390 / 768 / 1440 / 1920 四种宽度，平板竖屏与超宽屏（2560+）没看；④ 无头截图用的是 chromium-1148 的 `--screenshot`，不是真人浏览器交互（悬停、tab 切换动效未点）；⑤ 页面级 `<style>` 仍留在 `.cshtml` 里（已压到 34/40 行），下一步可以彻底搬进 `console.css`；⑥ `site.css` 文件仍在（已不被引用），未删。
 
 ### 7.11 条件请求：304 让"没变"不再重下载
 
