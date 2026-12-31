@@ -35,6 +35,37 @@ using Microsoft.Extensions.Logging.Abstractions;
     }
 
     /// <summary>
+    /// 一次重试决策的结论. 为什么不直接用 bool：熔断开口的 "不许重试" 必须与
+    /// "错误类型不值得重试" 区分开，前者不允许调用方再用 <c>CanAutoRecover</c> 兜底推翻.
+    /// </summary>
+    public enum RetryVerdict
+    {
+        /// <summary>
+        /// 允许重试.
+        /// </summary>
+        Allow,
+
+        /// <summary>
+        /// 不允许重试（错误类型、连续错误数、重试预算等原因）.
+        /// </summary>
+        /// <remarks>
+        /// 调用方历史上会用 <c>CanAutoRecover</c> 兜底把这里翻回 true，这是既有行为，本枚举不改它.
+        /// </remarks>
+        Deny,
+
+        /// <summary>
+        /// 因域名熔断处于开启状态而否决.
+        /// </summary>
+        /// <remarks>
+        /// 这一态**不允许**被 <c>CanAutoRecover</c> 兜底推翻：熔断的结论是 "整个域名在拒绝我们"，
+        /// 单条 URL 的 "这类错误可自动恢复" 不构成继续打它的理由。引擎层的解析失败分支
+        /// 早已按这个语义判终局（CrawlerEngine.Workers.cs 的 <c>retryable</c>），
+        /// 下载器层此前不采纳，两层对同一份结论理解不一致 —— 这就是 "熔断已开还在重试" 的根因.
+        /// </remarks>
+        DenyByCircuitOpen,
+    }
+
+    /// <summary>
     /// 智能重试策略.
     /// </summary>
     public class AdaptiveRetryStrategy : ICrawlerComponent
@@ -65,6 +96,22 @@ using Microsoft.Extensions.Logging.Abstractions;
         private bool isInitialized = false;
 
         /// <summary>
+        /// 本轮取消令牌；默认 <see cref="CancellationToken.None"/>，即历史行为（退避不可中断）.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// 退避等待（<c>Task.Delay</c>）就发生在本策略内部，而不是只在下载器里 ——
+        /// 这一点很容易漏：实测一次 "stop" 要 70 秒，其中就包含这里每轮几秒的等待。
+        /// 不在这一层接取消令牌，光改下载器那边的 Delay 仍然停不下来。
+        /// </para>
+        /// <para>
+        /// 用可写字段 + 显式注入方法，与下载器既有的 <c>runMaxRetries</c> / <c>runBackoff</c>
+        /// 是同一套"运行态覆盖"模式：不注入时行为与历史逐字一致，回滚零风险。
+        /// </para>
+        /// </remarks>
+        private CancellationToken runCancellationToken = CancellationToken.None;
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="AdaptiveRetryStrategy"/> class.
         /// 初始化 <see cref="AdaptiveRetryStrategy"/> 类的新实例.
         /// </summary>
@@ -85,6 +132,28 @@ using Microsoft.Extensions.Logging.Abstractions;
         /// <returns>如果应该重试则返回true，否则返回false.</returns>
         public async Task<bool> ShouldRetryAsync(string domain, Exception exception, int currentRetryCount)
         {
+            // 第 128 项：本方法退化成一行转发，签名与行为逐字保持原样 ——
+            // 既有那几个调用点（引擎解析失败分支、下载器两处）不用改也不会变。
+            // 只有主动改用 EvaluateRetryAsync 的地方才拿得到"否决原因"，
+            // 从而能分辨"熔断不许重试"与"这类错误不值得重试"。
+            return await this.EvaluateRetryAsync(domain, exception, currentRetryCount).ConfigureAwait(false)
+                == RetryVerdict.Allow;
+        }
+
+        /// <summary>
+        /// 异步评估是否应该重试，并给出否决原因.
+        /// </summary>
+        /// <param name="domain">请求的域名.</param>
+        /// <param name="exception">发生的异常.</param>
+        /// <param name="currentRetryCount">当前重试次数.</param>
+        /// <returns>决策结论；<see cref="RetryVerdict.DenyByCircuitOpen"/> 不允许调用方兜底推翻.</returns>
+        /// <remarks>
+        /// 与 <see cref="ShouldRetryAsync"/> 共用同一段逻辑（后者转发到本方法），
+        /// 所以两者在同一个域的上报计数、状态推进上完全一致，不会出现
+        /// "决策说熔断开了、只读查询说没开" 这种两份真相。
+        /// </remarks>
+        public async Task<RetryVerdict> EvaluateRetryAsync(string domain, Exception exception, int currentRetryCount)
+        {
             DomainRetryInfo? retryInfo;
 
             lock (this.@lock)
@@ -104,7 +173,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                         domain,
                         currentRetryCount,
                         retryInfo.ConsecutiveErrors);
-                    return false;
+                    return RetryVerdict.DenyByCircuitOpen;
                 }
 
                 // 如果是半开状态，记录测试尝试
@@ -137,7 +206,7 @@ using Microsoft.Extensions.Logging.Abstractions;
                     exception.GetType().Name,
                     retryInfo.CircuitState);
 
-                await Task.Delay(delay);
+                await Task.Delay(delay, this.runCancellationToken).ConfigureAwait(false);
             }
             else
             {
@@ -150,7 +219,49 @@ using Microsoft.Extensions.Logging.Abstractions;
                     retryInfo.CircuitState);
             }
 
-            return shouldRetry;
+            return shouldRetry ? RetryVerdict.Allow : RetryVerdict.Deny;
+        }
+
+        /// <summary>
+        /// 只读查询某域名当前是否处于熔断开启状态.
+        /// </summary>
+        /// <param name="domain">域名.</param>
+        /// <returns>处于 <see cref="CircuitState.Open"/> 时返回 true.</returns>
+        /// <remarks>
+        /// <para>
+        /// 专供 "进重试循环之前先看一眼" 使用：它**不累加 ConsecutiveErrors、不记错误、不消耗半开试探次数**，
+        /// 所以可以在每次下载开始前无条件调用，不会把熔断阈值（连续 10 次）提前撞满。
+        /// 不能用 <see cref="EvaluateRetryAsync"/> 代替 —— 那个是"上报一次失败"的语义，会改计数。
+        /// </para>
+        /// <para>
+        /// 字典里没有这个域名时直接返回 false，且**不新建条目**：只读查询不该在生产路径上造状态。
+        /// </para>
+        /// </remarks>
+        public bool IsCircuitOpen(string domain)
+        {
+            lock (this.@lock)
+            {
+                if (!this.domainRetryInfo.TryGetValue(domain, out DomainRetryInfo? retryInfo))
+                {
+                    return false;
+                }
+
+                // 走同一个 CheckCircuitState：冷却期满会在这里转成 HalfOpen，
+                // 于是 "前置检查" 与 "循环内决策" 对同一时刻给出同一个答案
+                return this.CheckCircuitState(retryInfo) == CircuitState.Open;
+            }
+        }
+
+        /// <summary>
+        /// 注入本轮取消令牌：stop 时退避等待据此立刻退出，而不是等满退避时长.
+        /// </summary>
+        /// <param name="token">本轮取消令牌；传 <see cref="CancellationToken.None"/> 表示恢复历史行为.</param>
+        /// <remarks>
+        /// 引擎每次 Start 重新注入，Stop 之后置回 None，避免上一轮的已取消令牌跨轮生效。
+        /// </remarks>
+        public void ApplyRunCancellationToken(CancellationToken token)
+        {
+            this.runCancellationToken = token;
         }
 
         /// <summary>

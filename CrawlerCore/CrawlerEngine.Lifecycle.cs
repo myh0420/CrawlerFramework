@@ -393,6 +393,16 @@ public partial class CrawlerEngine
                 int effectiveWorkerCount = Math.Max(this.minWorkerCount, workerCount);
                 this.maxWorkerCount = effectiveWorkerCount;
                 this.cancellationTokenSource = new CancellationTokenSource();
+
+                // 第 129 项：把本轮令牌交给真正会长时间阻塞的两处退避等待。
+                // 不加接口参数、走"运行态注入"，未注入时（单测 / 控制台入口）行为与升级前逐字一致。
+                // 两处都要给：退避等待一半在下载器内循环，另一半在重试策略内部，只改一处仍然停不下来。
+                if (this.downloader is IRunCancellationSink cancelSink)
+                {
+                    cancelSink.ApplyRunCancellationToken(this.cancellationTokenSource.Token);
+                }
+
+                this.retryStrategy?.ApplyRunCancellationToken(this.cancellationTokenSource.Token);
                 Volatile.Write(ref this.targetWorkerCount, effectiveWorkerCount);
                 this.logger.LogInformation(
                     "工作线程池上限：{Max}（本次要求的并发数；自适应扩容不会越过该值）",
@@ -485,6 +495,16 @@ public partial class CrawlerEngine
                         this.workerTasks.Count);
                 }
             }
+
+            // 第 129 项：本轮结束后置回 None。留着已取消的令牌会有隐患 ——
+            // 下一轮 Start 之前若还有零星下载（例如停止后手动加种子触发的即时抓取），
+            // 它们会读到"上一轮的取消信号"，把正常请求当成中断。
+            if (this.downloader is IRunCancellationSink resetSink)
+            {
+                resetSink.ApplyRunCancellationToken(CancellationToken.None);
+            }
+
+            this.retryStrategy?.ApplyRunCancellationToken(CancellationToken.None);
 
             // 统计任务必须先退出：它会在后台写存储，若拖到 ShutdownComponentsAsync 之后仍在跑，
             // 就会在已释放的连接上写数据（实测 MySQL 报 "Connection must be valid and open"）

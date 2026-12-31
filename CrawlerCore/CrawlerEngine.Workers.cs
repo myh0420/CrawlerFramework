@@ -231,6 +231,18 @@ public partial class CrawlerEngine
             // 下载失败的结果不该继续交给解析器：错误页会被当成正文入库
             if (!downloadResult.IsSuccess)
             {
+                // 第 129 项：用户按了停止导致的中断不是失败。
+                // 不记死信、不记错误、不记失败率，也不 FailAsync 重投 —— 用户主动停止不是站点的问题。
+                // 若算进错误，一按停止就会凭空多出十几条 Network，错误统计页立刻失真
+                // （这个坑在反爬"悬空条目"那批已经踩过一次）。
+                if (downloadResult.IsCanceled)
+                {
+                    this.logger.LogInformation(
+                        "本轮已按停止请求收尾，{Url} 的在途重试被中断（不计失败）",
+                        request.Url);
+                    return;
+                }
+
                 // "没跟随重定向"是确定结果：同一个 302 重试三次还是同一个 302，
                 // 浏览器兜底也不会让它变成 200。按不可重试上报，别白打三倍流量。
                 // 反爬拦截同理、而且更明显：这一支下面会立刻给整个域名上冷却，
@@ -1012,8 +1024,18 @@ public partial class CrawlerEngine
                 // 自适应重试策略仍然参与判断，但只提供"可不可以重投"这一个答案，
                 // 真正放回队列的权力留给 ProcessRequestAsync 里的 scheduler.FailAsync。
                 // 原来这里自己 RetryCount++ + AddUrlAsync，与 FailAsync 叠加会把同一 URL 排两遍。
-                var retryable = this.retryStrategy == null
-                    || await this.retryStrategy.ShouldRetryAsync(domain, ex, request.RetryCount);
+                bool retryable;
+                try
+                {
+                    retryable = this.retryStrategy == null
+                        || await this.retryStrategy.ShouldRetryAsync(domain, ex, request.RetryCount);
+                }
+                catch (OperationCanceledException)
+                {
+                    // 第 129 项：停止请求打断了策略内部的退避等待。此刻整轮正在收尾，
+                    // 按"不可重投"处理，让这条 URL 就地结束，而不是让异常把 worker 掀翻。
+                    retryable = false;
+                }
 
                 if (retryable)
                 {

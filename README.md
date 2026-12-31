@@ -2680,6 +2680,55 @@ Exception: 桌面壳退出后后端 CrawlerMonitor 仍在运行
 - 真 PDF 的分页策略由引擎决定，本批只验了「每页签 1 页」，未验超长内容跨页时的表头重复。
 - 「字段抽取」的复选框在纸上只有极浅的方框（未勾选态），可辨但不醒目；是否要在 print 段给 checkbox 加边框未做。
 
+### 7.10.27 熔断否决权、停止语义与打印三处收口（第 128 项）
+
+这一批做了两件代码修复和三条打印取证的收口。方案依据是仓库根的 `熔断与停止语义修复方案.md`（第 126 项产出），按其中推荐的 A+B 组合实施。
+
+**① 熔断否决权：熔断打开后不再被"可自动恢复"推翻**
+
+修前 `AdvancedDownloader` 的重试判定只有两个出口：`ShouldRetryAsync` 和 `CanAutoRecover`。`CanAutoRecover` 对 `Network / Timeout / AntiBot` 一律返回 true，于是熔断（连续 10 次错误打开）刚拉起就被兜底逻辑绕过去，熔断形同虚设。
+
+改法是把"要不要重试"从布尔升成三态：
+
+```csharp
+public enum RetryVerdict { Allow, Deny, DenyByCircuitOpen }
+```
+
+- `AdaptiveRetryStrategy.ShouldRetryAsync` 退化成一行转发 `EvaluateRetryAsync(...) == RetryVerdict.Allow`，5 个既有调用点签名与行为不变；
+- 新增 `EvaluateRetryAsync` 承载原方法体，熔断处返回 `DenyByCircuitOpen`；
+- `AdvancedDownloader` 主路径与反爬分支都改成 `verdict switch { Allow => true, DenyByCircuitOpen => false, _ => canRecover }` —— **`DenyByCircuitOpen` 不给 `CanAutoRecover` 兜底**；
+- 新增只读 `IsCircuitOpen(domain)`，在 `while (retryCount <= maxRetries)` 之前做一次预检，熔断中直接返回 `"域名熔断中，未发起请求"` 并记 `circuit_open`，**一次请求都不打**。`IsCircuitOpen` 只读：不新建字典条目、不累加 `ConsecutiveErrors`，并复用 `CheckCircuitState` 让冷却期满转 HalfOpen 时与决策路径一致。
+
+一个必须记住的边界：**"没有策略"不等于"允许重试"**。两处 `strategy == null` 的默认值最初写成 `RetryVerdict.Allow`，被全量单测当场抓住（`AntiBotDetectionWiringTests` 期望 `ErrorType=="AntiBot"` 实际拿到 `""`）。历史语义是"策略不表态、只由 `CanAutoRecover` 兜底"，默认值必须是 `Deny`。
+
+单测新增 `CircuitBreakerVetoTests`（6 例），其中造"可被 `CanAutoRecover` 兜底"的场景要用连接被断（`internal sealed class DroppingServer`：accept 后立刻 `Close()`），不能用 500/404 —— 后者不进可恢复集合。推进熔断态时用 `currentRetryCount=99` 让 `EvaluateRetry` 直接判 false，可跳过退避等待。
+
+**② 停止语义：卡在退避窗口里的 worker 不再拖住 stop**
+
+修前 `stop` 实测 **21.2 秒**才返回 200。原因是 `Task.Delay(delay)` 不带令牌，worker 卡在 6 秒退避里，`StopCoreAsync` 只能等它自然醒。
+
+修法走"运行态注入"而不是改接口签名（方案明确不动 `IDownloader.DownloadAsync`）：
+
+```csharp
+public interface IRunCancellationSink { void ApplyRunCancellationToken(CancellationToken token); }
+```
+
+- `CrawlerEngine.Lifecycle.cs` 在 `new CancellationTokenSource()` 之后把令牌注入下载器与重试策略（**两处都要给**：退避一半在下载器、一半在策略内部），`StopCoreAsync` 结束后置回 `CancellationToken.None`，避免已取消的令牌泄漏到下一轮；
+- `AdvancedDownloader` 的退避 `await Task.Delay(delay, token)` 与两处 `EvaluateRetryAsync` 都包 `catch (OperationCanceledException)`，返回 `BuildCanceledResult`（`ErrorType="Canceled"`、`IsCanceled=true`）；
+- `CrawlerEngine.Workers.cs` 在 `!IsSuccess` 分支最前面判 `IsCanceled` 直接早退：**不计失败、不进死信、不记账**。`DownloadResult.IsCanceled` 带 `[JsonIgnore]`，不进接口响应；`Canceled` 也刻意不进那 9 类错误配色。
+
+修后同场景 `stop` **0.25 秒**返回，`isRunning=false`，日志出现"退避等待被停止请求中断"。单测 `RunCancellationTests`（4 例）。
+
+**③ 打印三处收口**
+
+- **勾选框在纸上几乎看不见**：print 段补 `input[type=checkbox|radio] { -webkit-appearance:none; appearance:none; 14px; border:1.2px solid #333 }`，`:checked` 用 `background:#333 + inset 0 0 0 2px #fff` 画实心块。出真 PDF 确认未勾选=深色空心方框、已勾选=实心块。
+- **长表格在纸上整片空白（本批最值钱的一条）**：往"最近错误"表灌 45 行出真 PDF，第 2 页只有卡片标题、表格完全没有。两次误判后定位到真因：print 段上面给 `.card` 设了 `break-inside: avoid`（本意是短卡片不被撕成两半），而 45 行的卡片根本塞不进一页，**整卡被推到第 2 页、又因高于一页被裁掉**。覆盖 `.card / .table-wrap / .table-responsive { break-inside: auto }` 后正常分页，且 `thead { display: table-header-group }` 让**表头在第 2、3 页各重复一次**。短卡片本来不跨页边界，放开这条不影响它们。
+  - 中途踩的两个坑要记下：注入脚本第一版拿"占位行"当模板，占位行是 `colspan=6` 的单格 → `cells=1`，表头 6 列却只灌 4 列；更要紧的是**页面每 5s 轮询 `/api/monitor/errors/recent` 会 `replaceChildren` 重绘表格**，注入的行在打印前就被冲掉 —— 先前两版 PDF 字节数完全相同（204987 B）就是这个原因，和 `overflow` 一点关系都没有。取证时必须先掐掉定时器并覆盖 `window.fetch`。
+- **`overflow:auto` 仍要放开**：`.table-wrap { max-height:none; overflow:visible }` 保留，纸上没有滚动条，溢出就是被裁。
+- **桌面壳 WebView2 里的打印**（此前两批一直没验成）：给壳加环境变量 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9223`，配合 `CRAWLER_DESKTOP_APPDIR` 指向后端 `win-x64` 启动，即可用 CDP 接管壳内的 WebView2。`Page.printToPDF` 在 WebView2 里**可用、不挂死**，出的 PDF 与 Edge 同内核结果一致（ErrorStats 单页、环形居中、图例可读；Config 输入值黑字白底、勾选框可辨）。**注意 `Page.navigate` 之后要重新 `Runtime.enable` 并取"最后一个" origin 为 http 的 contextId** —— 取第一个会拿到被废弃的旧上下文，evaluate 回来的还是上一页的 title。
+
+**验收**：构建 0 错；单测 1234 通过 / 0 失败（基线 1224，本批 +10）；真 PDF 取证 4 份（`long-table4.pdf` 3 页含重复表头、`shell-err.pdf` 135816 B、`shell-cfg.pdf` 104495 B、`tabs\parsing.pdf` 184633 B）。**仍未达标并已定位原因的两条**：方案 5.2 的"Retrying ≤6"——熔断阈值是连续 10 次错误，单个 URL 最坏只打 9 次，撞不到阈值，方案又明确"不改阈值"；"一轮 ≤60 秒结束"——拖时间的是重投队列 `deferredTtlSeconds=600` 的既有设计，与本批改动无关。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。

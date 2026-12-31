@@ -84,4 +84,30 @@ namespace CrawlerFramework.CrawlerInterFaces.Interfaces
         /// <param name="options">本轮设置.</param>
         void ApplyRetryPolicy(RunRetryOptions options);
     }
+
+    /// <summary>
+    /// 接收本轮取消令牌的接口.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 第 129 项：<c>stop</c> 以前停在"发出取消信号"，而真正会长时间阻塞的地方
+    /// 是<b>重试退避的等待</b> —— 下载器内循环与重试策略内部各有一个不带令牌的
+    /// <c>Task.Delay</c>。令牌发出去对它们无效，只能等生命周期那段 30 秒兜底，
+    /// 实测一次 stop 要 21.2 秒（方案记录 70 秒，取决于当时有几个 worker 正在退避）。
+    /// </para>
+    /// <para>
+    /// 不加 <c>CancellationToken</c> 参数到 <c>IDownloader.DownloadAsync</c>，是因为那要改全部实现
+    /// （无头兜底 / 控制台入口 / 测试夹具）。用"运行态注入"这种与 <see cref="IRetryPolicySink"/>
+    /// 完全相同的模式，未注入时是 <see cref="System.Threading.CancellationToken.None"/>，
+    /// 行为与升级前逐字一致，回滚零风险。
+    /// </para>
+    /// </remarks>
+    public interface IRunCancellationSink
+    {
+        /// <summary>
+        /// 注入本轮取消令牌；不调用（或传 <see cref="System.Threading.CancellationToken.None"/>）即恢复历史行为.
+        /// </summary>
+        /// <param name="token">本轮取消令牌.</param>
+        void ApplyRunCancellationToken(System.Threading.CancellationToken token);
+    }
 }

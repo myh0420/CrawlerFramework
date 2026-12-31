@@ -1791,3 +1791,32 @@ CrawlerMonitor
   ├─ 坑：Recv-Cdp 内层超时 5s 太短，Page.printToPDF 常超时 → cts 取消后 WebSocket Aborted 不可再用，已改 120s
   ├─ 仍未验证：桌面壳 WebView2 内的打印；超长内容跨页的表头重复；未勾选 checkbox 在纸上的可辨度
   └─ 构建 0 错（148 警告）、单测 1224 通过 / 0 失败
+
+【第128项】熔断否决权 + 停止语义 + 打印三处收口
+  ① 熔断否决权（方案 A+B）
+    - CrawlerCore\Retry\AdaptiveRetryStrategy.cs：新增 RetryVerdict{Allow,Deny,DenyByCircuitOpen}；
+      ShouldRetryAsync 退化为一行转发 EvaluateRetryAsync(...)==Allow（5 处调用点行为不变）；
+      新增只读 IsCircuitOpen(domain)（不建条目、不累加连续错误、复用 CheckCircuitState）
+    - CrawlerDownloader\AdvancedDownloader.cs：循环入口熔断预检（熔断中一次请求都不打，记 circuit_open）；
+      主路径与反爬分支改 verdict switch，DenyByCircuitOpen 不给 CanAutoRecover 兜底
+    - 边界：strategy==null 的默认值必须是 Deny 不是 Allow（被单测当场抓住）
+    - 单测 CrawlerCore.Tests\Downloader\CircuitBreakerVetoTests.cs 6 例（DroppingServer 造可恢复 Network 错误）
+  ② 停止语义（运行态注入，不动 IDownloader 签名）
+    - CrawlerInterFaces\Interfaces\IRetryPolicySink.cs：新增 IRunCancellationSink
+    - CrawlerCore\CrawlerEngine.Lifecycle.cs：StartAsync 注入令牌给下载器+策略两处；StopCoreAsync 置回 None
+    - CrawlerDownloader\AdvancedDownloader.cs：退避 Task.Delay 带令牌；两处 EvaluateRetryAsync 包 OCE
+    - CrawlerEntity\Models\DownloadResult.cs：新增 [JsonIgnore] IsCanceled（Canceled 不进 9 类配色）
+    - CrawlerCore\CrawlerEngine.Workers.cs：IsCanceled 早退，不计失败/不进死信/不记账
+    - 实测 stop 21.2 秒 -> 0.25 秒；单测 RunCancellationTests 4 例
+  ③ 打印收口
+    - console.css print 段：checkbox/radio 边框 + :checked 实心块（纸上可辨）
+    - .card/.table-wrap/.table-responsive break-inside:auto（长卡片塞不进一页会被整卡裁掉，只剩标题）
+    - thead display:table-header-group（表头每页重复）、tbody tr break-inside:avoid
+    - .table-wrap max-height:none + overflow:visible（纸上没有滚动条）
+    - 取证坑：页面每 5s 轮询 replaceChildren 会冲掉注入的行，且先掐定时器+覆盖 fetch 才能打印
+  ④ 桌面壳 WebView2 打印验证
+    - WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9223 + CRAWLER_DESKTOP_APPDIR=后端 win-x64
+    - Page.printToPDF 在 WebView2 可用不挂死；Page.navigate 后必须重取「最后一个」http contextId
+  ⑤ 产物：D:\Work\_run128\{long-table4.pdf, shell-err.pdf, shell-cfg.pdf, tabs\parsing.pdf, attach.ps1, inject-rows.js}
+  ⑥ 验收：构建 0 错、单测 1234 通过 / 0 失败、真 PDF 4 份
+  ⑦ 未达标已定位：Retrying<=6（阈值 10 次 > 单 URL 最坏 9 次）、一轮<=60 秒（重投 TTL 600 秒既有设计）

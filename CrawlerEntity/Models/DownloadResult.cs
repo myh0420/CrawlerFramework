@@ -123,6 +123,23 @@ public class DownloadResult
     public bool NotModified { get; set; }
 
     /// <summary>
+    /// Gets or sets a value indicating whether 本条是「用户按了停止」导致的中断，而不是失败.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 退避等待现在可被停止请求打断（第 129 项），中断后返回的就是这个标记而不是一次失败。
+    /// 引擎据此**不记死信、不计错误、不记失败率**：用户主动停止不是站点的问题，
+    /// 若算进错误，一按停止就会凭空多出十几条 Network 错误，错误统计页立刻失真。
+    /// </para>
+    /// <para>
+    /// 刻意加 <see cref="JsonIgnoreAttribute"/>：这是内部信号，不该进导出、重放与 /statistics 的响应体，
+    /// 否则每个调用方都要重新理解一个"既不是成功也不是失败"的新字段。
+    /// </para>
+    /// </remarks>
+    [JsonIgnore]
+    public bool IsCanceled { get; set; }
+
+    /// <summary>
     /// Gets or sets 内容质量：ShellOnly 表示命中了 JS 渲染判定却没拿到渲染结果，
     /// 落库内容只是空壳，统计上必须单独计一笔，不能当成功内容掩盖掉。
     /// </summary>

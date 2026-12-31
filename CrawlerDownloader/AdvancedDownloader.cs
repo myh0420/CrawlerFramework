@@ -36,7 +36,7 @@ namespace CrawlerFramework.CrawlerDownloader
     /// <summary>
     /// 高级下载器，用于异步下载URL内容.
     /// </summary>
-    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IDownloadPolicySink, IRetryPolicySink, IRedirectPolicySink, IAntiBotDetectionSink
+    public class AdvancedDownloader : IDownloader, IPlugin, IRobotsPolicySink, IRequestTimeoutSink, IFollowRedirectSink, IProxyConfigSink, IDownloadPolicySink, IRetryPolicySink, IRedirectPolicySink, IAntiBotDetectionSink, IRunCancellationSink
     {
         /// <summary>
         /// 初始化AdvancedDownloader类的新实例.
@@ -398,6 +398,21 @@ namespace CrawlerFramework.CrawlerDownloader
         private IReadOnlyList<string>? runRetryableStatusCodes;
 
         /// <summary>
+        /// 本轮取消令牌；默认 <see cref="CancellationToken.None"/>，即历史行为（退避不可中断）.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// 第 129 项：重试退避的 <c>Task.Delay</c> 以前不带令牌，<c>stop</c> 发出的取消对它无效，
+        /// 只能等生命周期里那个 30 秒兜底 —— 实测一次 stop 要 21.2 秒才返回 200。
+        /// </para>
+        /// <para>
+        /// 与 <c>runMaxRetries</c> / <c>runBackoff</c> 同一套"运行态覆盖"模式：引擎每轮 Start 注入，
+        /// Stop 之后置回 None；未注入时行为与升级前逐字一致。
+        /// </para>
+        /// </remarks>
+        private CancellationToken runCancellationToken = CancellationToken.None;
+
+        /// <summary>
         /// Gets 本轮已落地的重试次数（仅测试读取；null 表示沿用配置）.
         /// </summary>
         internal int? RunMaxRetriesForTest => this.runMaxRetries;
@@ -653,6 +668,20 @@ namespace CrawlerFramework.CrawlerDownloader
                     codes.Count == 0 ? "空" : string.Join('/', codes));
             }
         }
+
+        /// <summary>
+        /// 注入本轮取消令牌：<c>stop</c> 时退避等待据此立刻退出.
+        /// </summary>
+        /// <param name="token">本轮取消令牌；传 <see cref="CancellationToken.None"/> 表示恢复历史行为.</param>
+        public void ApplyRunCancellationToken(CancellationToken token)
+        {
+            this.runCancellationToken = token;
+        }
+
+        /// <summary>
+        /// 本轮取消令牌（仅测试读取）.
+        /// </summary>
+        internal CancellationToken RunCancellationTokenForTest => this.runCancellationToken;
 
         /// <summary>
         /// 退避参数的逐字段回落：请求体 → DI 那份 config → null（沿用历史实现）.
@@ -1386,6 +1415,41 @@ namespace CrawlerFramework.CrawlerDownloader
 
             // 请求体的 retryPolicy.maxRetries 优先；没表态才回落到 DI 那份配置（再没有就是 3 次）
             var maxRetries = this.runMaxRetries ?? this.config.RetryPolicy.MaxRetries ?? 3;
+
+            // 第 128 项（快速路径）：进循环前先看一眼这个域名的熔断态。
+            // 循环**过程中**才打开的熔断由下面那处三态判断覆盖，这里只省掉
+            // "已经开了还要先真打一次请求、再判失败" 的那一次流量。
+            // IsCircuitOpen 是只读的，不累加连续错误计数，所以可以无条件先查一次。
+            if (this.retryStrategy != null)
+            {
+                string? entryHost = null;
+                try
+                {
+                    entryHost = new Uri(request.Url).Host;
+                }
+                catch (UriFormatException)
+                {
+                    // 地址畸形交给后面的正常路径去失败，这里不抢先下结论
+                }
+
+                if (!string.IsNullOrEmpty(entryHost) && this.retryStrategy.IsCircuitOpen(entryHost))
+                {
+                    this.logger.LogWarning(
+                        "域名 {Host} 熔断中，未发起请求就直接放弃 {Url}（第 128 项：熔断结论不允许被兜底推翻）",
+                        entryHost,
+                        request.Url);
+                    this.metrics?.RecordUrlFailed(entryHost, "circuit_open");
+                    return new DownloadResult
+                    {
+                        Url = request.Url,
+                        IsSuccess = false,
+                        ErrorMessage = "域名熔断中，未发起请求",
+                        ErrorType = ErrorClassifier.Network,
+                        RequestId = request.RequestId,
+                    };
+                }
+            }
+
             while (retryCount <= maxRetries)
             {
                 try
@@ -1425,10 +1489,35 @@ namespace CrawlerFramework.CrawlerDownloader
                                 var antiBotException = new AntiBotException(request.Url, true, antiBotResult.BlockReason);
                                 bool canRecover = this.errorHandlingService?.CanAutoRecover(antiBotException) ?? false;
 
-                                if ((this.retryStrategy != null && await this.retryStrategy.ShouldRetryAsync(
-                                    new Uri(request.Url).Host,
-                                    antiBotException,
-                                    retryCount)) || canRecover)
+                                // 第 128 项：这里原来是 (ShouldRetryAsync(...) || canRecover)，
+                                // "||" 的右侧同样能推翻熔断 —— 与下面主路径的 else-if 同一个病，
+                                // 只是藏在反爬分支里。改成三态后熔断开口不再被 canRecover 兜回去。
+                                // 没有策略实例时给 Deny 而不是 Allow：历史语义是"策略不表态，
+                                // 只由 CanAutoRecover 兜底决定"，落到下面的 _ 分支正好还原它。
+                                // 给 Allow 等于凭空多出一条"没策略就重试"的路径（实测被单测抓住：
+                                // 反爬开关用例里反爬拦截变成重试到预算耗尽、ErrorType 反而丢了）。
+                                RetryVerdict antiBotVerdict;
+                                try
+                                {
+                                    antiBotVerdict = this.retryStrategy != null
+                                        ? await this.retryStrategy.EvaluateRetryAsync(
+                                            new Uri(request.Url).Host,
+                                            antiBotException,
+                                            retryCount)
+                                        : RetryVerdict.Deny;
+                                }
+                                catch (OperationCanceledException)
+                                {
+                                    return this.BuildCanceledResult(request, antiBotException, retryCount);
+                                }
+                                bool antiBotRetry = antiBotVerdict switch
+                                {
+                                    RetryVerdict.Allow => true,
+                                    RetryVerdict.DenyByCircuitOpen => false,
+                                    _ => canRecover,
+                                };
+
+                                if (antiBotRetry)
                                 {
                                     // 反爬错误，自动切换代理
                                     if (this.useProxies && this.proxyManager != null)
@@ -1623,16 +1712,44 @@ namespace CrawlerFramework.CrawlerDownloader
 
                 bool shouldRetry = false;
 
-                if (!string.IsNullOrEmpty(host) && this.retryStrategy != null && await this.retryStrategy.ShouldRetryAsync(host, lastException, retryCount))
+                // 第 128 项：熔断的否决权不能被 CanAutoRecover 推翻。
+                // 原写法是「策略说 false 之后再看 CanAutoRecover」，而熔断开口时策略返回 false、
+                // CanAutoRecover 对 Network/Timeout/AntiBot 一律返回 true，于是日志里
+                // "Circuit breaker is open ... skipping retry" 后面紧跟一句
+                // "Retrying ... after 8000ms" —— 否决权在原地被兜底翻回去了。
+                // 实测那一轮：55 次 Retrying / 17 次熔断跳过 / 0 条进死信 / 128 秒不结束。
+                // 没有策略实例时给 Deny 而不是 Allow：历史语义是"策略不表态、只由 CanAutoRecover 兜底"，
+                // 落到下面的 _ 分支正好还原它。给 Allow 会让"没注入策略"的部署凭空多出重试。
+                RetryVerdict verdict;
+                try
                 {
-                    shouldRetry = true;
+                    verdict = !string.IsNullOrEmpty(host) && this.retryStrategy != null
+                        ? await this.retryStrategy.EvaluateRetryAsync(
+                            host,
+                            lastException ?? new Exception("下载失败但未记录到异常详情"),
+                            retryCount)
+                        : RetryVerdict.Deny;
+                }
+                catch (OperationCanceledException)
+                {
+                    // 第 129 项：策略内部的退避等待同样接了本轮令牌，取消会从这里冒上来
+                    return this.BuildCanceledResult(request, lastException, retryCount);
                 }
 
-                // 如果重试策略不建议重试，但错误处理服务认为可以自动恢复，则仍然重试
-                else if (this.errorHandlingService != null && this.errorHandlingService.CanAutoRecover(lastException))
+                shouldRetry = verdict switch
                 {
-                    shouldRetry = true;
-                }
+                    RetryVerdict.Allow => true,
+
+                    // 熔断开口＝整个域名在拒绝我们，单条 URL 的"这类错误可自动恢复"不构成继续打它的理由。
+                    // 与引擎层解析失败分支同一语义（CrawlerEngine.Workers.cs 的 retryable 由策略参与决定），
+                    // 两层对同一份结论必须理解一致。
+                    RetryVerdict.DenyByCircuitOpen => false,
+
+                    // Deny：保留历史行为，错误处理服务认为可恢复就仍然重试
+                    _ => lastException != null
+                        && this.errorHandlingService != null
+                        && this.errorHandlingService.CanAutoRecover(lastException),
+                };
 
                 if (shouldRetry)
                 {
@@ -1677,8 +1794,17 @@ namespace CrawlerFramework.CrawlerDownloader
 
                     this.logger.LogInformation("Retrying {Url} (attempt {Attempt}) after {Delay}ms delay", request.Url, retryCount + 1, delay.TotalMilliseconds);
 
-                    // 等待推荐的延迟时间
-                    await Task.Delay(delay);
+                    // 等待推荐的延迟时间。
+                    // 第 129 项：令牌必须带进来 —— 这一句以前是 stop 唯一打不断的地方，
+                    // 取消信号发出去以后只能等生命周期那段 30 秒兜底（实测 21.2 秒）。
+                    try
+                    {
+                        await Task.Delay(delay, this.runCancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return this.BuildCanceledResult(request, lastException, retryCount);
+                    }
                 }
                 else
                 {
@@ -1756,6 +1882,42 @@ namespace CrawlerFramework.CrawlerDownloader
             }
 
             return failure;
+        }
+
+        /// <summary>
+        /// 构造「按停止请求中断」的结果.
+        /// </summary>
+        /// <param name="request">被中断的请求.</param>
+        /// <param name="lastException">中断前最后一次异常（可空）.</param>
+        /// <param name="retryCount">当前重试轮次.</param>
+        /// <returns>带 <see cref="DownloadResult.IsCanceled"/> 的失败结果.</returns>
+        /// <remarks>
+        /// <para>
+        /// 单独一个方法而不是就地 new：三条中断路径（下载器退避、主判定里的策略退避、反爬分支里的策略退避）
+        /// 必须给出逐字相同的结论，否则引擎的"取消不计错"只覆盖一半。
+        /// </para>
+        /// <para>
+        /// <c>ErrorType = "Canceled"</c> 不进错误统计的 9 类：引擎看到 <see cref="DownloadResult.IsCanceled"/>
+        /// 就直接跳过死信记账，这个 ErrorType 只用于日志与 trace 上认得出是谁。
+        /// </para>
+        /// </remarks>
+        private DownloadResult BuildCanceledResult(CrawlRequest request, Exception? lastException, int retryCount)
+        {
+            this.logger.LogInformation(
+                "退避等待被停止请求中断，{Url} 本轮不再重试（attempt {Attempt}）",
+                request.Url,
+                retryCount + 1);
+
+            return new DownloadResult
+            {
+                Url = request.Url,
+                IsSuccess = false,
+                StatusCode = lastException is DownloadException { StatusCode: int canceledStatus } ? canceledStatus : 0,
+                ErrorMessage = "已按停止请求中断重试",
+                ErrorType = "Canceled",
+                RequestId = request.RequestId,
+                IsCanceled = true,
+            };
         }
 
         /// <summary>

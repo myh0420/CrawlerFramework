@@ -2371,6 +2371,61 @@ html.skin-fade *:not(script):not(style):not(link) {
         display: none !important;
     }
 
+    /* 第 128 项：未勾选的复选框在纸上只有一条极浅的 UA 边框，可辨但不醒目，
+       黑白打印或低 dpi 下几乎看不见「这里有个框」。打印时统一画成实边方框，
+       勾选态画成实心块 —— 纸上不需要交互感，只需要"能不能看清选没选"。 */
+    input[type="checkbox"],
+    input[type="radio"] {
+        -webkit-appearance: none !important;
+        appearance: none !important;
+        width: 14px !important;
+        height: 14px !important;
+        border: 1.2px solid #333 !important;
+        border-radius: 2px !important;
+        background: #fff !important;
+        display: inline-block !important;
+        vertical-align: -2px !important;
+        margin-right: 6px !important;
+    }
+
+    input[type="checkbox"]:checked,
+    input[type="radio"]:checked {
+        background: #333 !important;
+        box-shadow: inset 0 0 0 2px #fff !important;
+    }
+
+    /* 第 128 项：.table-wrap 是滚动容器（overflow:auto），纸上是没有滚动条这回事的 ——
+       实测灌 45 行「最近错误」进真 PDF：第 2 页只有卡片标题，表格整片空白。
+       不是"表头没重复"，是内容根本没印出来。放开高度与裁剪，并让表头在每页重复。 */
+    .table-wrap,
+    .table-responsive {
+        max-height: none !important;
+        overflow: visible !important;
+        border-radius: 0 !important;
+    }
+
+    /* 第 128 项：print 段上面给 .card 设了 break-inside: avoid —— 短卡片靠它不被撕成两半，
+       但长卡片（实测灌 45 行的「最近错误」）根本塞不进一页，于是整卡被推到第 2 页、
+       又因高于一页被裁掉，纸上只剩卡片标题、表格整片空白。
+       长卡片必须允许跨页；短卡片本来就不跨页边界，放开这条不影响它们。 */
+    .card,
+    .table-wrap,
+    .table-responsive {
+        break-inside: auto !important;
+    }
+
+    table {
+        break-inside: auto !important;
+    }
+
+    thead {
+        display: table-header-group !important;
+    }
+
+    tbody tr {
+        break-inside: avoid !important;
+    }
+
     a {
         text-decoration: underline;
     }
