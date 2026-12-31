@@ -1917,3 +1917,34 @@ CrawlerMonitor
   ④ 下一批候选：启动期能力自检改后台惰性执行；或页面先导航、由自身轮询补数据
   ⑤ 未验证：Debug 样本受扫描干扰（头两轮仍在原始数据里）；WM_COMMAND 等价于点按钮但没走真实鼠标坐标；
      托盘双击恢复窗口未验
+
+【第134项】启动期能力自检后台化（端口不再等同步 I/O）
+  痛点：Program.cs 在 app.RunAsync() 之前同步跑 CapabilityProbe.Probe(forceRefresh:true)
+    - Probe 把 存储/LLM/动态渲染/插件 四项全放在同一把 lock(gate) 里同步跑
+    - 存储项要真写一次探针文件、动态渲染项要扫一遍 Playwright 浏览器目录
+    - => 端口干等着不监听，壳在 5180 上等一个还没起来的 /health
+  改法
+    - Program.cs：BeginWarmUp() 先立旗 -> Task.Run 后台跑 Probe(forceRefresh:true)
+      - 四条明细 + 一行汇总日志跟着搬进后台任务；整体 try/catch，失败只记 warning 不带走进程
+    - CapabilityProbe：新增 volatile bool pending + BeginWarmUp()
+      - Probe(forceRefresh:false) 在 pending 为真时不进锁，直接返回 CapabilityReport.Probing
+      - 计算段 try/finally 撤旗（抛异常也撤，否则 /health 永久停在占位）
+    - 占位报告必须是 healthy：壳 IsBackendHealthyAsync 只认 status=healthy
+      - 占位若报 degraded，壳白等满 120 秒超时；也没走"新增 probing 状态"这条路（壳同样不认）
+  两个关键细节
+    - 旗必须先立再放任务：否则探活抢在后台进锁之前，就地算一遍，白改
+    - pending 必须能在锁外读：只放锁里判断，探活仍会排在那把锁后面等整轮算完（等于没省）
+  A/B 取证（临时注入 CRAWLER_PROBE_SLEEP_MS 控制的 Thread.Sleep 1500ms，取证完即删）
+    - A 后台版：首次 200 = 2757/2755ms，那一刻 capabilities 只有 1 项「能力自检」= 占位
+    - B 同步版：首次 200 = 4175/5186/6405ms，那一刻四项已齐全 = 算完才监听
+    - 结论：注入的 1500ms 在 A 被完全吸收、在 B 被原样加到监听上
+  真实收益：量不出来（据实）
+    - 去掉注入后首次 200 时四项已齐全（3344/2806/3331ms）=> 真实自检只有几十毫秒量级
+    - 最终形态四轮：4.42 / 3.55 / 3.83s（首轮 10.28s 是新 exe 首跑离群），与 133 批 3.57~3.86s 同区间
+    - 价值不在"再快零点几秒"，而在：端口监听不再被同步 I/O 挡；/health 探活不再等锁
+  未验证（据实）
+    - 收益无可测数字（因自检太快），也没量化"自检实际多少毫秒"（日志无时间戳，切不开）
+    - 注入只做 1500ms 一档，没做 300/5000ms 多档曲线
+    - 占位期间的短暂 healthy 误报窗口没做故障注入验证
+    - 能力真 degraded 时壳只认 healthy 是既有行为，本批没改也没验
+    - 只测 Release 安装形态，Debug 未重测

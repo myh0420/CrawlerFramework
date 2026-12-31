@@ -131,20 +131,39 @@ internal class Program
         var app = builder.Build();
 
         // 启动体检：缺组件只报警不拦启动，但要把“装什么”说清楚，别让能力静默降级。
-        var capabilityReport = app.Services.GetRequiredService<CapabilityProbe>().Probe(forceRefresh: true);
+        // 这一轮探测挪到后台：它会写探针文件、扫 Playwright 浏览器目录，整轮算完要 0.5~1 秒，
+        // 而它原本是挡在 app.RunAsync() 前面的——端口干等着不监听，桌面壳就白等这一段。
+        // 探测期间 /health 给占位报告（CapabilityReport.Probing，status 仍是 healthy），
+        // 算完后自动换成真实结果；算不完或抛异常也不会让探活卡住或永久占位。
+        var capabilityProbe = app.Services.GetRequiredService<CapabilityProbe>();
         var capabilityLogger = app.Services.GetRequiredService<ILogger<Program>>();
-        foreach (var check in capabilityReport.Checks)
-        {
-            var level = check.Status == CapabilityStatus.Ok ? LogLevel.Information : LogLevel.Warning;
-            capabilityLogger.Log(
-                level,
-                "能力自检 - {Name}: {Status} | {Detail}",
-                check.Name,
-                check.Status,
-                check.Detail);
-        }
 
-        capabilityLogger.LogInformation("能力自检完成，整体状态: {Status}", capabilityReport.Status);
+        // 先立旗再放任务：否则探活可能抢在后台任务进锁之前，就地算一遍，白改
+        capabilityProbe.BeginWarmUp();
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var report = capabilityProbe.Probe(forceRefresh: true);
+                foreach (var check in report.Checks)
+                {
+                    var level = check.Status == CapabilityStatus.Ok ? LogLevel.Information : LogLevel.Warning;
+                    capabilityLogger.Log(
+                        level,
+                        "能力自检 - {Name}: {Status} | {Detail}",
+                        check.Name,
+                        check.Status,
+                        check.Detail);
+                }
+
+                capabilityLogger.LogInformation("能力自检完成，整体状态: {Status}", report.Status);
+            }
+            catch (Exception ex)
+            {
+                // 体检自己是只读探测，失败不该把进程带走，但必须留下痕迹
+                capabilityLogger.LogWarning(ex, "后台能力自检失败（不影响服务运行）");
+            }
+        });
 
         if (dataProtectionKeys.FallbackReason is null)
         {

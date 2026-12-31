@@ -60,6 +60,18 @@ public sealed record CapabilityReport(IReadOnlyList<CapabilityCheck> Checks)
     /// Gets 总体状态：有降级/缺失即 <c>degraded</c>。
     /// </summary>
     public string Status => this.HasIssues ? "degraded" : "healthy";
+
+    /// <summary>
+    /// Gets 首次体检还在后台跑时用的占位报告。
+    /// </summary>
+    /// <remarks>
+    /// 它必须是 <c>healthy</c>：服务本身能收请求、能抓，只是"要不要报警"这件事还没算完。
+    /// 这里若报 degraded，桌面壳（只认 <c>status=healthy</c>）会白等满 120 秒超时。
+    /// </remarks>
+    public static CapabilityReport Probing { get; } = new(
+    [
+        new CapabilityCheck("能力自检", CapabilityStatus.Ok, "后台探测中，完成后自动更新"),
+    ]);
 }
 
 /// <summary>
@@ -93,6 +105,16 @@ public sealed class CapabilityProbe
     private DateTime cachedAtUtc;
 
     /// <summary>
+    /// 是否有一次体检正在跑（含后台预热）。
+    /// </summary>
+    /// <remarks>
+    /// 用 <c>volatile</c> 是为了让它在锁外就能读：<c>/health</c> 必须能在"后台还在算"的时候
+    /// 立刻拿到占位报告返回，而不是排在那把锁后面等整轮体检算完——那样等于把启动时那 1 秒
+    /// 原封不动搬到了第一次探活上。
+    /// </remarks>
+    private volatile bool pending;
+
+    /// <summary>
     /// 初始化 <see cref="CapabilityProbe"/> 类的新实例。
     /// </summary>
     /// <param name="configuration">配置。</param>
@@ -100,6 +122,16 @@ public sealed class CapabilityProbe
     {
         this.configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
     }
+
+    /// <summary>
+    /// 声明"马上要开始一次后台体检"。
+    /// </summary>
+    /// <remarks>
+    /// 在 <c>RunAsync</c> 之前调用：把 <see cref="pending"/> 先立起来，这样启动过程中任何一个
+    /// <c>/health</c> 都会立刻拿到 <see cref="CapabilityReport.Probing"/> 而不是等锁。
+    /// 不先立旗的话有一个窄窗口——探活可能抢在后台任务进锁之前进来，就地算一遍，白改。
+    /// </remarks>
+    public void BeginWarmUp() => this.pending = true;
 
     /// <summary>
     /// 执行一次体检。
@@ -112,6 +144,12 @@ public sealed class CapabilityProbe
     /// </remarks>
     public CapabilityReport Probe(bool forceRefresh = false)
     {
+        // 后台首次体检还没结束时直接给占位，不进锁：进了锁就得等它算完
+        if (!forceRefresh && this.pending)
+        {
+            return CapabilityReport.Probing;
+        }
+
         lock (this.gate)
         {
             if (!forceRefresh && this.cached != null && DateTime.UtcNow - this.cachedAtUtc < TimeSpan.FromSeconds(30))
@@ -119,13 +157,22 @@ public sealed class CapabilityProbe
                 return this.cached;
             }
 
-            var report = new CapabilityReport(
-            [
-                this.ProbeStorage(),
-                this.ProbeLlm(),
-                this.ProbeHeadless(),
-                this.ProbePlugins(),
-            ]);
+            CapabilityReport report;
+            try
+            {
+                report = new CapabilityReport(
+                [
+                    this.ProbeStorage(),
+                    this.ProbeLlm(),
+                    this.ProbeHeadless(),
+                    this.ProbePlugins(),
+                ]);
+            }
+            finally
+            {
+                // 算完了才撤旗；中途抛了也要撤，否则 /health 会一直给占位报告
+                this.pending = false;
+            }
 
             this.cached = report;
             this.cachedAtUtc = DateTime.UtcNow;
