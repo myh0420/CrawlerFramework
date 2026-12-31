@@ -2007,3 +2007,43 @@ CrawlerMonitor
     - 真机只演了"端口被占"，TimeoutException 与"进程提前退出"只有单测
     - 静默丢包的量测依赖本机网络栈，换机器可能变 RST（所以用例只钉"不发 HTTP"）
     - "配置里显式写 5180 以外端口"这条路径仍是第 131 项的近似验证
+【第137项】打 v1.4.1：真实数据下把两个口径验实
+  先纠正一处记错
+    - 上一轮我说"下一批把两个口径理顺"，其实第 123/124 项就已改完
+    - #totalUrls 只由 statistics.totalUrls 写（index.cshtml:552）
+    - #processedCount 只由本轮已处理写（648、708 行）
+    - /api/Monitor/statistics 早已默认瘦投影
+    - 思维导图里"两个口径没改"的记录停在更早批次，照它说话说错了
+    - 本批不是改代码，是补真实数据下的取证（空数据态两数都是 0，抢写看不出）
+  造真数据
+    - /api/config 种子指本机 /Home/Index、/Config、/ErrorStats，allowedDomains=127.0.0.1、maxPages=40、depth=2
+    - 反爬检测临时关掉（抓 loopback 会被启发式判反爬）；跑两轮落库 7 条，5 条是真 HTML（40~64 KB）
+  取证一：两数并存且互不覆盖（CDP 读元素文本）
+    - 上轮结束：totalUrls=7、processedCount=5、errorCount=1
+    - 第二轮抓取中：totalUrls=7、processedCount=10、errorCount=2  ← 两数并存
+    - 第二轮结束：totalUrls=7、processedCount=10、errorCount=2
+    - 结论：若还共用同一元素，后写必覆盖前写，屏幕上只可能剩一个
+    - 真实关系：totalUrls=落库成功数；processedCount=本轮调度器尝试处理次数（含重试/去重）
+  取证二：瘦投影省多少（5 条本机页面，正文合计 219 KB）
+    - 默认 GET /api/Monitor/statistics：2851 B（content: null）
+    - includeContent=true：162452 B（带全文）→ 差 57 倍
+    - 123 项当时是估"满 10 条 185 KB"，这次是实测
+  取证三：四套皮肤真实数据态
+    - home-cyan/comic/paper/ember-done.png 各一张 + home-cyan-running.png（趋势图有上升段）
+    - 之前四套只在空数据态看过
+  顺带暴露的观感问题（本批没改）
+    1. totalUrls 落后 processedCount 时反直觉（"已抓取总数 7"旁写"本轮已处理 10"）
+    2. 抓取结束后按钮仍可点"停止抓取"，状态已显示"空闲"
+    3. 进度条在"空闲"时可能 100% 满色，看不出是完成还是卡住
+    4. "最近活动"后开页面永远是"暂无活动"（日志无回溯来源，只有 SignalR 实时行）
+    5. 暗色 cyan 皮肤下表格正文偏暗
+    6. 趋势图两条线共用一根 Y 轴（内存 6~23MB 与已抓页数 5~7，后者被压成贴底直线）
+  发版
+    - 版本号策略不变：仓库无版本号文件，iss 用 /DMyAppVersion= 从 tag 传入
+    - 只改两处面向用户的话：release.yml 加"1.4.1 新增"段、使用说明.txt 加第 9 节
+    - 本机无 Inno Setup（装它要进 C 盘），安装包只能由 CI 打：tag → publish → ISCC → 校验和 → 真装冒烟 → release
+  未验证（据实）
+    - 安装包没在本机装过（CI 冒烟保证）；本机实测跑在 _run131\pub_nosf（同发布产物但非安装器装出）
+    - 2851/162452 是本机 5 条页面的数字，换分布会变，比值不是常数
+    - 观感问题 1~6 来自看图与读 DOM，没做像素级/对比度测量
+    - 四套皮肤只拍首页，ErrorStats / Config 真实数据态未拍
