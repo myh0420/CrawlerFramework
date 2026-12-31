@@ -1647,4 +1647,25 @@ CrawlerMonitor
 16. 踩坑2：.panel-head 的 space-between + 长说明不换行，把卡片顶宽 → .panel-head{flex-wrap:wrap} + .panel-head>*{min-width:0}。
 17. 踩坑3：网址表 5 列、错误表 6 列，th{white-space:nowrap} 让 min-content 到 520/377 → 包 .table-wrap{overflow:auto} 表内横向滚动，错误表单元格 word-break:break-word。
 18. 踩坑4：第118项为治白板关掉了 responsive，代价是窄屏按位图等比缩、图例字号 6px → 现在父容器 .chart-box 有死高度，responsive:true + maintainAspectRatio:false 不会反复改尺寸，实测不透明像素 40.8%~65.9%，无白板。
-19. 边界：Config 页只做外壳/标题/tab/表单控件/提示条重绘，8 个 tab 内部字段密度与按钮位置没逐个重排（1073 行，下一批）；多类型配色是注入假数据验渲染，不是让服务真跑出 9 种错误；只验 390/768/1440/1920，平板竖屏与 2560+ 没看；无头 --screenshot 而非真人交互（悬停、tab 切换动效没点）；页面级 <style> 仍留 34/40 行在 cshtml 里；site.css 文件还在（已不被引用）未删。
+19. 边界：Config 页只做外壳/标题/tab/表单控件/提示条重绘，8 个 tab 内部字段密度与按钮位置没逐个重排（1073 行，下一批）；多类型配色是注入假数据验渲染，不是让服务真跑出 9 种错误；只验 390/768/1440/1920，平板竖屏与 2560+ 没看；无头 --screenshot 而非真人交互（悬停、tab 切换动效没点）；页面级 <style> 仍留 34/40 行在 cshtml 里；site.css 文件还在（已不被引用）未删。【第120项】换成「暗色霓虹控制台」，并把首页从六张等宽卡片重构成三段
+1. 起因：用户看完第119项交付的 final2-config-1440.png 后说「感觉页面还是很 AI 味，我希望能够酷炫的那种风格，让人一看就能赏心悦目」——技术路线（统一设计系统）没问题，被否的是观感。
+2. 「AI 味」的两个结构原因：① 底色体系是通用 SaaS 后台（浅灰底 + 纯白卡 + 蓝色主色 + 12.5px 灰辅助字），是所有后台模板的默认答案；② 首页是六张等宽卡片的纵向流（控制/当前状态/抓取进度/性能趋势/最近活动/已抓取网址，尺寸间距全一样，一列到底，没有主次）。第二条比第一条更致命，换色救不了排列方式。
+3. console.css 整份重写为暗色：底色 #070b10 + 48px 极细网格（rgba(255,255,255,.022)）+ 顶部两团很淡的青光斑；卡面三层叠加（左上角青色径向 .085 + 白 5.5%→1.5% 渐变 + 实底 #0b1119）+ inset 0 1px 0 玻璃顶沿；唯一主光 #22d3ee→#38bdf8，--glow rgba(34,211,238,.45)；文字 #e9eef7/#9aa8bb/#64748b。
+4. 标题锚点：卡片标题前 3px 青色发光竖条（渐变 #67e8f9→#0ea5e9 + box-shadow 0 0 10px .65），全站统一；h1 与指标数字用 linear-gradient(180deg,#fff,#9fd7e4) + background-clip:text 做渐变字。
+5. 顶栏 rgba(7,11,16,.78) + saturate(160%) blur(14px)，底部一道 1px 青色扫光（nav-scan 7s 循环）。
+6. 按钮：主操作（开始抓取/保存配置）是全站唯一实心发光按钮（135deg #22d3ee→#0ea5e9 + 深色字 + 外发光）；暂停/继续/停止改半透明底 + 同色描边。
+7. 发光纪律：只有四类元素允许发光——运行中状态点（status-breathe 呼吸）、进度条、图表曲线、主操作按钮；其余一律压灰。这是"酷但不乱"的关键约束。
+8. 首页布局重构（六卡→三段）：Hero 一张卡（左：状态点 + 34px 渐变状态字 + 说明；右：四个控制按钮右对齐；下方整宽进度条 + 已处理/队列中/错误→；再下方 3 个指标微卡，border-top 分隔），把原「控制」「当前状态」「抓取进度」三卡合一；性能趋势占满整宽；下半 .grid-2 双列（左最近活动、右已抓取网址，表从 5 列压到 4 列去掉"时间"列，半宽才不挤）。
+9. 图表空态：采样点 < 2 时给 .chart-box 加 is-empty，叠径向青光遮罩 + 中心说明 + 一条 5.5s 循环扫描线（top 0→99% 动画，不写死像素），像设备待机而不是死黑一块；canvas 同时降到 opacity .32。
+10. 修掉真实缺陷①：「最近活动」空态文案一直不显示——容器里有换行缩进 + HTML 注释，CSS :empty 忽略注释但不忽略空白文本节点 → 把 <div> 写成空标签后 :empty::after 才生效。
+11. 修掉真实缺陷②：性能趋势无数据时只画 0~1.0 的刻度线像坏了 → 用 is-empty 遮罩写清"等待抓取数据"。
+12. 修掉真实缺陷③：配置页同一行两个字段的标签永远对不齐——Bootstrap .row/.col-md-6 靠 flex+gutter，每列是独立流，左列 form-text 高一点就把右列推下去 → console.css 把 .config-panel .row 改 display:grid + repeat(2,minmax(0,1fr))，一行两列共享行高；[class*="12"] 跨两列；form-check 重排成 16px flex 小方框。
+13. 错误统计页：pie→doughnut，cutout 68%、radius 62%（原 76% 整块纯青饼在暗底刺眼）；写 centerText 插件在 chartArea 中心画「错误总计 + 数字」（用 chartArea 而非容器中心，legend 占位后仍准）；borderColor #0b1119 + borderWidth 2（多类有分隔缝，单类 100% 也不是一整块）；图例一律 bottom + center + usePointStyle（原来宽屏放右侧被推到 canvas 最右、离环很远）；9 类换暗底友好色 #22d3ee/#34d399/#fb7185/#fbbf24/#a78bfa/#4ade80/#fb923c/#f472b6/#64748b，.error-type-* 标签同色、字改 #04161d。
+14. 指标密度：ErrorStats 的 stats-grid 从 minmax(150px) 改 minmax(100px)——1160px 内容宽下 10 个指标正好一行（150px 时只放得下 9 个，"错误率"孤零零掉第二行）；字号 24px + nowrap 防百分比换行。
+15. 实测：build 0 错；单测 1224 通过（首次 CookieSessionTests.SetCookie_ThenSave_ThenNewInstanceLoadsIt 偶发失败一次，重跑即过，与本轮前端改动无关）；四页 1440 截图全部正常；iframe 定宽 390 下首页 scrollWidth=390/clientWidth=390，探针 over=6 全是 .table-wrap 内的 .url-table 及其 tr/th/tbody（min-width 520，容器内预期滚动）。
+16. 踩坑1（竖条压字→跑位）：第一版用 display:inline-block + flex:none，竖条直接叠在"控""抓""性"上；改 absolute 后又跑到卡片左边缘——因为 ::before 的定位基准是最近的 positioned 祖先，而 h2 自己没设 position:relative。修法：h2/.panel-title/h1 全部 position:relative + padding-left，伪元素 left:0;top:50%;translateY(-50%)。
+17. 踩坑2（--window-size 又骗人）：传 --window-size=390 拍的图看着右侧全被裁，实际本机 DPI 125% 让 CSS 视口变成 487，内容按 487 排、画面只有 390 → 仍用 iframe 定宽 + 页面内探针读 scrollWidth/clientWidth，不信肉眼。
+18. 踩坑3（遮罩漏一条）：把 .chart-box.is-empty 高度 260→200 想紧凑，结果 canvas 仍按 260 建、遮罩只盖 200，底部露出 60px → 空态高度保持 260，只叠遮罩。
+19. 踩坑4（数字溢出格）：40.00% 在 105px 格里 32/27/25px 都顶出右边界（百分比被切一半）→ 错误页指标 24px + nowrap；32px 只给首页 Hero（格宽 380）。
+20. 踩坑5（窄屏按钮变一列）：.hero-actions 同时是 .control-panel（@media480 里 display:grid 两列）和页面内 display:flex——页面 <style> 在 console.css 之后加载，flex 赢，加 .btn{width:100%} 就成四行 → 在页面自己的 560 断点里显式写 .hero-actions{display:grid;grid-template-columns:1fr 1fr}。
+21. 边界：只验 1440 与 iframe 定宽 390，1280/1920/平板竖屏没看；没做浅色主题切换（console.css 硬写暗色，site.css 仍在但已不被引用）；Hero 三个指标真实跑起来后的密集数字观感没验；环形图现网只有 Network 一类（totalErrors=2），9 类真实分布的分隔缝与图例换行没验；扫光/呼吸点/扫描线只在静态截图确认存在，没录循环；prefers-reduced-motion 没在真机"减少动态效果"下验；桌面壳 WebView2 里没截图；配置页另外 7 个 tab 只靠统一 CSS 被动对齐，没逐个点开。

@@ -12,37 +12,37 @@
     .card { padding: 20px; margin-bottom: 16px; }
     .card h2 { margin-bottom: 14px; font-size: 15px; }
     .card:last-child { margin-bottom: 0; }
-    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; }
-    .stat-item { min-width: 0; }
-    .stat-value { font-size: 26px; font-weight: 650; letter-spacing: -.02em; font-variant-numeric: tabular-nums; line-height: 1.2; color: var(--text); }
-    .stat-label { margin-top: 4px; color: var(--text-3); font-size: 12.5px; }
+    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 12px; }
+    .stat-item { min-width: 0; padding: 11px 14px; border-radius: 12px; background: rgba(255, 255, 255, .028); border: 1px solid rgba(255, 255, 255, .055); }
+    .stat-value { font-size: 24px; font-weight: 700; letter-spacing: -.03em; font-variant-numeric: tabular-nums; line-height: 1.18; white-space: nowrap; background: linear-gradient(180deg, #ffffff 0%, #9fd7e4 100%); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; color: #f4fafe; }
+    .stat-label { margin-top: 5px; color: var(--text-3); font-size: 12.5px; line-height: 1.35; }
     .error-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    .error-table th { text-align: left; padding: 9px 12px; background: var(--surface-2); color: var(--text-3); font-size: 12px; font-weight: 600; letter-spacing: .02em; border-bottom: 1px solid var(--border); white-space: nowrap; }
-    .error-table td { padding: 9px 12px; border-bottom: 1px solid var(--border-soft); vertical-align: top; color: var(--text-2); word-break: break-word; }
+    .error-table th { text-align: left; padding: 9px 12px; background: rgba(255, 255, 255, .035); color: #8b9bb0; font-size: 12px; font-weight: 600; letter-spacing: .04em; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    .error-table td { padding: 9px 12px; border-bottom: 1px solid rgba(255, 255, 255, .05); vertical-align: top; color: #b9c5d6; word-break: break-word; }
     .error-table tbody tr:last-child td { border-bottom: 0; }
-    .error-table tbody tr:hover td { background: #fafcff; }
-    .error-type { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; color: #fff; white-space: nowrap; }
-    .error-type-network { background-color: #2563eb; }
-    .error-type-parse { background-color: #0d9488; }
-    .error-type-antibot { background-color: #e11d48; }
-    .error-type-timeout { background-color: #d97706; }
-    .error-type-storage { background-color: #7c3aed; }
-    .error-type-config { background-color: #16a34a; }
-    .error-type-concurrency { background-color: #ea580c; }
-    .error-type-http { background-color: #db2777; }
-    .error-type-other { background-color: #64748b; }
-    .error-type-unknown { background-color: #64748b; }
+    .error-table tbody tr:hover td { background: rgba(34, 211, 238, .05); }
+    .error-type { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; color: #04161d; white-space: nowrap; }
+    .error-type-network { background-color: #22d3ee; }
+    .error-type-parse { background-color: #34d399; }
+    .error-type-antibot { background-color: #fb7185; }
+    .error-type-timeout { background-color: #fbbf24; }
+    .error-type-storage { background-color: #a78bfa; }
+    .error-type-config { background-color: #4ade80; }
+    .error-type-concurrency { background-color: #fb923c; }
+    .error-type-http { background-color: #f472b6; }
+    .error-type-other { background-color: #64748b; color: #e2e8f0; }
+    .error-type-unknown { background-color: #64748b; color: #e2e8f0; }
     .status-code { display: inline-block; padding: 1px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
-    .status-code-4xx { background-color: var(--warn-soft); color: #92400e; }
-    .status-code-5xx { background-color: var(--danger-soft); color: #b91c1c; }
-    .status-code-other { background-color: #eef1f5; color: #475569; }
+    .status-code-4xx { background-color: var(--warn-soft); color: #fcd34d; }
+    .status-code-5xx { background-color: var(--danger-soft); color: #fda4af; }
+    .status-code-other { background-color: rgba(255, 255, 255, .07); color: #94a3b8; }
     .timestamp { font-size: 12.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
     .empty-cell { padding: 22px 12px !important; text-align: center !important; color: var(--text-3) !important; font-size: 13px; }
-    .chart-box { position: relative; width: 100%; height: 340px; }
+    .chart-box { position: relative; width: 100%; height: 260px; }
     #errorDistributionChart { max-width: 100%; }
     @@media (max-width: 860px) {
         .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-        .stat-value { font-size: 21px; }
+        .stat-value { font-size: 22px; }
     }
 </style>
 }
@@ -58,7 +58,7 @@
 </div>
 
         <!-- 存储降级提示：拿不到历史数据时不能把 0 当成"没有错误" -->
-        <div id="degradedNotice" class="card" style="display:none; border-left: 4px solid #faad14;">
+        <div id="degradedNotice" class="card" style="display:none; border-left: 3px solid #fbbf24;">
             <h2 id="degradedTitle" style="margin-bottom:8px;">存储数据不可用</h2>
             <div id="degradedBody" style="line-height:1.6;"></div>
         </div>
@@ -127,7 +127,7 @@
         <!-- 本进程死信账本：上面的概览读的是落库历史，而 HTTP/传输失败从来不落库，
              只在本进程账本里。不给这块位置，"域名解析失败 / 连接被拒 / TLS 失败"永远没人看得见 -->
         <div class="card">
-            <h2>本进程死信账本 <span style="font-size:0.8em;font-weight:normal;color:#666;">（重启归零；失败页不落库，故不在上面的历史概览里）</span></h2>
+            <h2>本进程死信账本 <span style="font-size:0.8em;font-weight:normal;color:var(--text-3);">（重启归零；失败页不落库，故不在上面的历史概览里）</span></h2>
             <div class="stats-grid" id="runtimeLedgerGrid">
                 <div class="stat-item">
                     <div class="stat-value" id="rtTotal">0</div>
@@ -162,7 +162,7 @@
                     <div class="stat-label">仍在重投（未终局）</div>
                 </div>
             </div>
-            <div id="runtimeLedgerNote" style="margin-top:8px;color:#666;font-size:0.85em;"></div>
+            <div id="runtimeLedgerNote" style="margin-top:8px;color:var(--text-3);font-size:0.85em;"></div>
         </div>
 
         <!-- 最近错误列表 -->
@@ -201,28 +201,57 @@
 
         // 初始化错误分布图表
         function initializeChart() {
+            // 环形图中心写总数：暗色下空白圆心太空，写一个数才像仪表盘。
+            // 用插件在 chartArea 中心绘制，legend 占位后位置仍然准。
+            const centerText = {
+                id: 'centerText',
+                afterDraw(chart) {
+                    const data = chart.data.datasets[0].data;
+                    const total = data.reduce((a, b) => a + (Number(b) || 0), 0);
+                    const area = chart.chartArea;
+                    if (!area) return;
+                    const cx = (area.left + area.right) / 2;
+                    const cy = (area.top + area.bottom) / 2;
+                    const ctx = chart.ctx;
+                    ctx.save();
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'middle';
+                    ctx.font = '700 30px system-ui, -apple-system, "Microsoft YaHei", sans-serif';
+                    ctx.fillStyle = '#eaf6fb';
+                    ctx.fillText(String(total), cx, cy - 9);
+                    ctx.font = '500 12px system-ui, -apple-system, "Microsoft YaHei", sans-serif';
+                    ctx.fillStyle = '#64748b';
+                    ctx.fillText('错误总计', cx, cy + 17);
+                    ctx.restore();
+                }
+            };
+
             const ctx = document.getElementById('errorDistributionChart').getContext('2d');
             errorDistributionChart = new Chart(ctx, {
-                type: 'pie',
+                type: 'doughnut',
                 data: {
                     labels: [],
                     datasets: [{
                         data: [],
                         backgroundColor: [
-                            '#2563eb', // Network
-                            '#0d9488', // Parse
-                            '#e11d48', // AntiBot
-                            '#d97706', // Timeout
-                            '#7c3aed', // Storage
-                            '#16a34a', // Config
-                            '#ea580c', // Concurrency
-                            '#db2777', // Http
+                            '#22d3ee', // Network
+                            '#34d399', // Parse
+                            '#fb7185', // AntiBot
+                            '#fbbf24', // Timeout
+                            '#a78bfa', // Storage
+                            '#4ade80', // Config
+                            '#fb923c', // Concurrency
+                            '#f472b6', // Http
                             '#64748b'  // Other / Unknown
                         ],
-                        borderColor: '#fff',
-                        borderWidth: 1
+                        // 暗底描边：多类时有分隔缝，单类时不会是一整块刺眼的纯色
+                        borderColor: '#0b1119',
+                        borderWidth: 2,
+                        hoverOffset: 6,
+                        hoverBorderColor: '#0b1119'
                     }]
                 },
+                plugins: [centerText],
                 options: {
                     // 父容器 .chart-box 有死高度(340px)，maintainAspectRatio:false 才不会出现
                     // 第 118 项那种"容器无高度 → 画布反复变尺寸 → 停在已清空未重画"的白板。
@@ -230,17 +259,22 @@
                     responsive: true,
                     maintainAspectRatio: false,
                     animation: false,
-                    // 饼不要顶满卡片高度，留一圈白更好看；120px 是上限，窄屏按百分比缩
-                    radius: '76%',
+                    cutout: '68%',
+                    // 环不要顶满卡片高度，留一圈边更好看
+                    radius: '62%',
                     plugins: {
                         legend: {
-                            position: window.innerWidth < 620 ? 'bottom' : 'right',
+                            // 图例一律放底部一行：放右侧时它会被推到 canvas 最右，离环很远
+                            position: 'bottom',
+                            align: 'center',
                             labels: {
-                                boxWidth: 12,
-                                boxHeight: 12,
-                                padding: 10,
+                                boxWidth: 10,
+                                boxHeight: 10,
+                                padding: 14,
+                                usePointStyle: true,
+                                pointStyle: 'circle',
                                 font: { size: 12 },
-                                color: '#4b5563'
+                                color: '#94a3b8'
                             }
                         },
                         tooltip: {
@@ -353,9 +387,9 @@
             const state = body?.storageState;
 
             // 确定性故障（权限/路径/容量）重试不会恢复：红条 + 明确说"要人处理"
-            card.style.borderLeftColor = retryable ? '#faad14' : '#ff4d4f';
+            card.style.borderLeftColor = retryable ? '#fbbf24' : '#fb7185';
             title.textContent = retryable ? '存储数据暂时读不到' : '存储数据不可用——需要处理';
-            title.style.color = retryable ? '#ad6800' : '#a8071a';
+            title.style.color = retryable ? '#fcd34d' : '#fda4af';
 
             const parts = [body?.error || body?.historyNote || fallbackText || '存储数据读不到'];
             if (partial) {
@@ -445,18 +479,18 @@
         // 更新错误分布图表
         // 配色按错误类型固定取，不按数组下标：后端只返回有数据的类型时，下标会串色。
         const ERROR_TYPE_COLORS = {
-            'network': '#2563eb',
-            'parse': '#0d9488',
-            'antibot': '#e11d48',
-            'timeout': '#d97706',
-            'storage': '#7c3aed',
-            'config': '#16a34a',
-            'concurrency': '#ea580c',
-            'http': '#db2777',
+            'network': '#22d3ee',
+            'parse': '#34d399',
+            'antibot': '#fb7185',
+            'timeout': '#fbbf24',
+            'storage': '#a78bfa',
+            'config': '#4ade80',
+            'concurrency': '#fb923c',
+            'http': '#f472b6',
             'other': '#64748b',
             'unknown': '#64748b'
         };
-        const ERROR_TYPE_FALLBACK_COLORS = ['#2563eb', '#0d9488', '#e11d48', '#d97706', '#7c3aed', '#16a34a', '#ea580c', '#db2777', '#64748b'];
+        const ERROR_TYPE_FALLBACK_COLORS = ['#22d3ee', '#34d399', '#fb7185', '#fbbf24', '#a78bfa', '#4ade80', '#fb923c', '#f472b6', '#64748b'];
 
         function updateErrorDistribution(distribution) {
             const items = pick(distribution, 'distribution', 'Distribution');

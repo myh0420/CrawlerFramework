@@ -15,25 +15,59 @@
     .card > .panel-head { margin-bottom: 14px; }
     .card > .panel-head h2 { margin-bottom: 0; }
     .chart-box { position: relative; width: 100%; height: 260px; }
+    /* 空态高度不缩：Chart 的 canvas 仍按 260 建，缩了会在底部露出没被遮罩盖住的一条 */
+    .chart-box.is-empty { height: 260px; }
+    .chart-box.is-empty canvas { opacity: .32; }
+    .chart-box.is-empty::after { content: "等待抓取数据 — 开始抓取后这里每秒采一个点"; position: absolute; inset: 0; display: grid; place-items: center; color: #8b9bb0; font-size: 13px; border-radius: 12px; background: radial-gradient(70% 70% at 50% 50%, rgba(34, 211, 238, .08) 0%, rgba(11, 17, 25, .72) 60%, rgba(11, 17, 25, .9) 100%); }
+    /* 空态时一条慢速扫描线，像设备待机，不是死黑一块 */
+    .chart-box.is-empty::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 1px; z-index: 1; background: linear-gradient(90deg, transparent, rgba(34, 211, 238, .6), transparent); animation: chart-scan 5.5s linear infinite; }
+    @@keyframes chart-scan {
+        from { top: 0; opacity: 0; }
+        12% { opacity: 1; }
+        88% { opacity: 1; }
+        to { top: 99%; opacity: 0; }
+    }
+
+    /* Hero：状态与控制左右分栏，指标在下方一条，整页只有这三段节奏 */
+    .hero { padding: 22px 22px 18px; background: radial-gradient(120% 140% at 0% 0%, rgba(34, 211, 238, .14) 0%, rgba(34, 211, 238, 0) 55%), linear-gradient(180deg, rgba(255, 255, 255, .06) 0%, rgba(255, 255, 255, .018) 100%), #0b1119; }
+    .hero-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 30px; align-items: center; }
+    .hero-state { display: flex; align-items: center; gap: 11px; }
+    .hero-state-text { font-size: 34px; font-weight: 700; letter-spacing: -.035em; line-height: 1.1; background: linear-gradient(180deg, #ffffff 0%, #9fd7e4 100%); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; }
+    .hero-caption { margin-top: 7px; color: var(--text-3); font-size: 12.5px; }
+    .hero-progress { margin-top: 18px; }
+    .hero-progress .progress-legend b { color: #cfe6ef; font-variant-numeric: tabular-nums; }
+    .hero-actions { display: flex; gap: 9px; flex-wrap: wrap; justify-content: flex-end; }
+    .hero-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 20px; padding-top: 18px; border-top: 1px solid rgba(255, 255, 255, .07); }
+    @@media (max-width: 980px) {
+        .hero-main { grid-template-columns: minmax(0, 1fr); gap: 18px; }
+        .hero-actions { justify-content: flex-start; }
+    }
+    @@media (max-width: 560px) {
+        .hero-state-text { font-size: 26px; }
+        .hero-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
+        .hero-metrics .stat-value { font-size: 24px; }
+        .hero-metrics .stat-item { padding: 9px 10px; }
+        .hero-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    }
     #performanceChart { max-width: 100%; }
-    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; }
-    .stat-item { min-width: 0; }
-    .stat-value { font-size: 26px; font-weight: 650; letter-spacing: -.02em; font-variant-numeric: tabular-nums; line-height: 1.2; }
-    .stat-label { margin-top: 4px; color: var(--text-3); font-size: 12.5px; }
-    .progress-bar { height: 8px; background: #eceff3; border-radius: 999px; overflow: hidden; }
-    .progress-fill { height: 100%; width: 0; border-radius: 999px; background: linear-gradient(90deg, #60a5fa, #2563eb); transition: width .4s ease; }
-    .log-container { max-height: 340px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); }
-    .log-entry { padding: 7px 12px; font-size: 12.5px; font-family: var(--mono); border-bottom: 1px solid var(--border-soft); color: var(--text-2); word-break: break-word; }
+    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+    .stat-item { min-width: 0; padding: 11px 14px; border-radius: 12px; background: rgba(255, 255, 255, .028); border: 1px solid rgba(255, 255, 255, .055); }
+    .stat-value { font-size: 32px; font-weight: 700; letter-spacing: -.03em; font-variant-numeric: tabular-nums; line-height: 1.18; background: linear-gradient(180deg, #ffffff 0%, #9fd7e4 100%); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; color: #f4fafe; }
+    .stat-label { margin-top: 5px; color: var(--text-3); font-size: 12.5px; }
+    .progress-bar { height: 8px; background: rgba(255, 255, 255, .06); border-radius: 999px; overflow: hidden; box-shadow: inset 0 1px 2px rgba(0, 0, 0, .5); }
+    .progress-fill { height: 100%; width: 0; border-radius: 999px; background: linear-gradient(90deg, #0891b2, #22d3ee 60%, #67e8f9); box-shadow: 0 0 14px rgba(34, 211, 238, .55); transition: width .4s ease; }
+    .log-container { max-height: 340px; overflow: auto; border: 1px solid var(--border); border-radius: 12px; background: rgba(0, 0, 0, .3); }
+    .log-entry { padding: 7px 12px; font-size: 12.5px; font-family: var(--mono); border-bottom: 1px solid rgba(255, 255, 255, .045); color: #93a4b8; word-break: break-word; }
     .log-entry:last-child { border-bottom: 0; }
-    .log-info { color: #334155; }
-    .log-error { color: #9f1239; background: #fff5f6; }
-    .log-success { color: #116b3a; background: #f2fbf6; }
-    .log-warning { color: #8a4b06; background: #fdf8ea; }
+    .log-info { color: #93a4b8; }
+    .log-error { color: #fda4af; background: rgba(251, 113, 133, .09); }
+    .log-success { color: #6ee7b7; background: rgba(52, 211, 153, .09); }
+    .log-warning { color: #fcd34d; background: rgba(251, 191, 36, .09); }
     .log-container:empty::after { content: "暂无活动 — 抓取开始后这里会实时追加日志"; display: block; padding: 18px; color: var(--text-3); font-size: 13px; text-align: center; }
     .empty-cell { padding: 22px 12px !important; text-align: center !important; color: var(--text-3) !important; font-size: 13px; }
     @@media (max-width: 860px) {
         .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-        .stat-value { font-size: 21px; }
+        .stat-value { font-size: 22px; }
     }
 </style>
 }
@@ -48,90 +82,78 @@
     </div>
 </div>
 
-        <!-- 启动体检：能力缺失（如浏览器未装）只提示，不拦启动 -->
-        <div id="capabilityBanner" class="banner warn" style="display:none;"></div>
+    <!-- 启动体检：能力缺失（如浏览器未装）只提示，不拦启动 -->
+    <div id="capabilityBanner" class="banner warn" style="display:none;"></div>
 
-        <!-- 改版告警：字段规则连续多页取不到才亮，避免"抓了一晚上全是空壳"第二天才发现 -->
-        <div id="extractionAlertBanner" class="banner danger" style="display:none;"></div>
+    <!-- 改版告警：字段规则连续多页取不到才亮，避免"抓了一晚上全是空壳"第二天才发现 -->
+    <div id="extractionAlertBanner" class="banner danger" style="display:none;"></div>
 
-        <!-- 控制面板 -->
-        <div class="card">
-            <div class="panel-head">
-                <h2>控制</h2>
-                <span class="panel-sub">开始 = 开新一轮；暂停 / 继续作用于当前这一轮</span>
+    <!-- Hero：状态 + 控制 + 指标 + 进度合在一张卡里，页面因此只有三段节奏 -->
+    <div class="card hero">
+        <div class="hero-main">
+            <div class="hero-status">
+                <div class="hero-state">
+                    <span class="status-indicator" id="statusIndicator"></span>
+                    <span class="hero-state-text" id="statusText">已停止</span>
+                </div>
+                <div class="hero-caption">开始 = 开新一轮；暂停 / 继续作用于当前这一轮</div>
             </div>
-            <div class="control-panel">
+            <div class="hero-actions control-panel">
                 <button class="btn btn-start" onclick="startCrawler()">开始抓取</button>
                 <button class="btn btn-pause" onclick="pauseCrawler()">暂停</button>
                 <button class="btn btn-resume" onclick="resumeCrawler()">继续</button>
                 <button class="btn btn-stop" onclick="stopCrawler()">停止抓取</button>
             </div>
         </div>
-
-        <!-- 状态显示 -->
-        <div class="card">
-            <h2>当前状态</h2>
-            <div class="stats-grid">
-                <div class="stat-item">
-                    <div class="stat-value">
-                        <span class="status-indicator" id="statusIndicator"></span>
-                        <span id="statusText">已停止</span>
-                    </div>
-                    <div class="stat-label">状态</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-value" id="totalUrls">0</div>
-                    <div class="stat-label">已抓取总数</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-value" id="memoryUsage">0</div>
-                    <div class="stat-label">内存占用 (MB)</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-value" id="uptime">0</div>
-                    <div class="stat-label">运行时长 (分钟)</div>
-                </div>
-            </div>
-        </div>
-
-        <!-- 存储未就绪提示：由 refreshServerStatus 依 503 的 storageState / Retry-After 控制 -->
-        <div class="card" id="storageHintCard" style="display: none; border-left: 4px solid #faad14;">
-            <div id="storageHint" style="font-size: 13px; line-height: 1.6; color: #ad6800;"></div>
-        </div>
-
-        <!-- 进度条 -->
-        <div class="card">
-            <h2>抓取进度</h2>
-            <div class="progress-bar">
+        <div class="hero-progress">
+            <div class="progress">
                 <div class="progress-fill" id="progressFill" style="width: 0%"></div>
             </div>
             <div class="progress-legend">
-                <span>已处理：<span id="processedCount">0</span></span>
-                <span>队列中：<span id="queuedCount">0</span></span>
-                <a href="/Home/ErrorStats" title="看错误类型分布与最近错误">错误：<span id="errorCount">0</span> →</a>
+                <span>已处理 <b id="processedCount">0</b></span>
+                <span>队列中 <b id="queuedCount">0</b></span>
+                <a href="/Home/ErrorStats" title="看错误类型分布与最近错误">错误 <b id="errorCount">0</b> →</a>
             </div>
         </div>
-
-        <!-- 图表 -->
-        <div class="card">
-            <div class="panel-head">
-                <h2>性能趋势</h2>
-                <span class="panel-sub">内存占用与已抓页面数，保留最近 60 个采样点</span>
+        <div class="hero-metrics">
+            <div class="stat-item">
+                <div class="stat-value" id="totalUrls">0</div>
+                <div class="stat-label">已抓取总数</div>
             </div>
-            <div class="chart-box">
-                <canvas id="performanceChart"></canvas>
+            <div class="stat-item">
+                <div class="stat-value" id="memoryUsage">0</div>
+                <div class="stat-label">内存占用 (MB)</div>
+            </div>
+            <div class="stat-item">
+                <div class="stat-value" id="uptime">0</div>
+                <div class="stat-label">运行时长 (分钟)</div>
             </div>
         </div>
+    </div>
 
-        <!-- 最近活动 -->
+    <!-- 存储未就绪提示：由 refreshServerStatus 依 503 的 storageState / Retry-After 控制 -->
+    <div class="card" id="storageHintCard" style="display: none; border-left: 3px solid #fbbf24;">
+        <div id="storageHint" style="font-size: 13px; line-height: 1.6; color: #fcd34d;"></div>
+    </div>
+
+    <!-- 图表 -->
+    <div class="card">
+        <div class="panel-head">
+            <h2>性能趋势</h2>
+            <span class="panel-sub">内存占用与已抓页面数，保留最近 60 个采样点</span>
+        </div>
+        <div class="chart-box is-empty">
+            <canvas id="performanceChart"></canvas>
+        </div>
+    </div>
+
+    <!-- 双列：最近活动 + 已抓取网址 -->
+    <div class="grid-2">
         <div class="card">
             <h2>最近活动</h2>
-            <div class="log-container" id="activityLog">
-                <!-- Activity log will be populated by JavaScript -->
-            </div>
+            <div class="log-container" id="activityLog"></div>
         </div>
 
-        <!-- URL 列表 -->
         <div class="card">
             <h2>已抓取网址</h2>
             <div id="urlListContainer" class="table-wrap">
@@ -140,17 +162,17 @@
                         <tr>
                             <th>网址</th>
                             <th>状态</th>
-                            <th>内容类型</th>
+                            <th>类型</th>
                             <th>大小</th>
-                            <th>时间</th>
                         </tr>
                     </thead>
                     <tbody id="urlList">
-                        <tr id="urlListEmpty"><td colspan="5" class="empty-cell">还没有抓到页面 — 点「开始抓取」后这里会逐条出现</td></tr>
+                        <tr id="urlListEmpty"><td colspan="4" class="empty-cell">还没有抓到页面 — 点「开始抓取」后这里会逐条出现</td></tr>
                     </tbody>
                 </table>
             </div>
         </div>
+    </div>
 
 @section Scripts {
     <script>
@@ -255,7 +277,7 @@
                     + '<ul style="margin:8px 0 0 18px;padding:0;">' + items + more + '</ul>'
                     + '<div style="margin-top:8px;font-size:13px;">去 <a href="/Config">配置</a> 改选择器（支持 CSS 与 XPath），改完点右边的按钮清空统计重新观测。</div>'
                     + '<div style="margin-top:8px;"><button id="resetSelectorStats" onclick="resetSelectorDiagnostics()" '
-                    + 'style="background:#d32f2f;color:#fff;border:none;border-radius:4px;padding:6px 12px;cursor:pointer;font-size:13px;">改完了，清空统计</button></div>';
+                    + 'style="background:rgba(251,113,133,.12);color:#fda4af;border:1px solid rgba(251,113,133,.38);border-radius:8px;padding:6px 12px;cursor:pointer;font-size:13px;font-weight:600;">改完了，清空统计</button></div>';
                 banner.style.display = 'block';
             } catch (error) {
                 console.warn('Extraction alert check failed:', error);
@@ -333,8 +355,8 @@
                         {
                             label: '内存占用 (MB)',
                             data: statsData.memory,
-                            borderColor: '#f97316',
-                            backgroundColor: 'rgba(249, 115, 22, 0.10)',
+                            borderColor: '#22d3ee',
+                            backgroundColor: 'rgba(34, 211, 238, 0.16)',
                             borderWidth: 2,
                             pointRadius: 0,
                             tension: 0.25,
@@ -343,8 +365,8 @@
                         {
                             label: '已抓取页面数',
                             data: statsData.urls,
-                            borderColor: '#2563eb',
-                            backgroundColor: 'rgba(37, 99, 235, 0.10)',
+                            borderColor: '#f472b6',
+                            backgroundColor: 'rgba(244, 114, 182, 0.13)',
                             borderWidth: 2,
                             pointRadius: 0,
                             tension: 0.25,
@@ -360,18 +382,18 @@
                     interaction: { mode: 'index', intersect: false },
                     plugins: {
                         legend: {
-                            labels: { boxWidth: 14, boxHeight: 3, font: { size: 12 }, color: '#4b5563' }
+                            labels: { boxWidth: 14, boxHeight: 3, font: { size: 12 }, color: '#94a3b8' }
                         }
                     },
                     scales: {
                         x: {
-                            grid: { color: 'rgba(16, 24, 40, 0.05)' },
-                            ticks: { maxTicksLimit: 8, font: { size: 11 }, color: '#8b95a1' }
+                            grid: { color: 'rgba(255, 255, 255, 0.055)' },
+                            ticks: { maxTicksLimit: 8, font: { size: 11 }, color: '#64748b' }
                         },
                         y: {
                             beginAtZero: true,
-                            grid: { color: 'rgba(16, 24, 40, 0.05)' },
-                            ticks: { font: { size: 11 }, color: '#8b95a1' }
+                            grid: { color: 'rgba(255, 255, 255, 0.055)' },
+                            ticks: { font: { size: 11 }, color: '#64748b' }
                         }
                     },
                     animation: {
@@ -473,6 +495,12 @@
                 if (performanceChart) {
                     performanceChart.update();
                 }
+
+                // 采样点不足 2 个时图表只有一条贴底的 0 线，容易看成"坏了"，用遮罩写清在等数据
+                const chartBox = document.querySelector('.chart-box');
+                if (chartBox) {
+                    chartBox.classList.toggle('is-empty', statsData.timestamps.length < 2);
+                }
             } catch (error) {
                 console.error('Failed to refresh server status:', error);
             }
@@ -489,24 +517,24 @@
 
             if (state === 'Failed') {
                 card.style.borderLeftColor = '#ff4d4f';
-                hint.style.color = '#a8071a';
+                hint.style.color = '#fda4af';
                 hint.textContent = `存储不可用：${body?.error || '初始化失败'}——重启前重试不会恢复，详见 /health 的 storageError。`;
             } else if (state === 'Unreadable' && body?.retryable === false) {
                 // 第 78 项：权限/路径/容量这类确定性故障，重试永远好不了。
                 // 以前统一写"5 秒后自动重试"，等于让面板一直空转等一个不会来的结果。
                 card.style.borderLeftColor = '#ff4d4f';
-                hint.style.color = '#a8071a';
+                hint.style.color = '#fda4af';
                 hint.textContent = `${body?.error || '存储读取失败'}——同一配置下重试不会恢复，请先处理存储本身（目录权限、磁盘空间、路径长度），再刷新。`
                     + (body?.traceId ? `（traceId: ${body.traceId}）` : '');
             } else if (state === 'Unreadable') {
                 // 初始化成功但读不动（后端超时/连接中断）：过一会儿可能自己好，不是"重启前不会恢复"
                 card.style.borderLeftColor = '#faad14';
-                hint.style.color = '#ad6800';
+                hint.style.color = '#fcd34d';
                 hint.textContent = `${body?.error || '存储读取失败：历史数据暂时不可用'}；${wait} 秒后自动重试`
                     + (body?.traceId ? `（traceId: ${body.traceId}）` : '') + '。';
             } else {
                 card.style.borderLeftColor = '#faad14';
-                hint.style.color = '#ad6800';
+                hint.style.color = '#fcd34d';
                 hint.textContent = `存储正在初始化（已 ${seconds}s），面板数据暂时不可用；${wait} 秒后自动重试，进度见 /ready。`;
             }
 
@@ -652,7 +680,7 @@
             const statusCell = document.createElement('td');
             const failed = pick(data, 'isSuccess', 'IsSuccess') === false;
             statusCell.textContent = failed ? '失败' : '成功';
-            statusCell.style.color = failed ? '#dc3545' : '#28a745';
+            statusCell.style.color = failed ? '#fda4af' : '#6ee7b7';
             
             // 内容类型列
             const typeCell = document.createElement('td');
@@ -662,17 +690,12 @@
             const sizeCell = document.createElement('td');
             const length = pick(data, 'contentLength', 'ContentLength');
             sizeCell.textContent = length ? `${(length / 1024).toFixed(2)} KB` : 'N/A';
-            
-            // 时间列
-            const timeCell = document.createElement('td');
-            timeCell.textContent = new Date().toLocaleTimeString();
-            
+
             // 添加到行
             row.appendChild(urlCell);
             row.appendChild(statusCell);
             row.appendChild(typeCell);
             row.appendChild(sizeCell);
-            row.appendChild(timeCell);
             
             // 添加到表格开头
             urlList.insertBefore(row, urlList.firstChild);
