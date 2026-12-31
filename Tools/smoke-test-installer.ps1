@@ -147,6 +147,22 @@ if ($busy) {
 $script:startedAt = Get-Date
 $exeName = 'CrawlerMonitor.exe'
 
+# 只认「本次装的那个目录下的后端」。
+# 按进程名全局找会把开发机上另开着的调试实例算进来：它监听的是别的端口，
+# 却被判成「壳退出后后端仍在运行」，把一次正常的冒烟判成失败；
+# 降级分支里更糟 —— 全局 Kill 会直接杀掉用户正在用的那个实例。
+function Get-BackendProcess {
+    param([string]$AppDir)
+
+    if ([string]::IsNullOrWhiteSpace($AppDir)) { return @() }
+
+    Get-Process -Name 'CrawlerMonitor' -ErrorAction SilentlyContinue | Where-Object {
+        $path = $null
+        try { $path = $_.Path } catch { $path = $null }
+        $path -and $path.StartsWith($AppDir, [System.StringComparison]::OrdinalIgnoreCase)
+    }
+}
+
 if ($PSCmdlet.ParameterSetName -eq 'Installer') {
     $setup = (Resolve-Path -LiteralPath $InstallerPath).ProviderPath
     Write-Step "安装：$setup → $TargetDir"
@@ -222,7 +238,7 @@ try {
         Start-Sleep -Milliseconds 500
     }
 
-    Get-Process -Name 'CrawlerMonitor' -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill() }
+    Get-BackendProcess -AppDir $AppDir | ForEach-Object { $_.Kill() }
     Start-Sleep -Seconds 2
 
     Write-Host '    降级：改用浏览器模式验后端与端口；桌面窗口这一段本轮未通过'
@@ -244,12 +260,12 @@ try {
 if ($useShell) {
     Write-Step '确认壳退出后后端一并退出'
     $deadline = (Get-Date).AddSeconds(60)
-    while ((Get-Process -Name 'CrawlerMonitor' -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+    while ((Get-BackendProcess -AppDir $AppDir) -and (Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 500
     }
 
-    if (Get-Process -Name 'CrawlerMonitor' -ErrorAction SilentlyContinue) {
-        throw '桌面壳退出后后端 CrawlerMonitor 仍在运行'
+    if (Get-BackendProcess -AppDir $AppDir) {
+        throw "桌面壳退出后后端 CrawlerMonitor 仍在运行：$AppDir"
     }
 
     Write-Host '    后端已随壳退出'
