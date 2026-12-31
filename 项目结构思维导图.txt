@@ -1877,3 +1877,22 @@ CrawlerMonitor
   ⑤ 16.9 秒离群值是真的：全新落地 194MB 单文件首启 86.2 秒（系统全量扫描+首次解析），之后 18.9 / 12.4
   ⑥ 未验证：本机无 Inno Setup（装它要进 C 盘，与约定冲突），没真装一遍；
      安装形态首启耗时改由 CI 冒烟 /health 200（N 秒）日志给出；5000 端口丢包成因未查
+
+【第132项】后端启动提到 Program.Main，与 WPF 启动同时开始
+  ① 上一批剩下的 6~7 秒，缝隙在：壳进程创建 -> WPF 启动+MainForm 构造 -> Loaded -> InitializeAsync -> 才起后端
+    - 并行只并行到 InitializeAsync 内部，没并行到窗口启动那一段
+    - 后端进程要 2.3~4.2 秒才出现，而它自己冷启动只要 1.4 秒
+  ② 改动
+    - Program.Main 在 Application.Run 之前就：ResolveAppDirectory -> new BackendLauncher -> Task.Run 起 EnsureBackendAsync
+    - MainForm 新增内部构造 MainForm(BackendLauncher?, Task<string>?)，无参构造保留
+    - InitializeAsync 用 _backendTask ?? Task.Run(...)
+    - Application.Run 包 try/finally，finally 里 launcher.Dispose()（幂等，防窗口没建起来时后端留后台）
+    - Program 传丢弃版 Progress：那条文案随后被骨架页整页盖掉
+  ③ 实测（Release 非单文件，安装形态，3 次）
+    - 窗口 0.85~1.31s、骨架 1.31~1.49s、后端进程 1.31~2.59s、真实页 3.51~4.85s（中位 4.03）
+    - 对比上一批：后端进程 2.3~4.2s、真实页 6.0~7.1s（中位 6.5）
+    - 复用已在跑的后端：2.19s -> 1.76s
+    - 累计：Debug 串行 10.8s -> 8.9s（130）-> 6.5s（131）-> 4.03s（132）
+  ④ 有意不改：后端已就绪时仍先顶骨架再换页（多一次导航），因为跳过骨架会有一帧白屏
+  ⑤ 未验证：只量 Release 非单文件；"关窗选是/选否"两条正常关闭路径未自动化验证；
+     剩下 4 秒主要是 WebView2 内核初始化（2.5~3s）+ 页面首帧加载（~1s）

@@ -12,6 +12,9 @@ namespace CrawlerFramework.CrawlerDesktop;
 internal sealed class MainForm : Form
 {
     private readonly BackendLauncher _backend;
+
+    /// <summary>Program 在窗口构造之前就发起的后端任务；窗口自己发起时为 <c>null</c>。</summary>
+    private readonly Task<string>? _backendTask;
     private readonly WebView2 _webView = new() { Dock = DockStyle.Fill, Visible = false };
     private readonly Label _overlay = new()
     {
@@ -33,9 +36,20 @@ internal sealed class MainForm : Form
     private static string AppDirectorySource { get; set; } = "起点";
 
     public MainForm()
+        : this(launcher: null, backendTask: null)
+    {
+    }
+
+    /// <summary>
+    /// 用 <c>Program</c> 已经发起的那份后端任务构造窗口。
+    /// </summary>
+    /// <param name="launcher">已经在拉后端的实例；<c>null</c> 表示由窗口自己建。</param>
+    /// <param name="backendTask">已经在跑的后端任务；<c>null</c> 表示由窗口自己发起。</param>
+    internal MainForm(BackendLauncher? launcher, Task<string>? backendTask)
     {
         var appDirectory = ResolveAppDirectory();
-        _backend = new BackendLauncher(appDirectory);
+        _backend = launcher ?? new BackendLauncher(appDirectory);
+        _backendTask = backendTask;
 
         Text = "CrawlerFramework";
         StartPosition = FormStartPosition.CenterScreen;
@@ -323,7 +337,9 @@ body{display:flex;align-items:center;justify-content:center;background:#0b1119;
         // 必须丢给线程池：直接在 UI 线程上发起的话，方法内部每个 await 的续体都要排回 UI 线程，
         // 而紧接着的 WebView2 初始化正在占着 UI 线程，于是"并行"实际退化成"内核跑完才轮到后端"——
         // 实测后端进程要到 8.6 秒才出现，就是这样被挤住的。
-        var backendTask = Task.Run(() => _backend.EnsureBackendAsync(progress, CancellationToken.None));
+        // _backendTask 非空说明 Program 在建窗口之前就已经把它发出去了，比这里再发早得多。
+        var backendTask = _backendTask
+            ?? Task.Run(() => _backend.EnsureBackendAsync(progress, CancellationToken.None));
 
         try
         {

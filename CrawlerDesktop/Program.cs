@@ -45,7 +45,29 @@ internal static class Program
         Application.ThreadException += (_, e) => ReportFatal(e.Exception);
         AppDomain.CurrentDomain.UnhandledException += (_, e) => ReportFatal(e.ExceptionObject as Exception);
 
-        Application.Run(new MainForm());
+        // 后端的拉起提到这里来，不依赖任何窗口：早一步开始就早一步就绪。
+        // 修前是等 MainForm.Loaded 才发起，于是"后端进程出现"要 2.3~4.2 秒 —— 中间隔着整个
+        // WPF 启动加控件构造，那段时间是白等的。现在它和 WPF 启动同时进行。
+        // 进度文案传一个丢弃版：这条文案本来就会被紧接着的骨架页盖掉。
+        var resolution = CrawlerFramework.CrawlerCore.Hosting.DesktopBackendLocator.ResolveAppDirectory(
+            AppContext.BaseDirectory,
+            Environment.GetEnvironmentVariable(
+                CrawlerFramework.CrawlerCore.Hosting.DesktopBackendLocator.AppDirectoryEnvironmentVariable));
+
+        var launcher = new BackendLauncher(resolution.Directory);
+        var backendTask = Task.Run(
+            () => launcher.EnsureBackendAsync(new Progress<string>(_ => { }), CancellationToken.None));
+
+        try
+        {
+            Application.Run(new MainForm(launcher, backendTask));
+        }
+        finally
+        {
+            // 窗口没能建起来就退出时（比如构造里抛了），后端不能留在后台占着 5180。
+            // 正常关闭路径上 MainForm 已经 Dispose 过，BackendLauncher.Dispose 是幂等的。
+            launcher.Dispose();
+        }
 
         GC.KeepAlive(mutex);
     }
