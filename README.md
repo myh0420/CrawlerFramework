@@ -2579,6 +2579,59 @@ Exception: 桌面壳退出后后端 CrawlerMonitor 仍在运行
 
 > **边界与未验证**：① **`--print-to-pdf` 会清空 canvas 且不派发 `beforeprint`**：命令行打印出的 PDF 里，首页趋势图与环形图扇区都是空白。但 print 媒体渲染截图证明 canvas 本身能照常出版，手动派发 `beforeprint` 也证明处理器能把清空的 canvas 画回去 —— 所以真实浏览器 Ctrl+P（会派发 `beforeprint`）路径是正确的，命令行路径验不了。② **Edge 带新 `--user-data-dir` 起 headless 会弹「同步确认」页**（`edge://sync-confirmation-dialog/`）占满视口，必须加 `--disable-sync`；不加时 CDP 连上去读到的 DOM 是空的（`title=""`、`canvas:false`），会误判成页面没渲染。③ **chromium-1148 的 `Page.printToPDF` 会挂死**（与命令行 `--print-to-pdf` 同病），2 分钟无返回；Edge 的 headless 导航在 CDP 下不稳定（`Page.navigate` 后 `Runtime.evaluate` 返回空）。本机做打印取证只能用「print 媒体 + 截图」，出 PDF 只能走 Edge 命令行。④ **`--virtual-time-budget` 是 `--print-to-pdf` 的必需参数**：漏了它 Edge 会在页面 JS 跑完前就打印，出来的是「已停止 / 0」的空数据页面（139697 B），不是真实观感；补 12000ms 后才是 147800 B 的有数据版本。⑤ 9 类环形图在 print 渲染下是**图例一行**（A4 宽 + 小字号），屏幕 1440 下是两行，属正常差异，不是回归。⑥ 修完首页表格后只重打了 `Home/Index` 的 PDF，`ErrorStats` 与 `Config` 的 PDF 未重打（它们的表格列结构不同，未受影响）。⑦ 两个待定语义仍未改：「累积 totalUrls 与本轮 processedCount 是否合并成一个」已拆成两个字段（上一批），「复用外部后端时关壳不停它」确认是设计而非缺陷。
 
+### 7.10.25 把上一批 5 条「据实未验证」逐条验掉：两条旧结论被推翻，另发现 3 个新缺陷
+
+上一批（7.10.24）列了 5 条自认没验透的边界。这一批全部真跑了一遍，结论里有两条与上一批的说法相反——记在这里，避免后面的人继续按错的说法办事。
+
+#### 一、5 条验证结果
+
+| # | 上一批的说法 | 实测结论 | 判定 |
+|---|---|---|---|
+| 1 | `--print-to-pdf` 会把 canvas 清空，命令行 PDF 里趋势图/环形图必空白 | **不成立**。Edge `--print-to-pdf` 打一个自带绘制的测试页（DOM 标题 + 红块 + 蓝圆 + 白字），PDF 里色块与像素文字全在（81353 B）；ErrorStats 的环形图在真 PDF 里正常出版（140522 B，环心「2 / 错误总计」可读） | **旧结论作废** |
+| 2 | Edge 带新 `--user-data-dir` 起 headless 会弹同步确认页**占满视口** | 机制不同但坑仍在：业务页从 t=0 就是 page target，**约 4 秒后追加**一个 `edge://sync-confirmation-dialog/` 的**第二个 page target**（标题「我们现在正在你的所有设备上同步你的浏览数据」）。按「最后一个 page target」取就会取到同步页。带 `--disable-sync` 时全程只有 1 个 target | **机制修正，坑属实** |
+| 3 | chromium 的 `Page.printToPDF` 挂死；Edge headless 在 CDP 下 `Page.navigate` 后 `Runtime.evaluate` 返回空 | chromium-1148 的 `--print-to-pdf` **确认挂死**（60 秒未退出，强杀 PID 15464）。但 Edge 的 `Page.navigate` **既不挂死也不断 ws**（`navigateOk: true`）；「返回空」的真因是**旧 `contextId` 在导航后失效**，CDP 返回的是 error，代码把「无 result」当成了「空值」 | **前半属实，后半归因错误** |
+| 4 | 只重打了 Home/Index 的 PDF，ErrorStats/Config 未重打，「列结构不同、未受影响」 | 重打后 `err.pdf` 140522 B / `cfg.pdf` 122296 B 各 1 页。**Config 并不「未受影响」**：输入框里的值（10/3/1000/500/30）在纸上是浅灰，几乎不可读 | **误判，见缺陷 ②** |
+| 5 | 9 色图例 print 下一行、屏幕 1440 下两行，属正常差异不是回归 | 读 `legend.legendHitBoxes` 的 `top` 去重：屏幕态（canvas 480×340）9 项全部 top=318，print 态（canvas 712×258）9 项全部 top=236——**两边都是 1 行，不存在行数差异** | **旧结论作废** |
+
+第 3 条顺带把 Edge CDP 取证的正确姿势定下来了（前两批踩的坑大多源于此）：
+
+1. **启动时直接带目标 URL**，不要在 `about:blank` 上 `Runtime.enable` 再 `Page.navigate`；
+2. 轮询 `/json/list`，等到 page target 的 **`title` 非空**再连 ws（`url` 会先变成目标地址，但文档与执行上下文还没建好，`title` 才是就绪信号）；
+3. `Runtime.enable` 后从 `executionContextCreated` 事件里取 `contextId`，并**校验 `origin` 等于目标 origin**；
+4. 每次 `Runtime.evaluate` **必须带 `contextId`**，否则落在停在 `about:blank` 的默认游标上（实测：不带时 `title=""`、`location.href="about:blank"`、`typeof Chart === "undefined"`，重试 5 次结果一致）。
+
+另有一条 PowerShell 侧的坑：`ClientWebSocket.ReceiveAsync` 一旦被 `CancellationToken` 取消，连接会进入 `Aborted` 且不可再用——所以不能靠「短超时 + catch break」去轮询事件，要在等自己响应时顺带把事件收进列表。
+
+#### 二、本批新发现的 3 个真缺陷（均未修）
+
+| # | 页面 | 现象 | 根因（已定位到位置） |
+|---|---|---|---|
+| ① | ErrorStats | 纸上图例几乎看不见，环下方的项只剩极淡的痕迹 | Chart.js 的 legend 颜色是**创建时**用 `cssVar('--chart-legend')` 取的快照（`ErrorStats.cshtml` 的 `initializeChart`/`updateErrorDistribution`）。print 段虽然把 `--chart-legend` 改深了，canvas 不会重新读变量——浅灰 `#94a3b8` 落在白纸上对比度约 2.6:1，低于小字 4.5 的下限 |
+| ② | Config | 输入框里的数值在纸上几乎不可读，复选框也几乎看不见 | `console.css` 第 13 行 `:root { color-scheme: dark }`，print 段没有把它切回 light。表单控件因此走 UA 的深色主题（浅色文字），而打印默认不输出背景色 → **浅色文字画在白纸上** |
+| ③ | Config | 打印只出「基础」页签的内容 | tab 面板非当前页签是 `display:none`，打印沿用屏幕状态。这一条属于**语义选择**（打印当前页签是合理的），但用户若要打印整份配置就得先点一遍，值得在页面上加一句提示，不算缺陷本体 |
+
+①的修法与 7.10.23 里把环心总数改成 HTML 覆盖层是同一个思路：**能交给 CSS 管的就不要留在 canvas 里**。要么把 legend 换成 HTML（颜色跟着 `--chart-legend` 走，屏幕/打印/换肤自动对），要么监听 `matchMedia('print')` 的 change 事件重设 `legend.labels.color` 再 `update('none')`——前者更彻底，后者改动小但要确认 Edge 打印时该事件真的会触发（本批没验）。
+
+②的修法是一行：print 段加 `:root { color-scheme: light !important }`（或对 `input,select,textarea` 单独覆盖）。
+
+#### 三、一条与打印有关的机制更正
+
+上一批写「打印时 canvas 不会重绘」。实测：**当容器尺寸变化时会重绘**——print 媒体下 `.chart-box-ring` 的 canvas 从 480×340 变成 712×258，Chart.js 的响应式 resize 触发了重绘（`arcOuterR` 122 → 89，`arcX` 240 → 356）。所以准确说法是：**尺寸不变时不重绘，尺寸一变就会重绘**。这解释了为什么环形扇区在真 PDF 里有、而颜色仍是屏幕色——重绘用的是创建时的颜色快照，不是 print 段的 CSS 变量。
+
+#### 四、两个代码缺陷的方案
+
+上一批记账的两个真缺陷（熔断器开口仍重试、`stop` 等退避）已单独出方案，见仓库根 `熔断与停止语义修复方案.md`。查过 `README` 与 `项目结构思维导图.txt`：`retryPolicy.maxRetries` 被 DI 配置覆盖这件事**记过且已修**（`runMaxRetries` + `ApplyRetryPolicy`），熔断在引擎层「开口即判终局」也记过（本文件后文与思维导图均有）；但「下载器内循环要不要采纳熔断结论」「`stop` 要不要穿透到退避等待」这两条**没有既有设计**，属于本方案新增。
+
+补一条容易误判的事实：本批实测里看到的 `attempt 4 / attempt 5` **不是 `maxRetries` 那个坑复发**，而是 `control/start` 没带请求体时 `maxRetries` 取到了配置默认值 3，叠加死信 TTL 重投让 attempt 重新起算。判断这类问题时先看请求体有没有 `retryPolicy`。
+
+#### 五、验收与产物
+
+- Edge 真 PDF 三份：`D:\Work\_run126\home.pdf`（157062 B，2 页）、`err.pdf`（140522 B）、`cfg.pdf`（122296 B）
+- canvas 判定页：`canvas-test.html` → `canvas-edge.pdf`（81353 B，6.4 s）；chromium 侧 60 s 未退出，强杀
+- 9 色图例几何：屏幕 480×340 / print 712×258，`legendHitBoxes` top 均单一值
+- 同步页对照：`--disable-sync` 关=1 个 target、开=2 个 target（第 4.5 秒出现）
+- 构建 0 错，单测 1224 通过 / 0 失败，脱敏 460 文件 0 命中
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。

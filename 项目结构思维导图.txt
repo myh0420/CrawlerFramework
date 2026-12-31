@@ -1757,3 +1757,18 @@ CrawlerMonitor
 12. 工具链三个坑：Edge 带新 --user-data-dir 起 headless 会弹「同步确认」页（edge://sync-confirmation-dialog/）占满视口，必须加 --disable-sync，否则 CDP 读到的 DOM 是空的（title=""、canvas:false），会误判成页面没渲染；chromium-1148 的 Page.printToPDF 会挂死（2 分钟无返回，与命令行 --print-to-pdf 同病）；Edge headless 在 CDP 下 Page.navigate 后 Runtime.evaluate 返回空，导航不稳。本机做打印取证只能用「print 媒体 + 截图」。
 13. 边界：--print-to-pdf 会清空 canvas 且不派发 beforeprint，所以命令行 PDF 里趋势图与环形图扇区都空白；但 print 渲染截图证明 canvas 本身能出版，手动派发也证明处理器有效 —— 真实浏览器 Ctrl+P 路径正确，命令行路径验不了。只重打了 Home/Index 的 PDF，ErrorStats/Config 未重打（列结构不同、未受影响）。
 14. 收尾：关壳、清 chromium（用户 Edge 31 个进程未碰）、构建 0 错、单测 1224 通过 0 失败、脱敏 460 文件 0 命中。构建前必须先停 CrawlerMonitor/CrawlerDesktop，否则 MSB 文件锁会把 build 挂住 5 分钟以上无输出。
+
+【第126项】把上一批 5 条「据实未验证」逐条验掉 + 出两个代码缺陷的方案
+1. canvas 打印空白：证伪。Edge --print-to-pdf 打自带绘制的测试页，红块 / 蓝圆 / 白字全在（canvas-edge.pdf 81353 B）；ErrorStats 环形图在真 PDF 里正常出版（err.pdf 140522 B，环心「2 / 错误总计」可读）。上一批「命令行 PDF 必清空 canvas」作废 —— 那两次空白是空数据 + 页面未就绪（漏 --virtual-time-budget 那次打出的是空数据页）。
+2. 同步确认页：机制修正。业务页从 t=0 就是 page target，约 4 秒后追加第二个 target edge://sync-confirmation-dialog/（标题「我们现在正在你的所有设备上同步你的浏览数据」）；按「最后一个 page target」取就会取错。带 --disable-sync 时全程只有 1 个 target。
+3. chromium 挂死属实：--print-to-pdf 60 秒未退出，强杀 PID 15464。但 Edge 的 Page.navigate 既不挂死也不断 ws（navigateOk=true）；「evaluate 返回空」真因是旧 contextId 在导航后失效，CDP 返回的是 error，代码把「无 result」当成了「空值」。
+4. 打印取证正确姿势（新增）：启动时直接带 URL → 轮询 /json/list 等 page target 的 title 非空（url 先变成目标地址，title 才是文档就绪信号）→ Runtime.enable → 从 executionContextCreated 事件取 contextId 并校验 origin → 每次 Runtime.evaluate 必带 contextId（不带时 title=""、location.href=about:blank、typeof Chart undefined，重试 5 次结果一致）。
+5. PowerShell 坑：ClientWebSocket.ReceiveAsync 一旦被 CancellationToken 取消，连接进 Aborted 且不可再用；不能靠「短超时 + catch break」轮询事件，要在等自己响应时顺带把事件收进列表。
+6. 9 色图例：屏幕态（canvas 480×340）与 print 态（712×258）都是 1 行 —— legendHitBoxes 的 top 屏幕全为 318、print 全为 236，各自单一值。上一批「屏幕两行 / print 一行是正常差异」作废。
+7. 机制更正：print 下容器尺寸会变（480×340 → 712×258），Chart.js 响应式 resize 会重绘（arcOuterR 122→89、arcX 240→356）。所以「打印时 canvas 不重绘」只在尺寸不变时成立；重绘用的是创建时的颜色快照，不读 print 段的 CSS 变量。
+8. 新缺陷①（未修）：ErrorStats 纸上图例几乎看不见 —— legend 颜色是创建时 cssVar('--chart-legend') 的快照，#94a3b8 落在白纸上对比度约 2.6:1，低于小字 4.5 下限。修法同环心：改成 HTML 图例，或监听 matchMedia('print') 的 change 重设颜色（后者是否触发未验）。
+9. 新缺陷②（未修）：Config 打印后输入框数值几乎不可读 —— console.css 第 13 行 :root{color-scheme:dark}，print 段没切回 light，表单控件走 UA 深色主题（浅色文字），而打印默认不输出背景 → 浅色文字画在白纸上。修法一行：print 段加 color-scheme: light !important。
+10. 新缺陷③（语义选择，不算缺陷）：Config 打印只出当前页签内容（其余 display:none），要打整份配置得先点一遍，值得在页面加一句提示。
+11. 误判澄清：实测里的 attempt 4 / attempt 5 不是 maxRetries 坑复发，而是 control/start 未带请求体 → maxRetries 取到配置默认值 3，叠加死信 TTL 重投让 attempt 重新起算。判断这类问题先看请求体有没有 retryPolicy。
+12. 两个代码缺陷的方案：仓库根新增《熔断与停止语义修复方案.md》。文档里 maxRetries 被 DI 配置覆盖这件事记过且已修（runMaxRetries + ApplyRetryPolicy），熔断在引擎层「开口即判终局」也记过；但「下载器内循环要不要采纳熔断结论」「stop 要不要穿透到退避等待」没有既有设计，属本方案新增。根因两处：AdvancedDownloader.cs 第 1632 行 else if (CanAutoRecover) 把熔断返回的 false 翻回 true；第 1681 行 await Task.Delay(delay) 不接收取消令牌，StopCoreAsync 只能靠第 477 行的 30 秒兜底。
+13. 产物：D:\Work\_run126\ 下 home.pdf 157062 B、err.pdf 140522 B、cfg.pdf 122296 B、canvas-edge.pdf 81353 B、canvas-test.html、probe.ps1、readme-snippet.md。
