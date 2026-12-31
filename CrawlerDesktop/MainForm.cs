@@ -320,7 +320,10 @@ body{display:flex;align-items:center;justify-content:center;background:#0b1119;
         var progress = new Progress<string>(text => _overlay.Text = text);
 
         // 先放后端跑起来，不等内核。EnsureBackendAsync 是 async 方法，异常都在 Task 里，这里不会同步抛出。
-        var backendTask = _backend.EnsureBackendAsync(progress, CancellationToken.None);
+        // 必须丢给线程池：直接在 UI 线程上发起的话，方法内部每个 await 的续体都要排回 UI 线程，
+        // 而紧接着的 WebView2 初始化正在占着 UI 线程，于是"并行"实际退化成"内核跑完才轮到后端"——
+        // 实测后端进程要到 8.6 秒才出现，就是这样被挤住的。
+        var backendTask = Task.Run(() => _backend.EnsureBackendAsync(progress, CancellationToken.None));
 
         try
         {

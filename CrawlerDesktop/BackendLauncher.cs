@@ -62,10 +62,12 @@ internal sealed class BackendLauncher : IDisposable
         {
             using var client = new TcpClient();
 
-            // ConnectAsync 返回 ValueTask，没有 WaitAsync 重载，先转 Task 再加超时
+            // ConnectAsync 返回 ValueTask，没有 WaitAsync 重载，先转 Task 再加超时。
+            // 250ms 足够：探的是本机回环，正常结果（成功或 RST 拒绝）都在毫秒级返回；
+            // 拖到超时说明这个端口在静默丢包，那本来也等于"没人听"，没必要再等下去。
             await client.ConnectAsync("127.0.0.1", port, cancellationToken)
                 .AsTask()
-                .WaitAsync(TimeSpan.FromMilliseconds(700), cancellationToken)
+                .WaitAsync(TimeSpan.FromMilliseconds(250), cancellationToken)
                 .ConfigureAwait(false);
 
             return client.Connected;
@@ -110,6 +112,15 @@ internal sealed class BackendLauncher : IDisposable
         var candidates = DesktopBackendLocator.CandidatePorts(_appDir);
         foreach (var candidate in candidates)
         {
+            // 先做 TCP 预检再发 HTTP：端口根本没人监听时，HTTP 探活会白等满 3 秒超时。
+            // 实测这台机器上 5000 端口是「静默丢包」而不是"拒绝"，一次 HTTP 探活 2.1 秒，
+            // 两个候选叠加就把启动拖慢到 5.7 秒——日志里"桌面壳启动后端"那一行比壳进程
+            // 创建晚 5.7 秒，就是这段。TCP 预检上限 250ms，端口没人听时直接跳过。
+            if (!await IsPortListeningAsync(candidate, cancellationToken).ConfigureAwait(false))
+            {
+                continue;
+            }
+
             if (await IsBackendHealthyAsync(candidate, cancellationToken).ConfigureAwait(false))
             {
                 _port = candidate;
