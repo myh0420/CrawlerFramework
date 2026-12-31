@@ -1473,7 +1473,18 @@ html[data-skin="ember"] { background: #120d09; }
 [data-skin="comic"] .error-table th {
     background: #14110c;
     color: #fffdf6;
+    /* 第 123 项实测：这张黑底表头里的字仍是黑的，几乎读不出来。
+       基础规则 .url-table th 还带着 -webkit-text-fill-color 之外的继承链，
+       这里把填充色也一并钉死，别让别的 skin 段或渐变字残留盖回来。 */
+    -webkit-text-fill-color: #fffdf6;
     border-bottom: 2px solid #14110c;
+}
+
+/* 页脚「关于」在 comic 下是粉红色，像报错链接。改成墨色 + 下划线。 */
+[data-skin="comic"] .app-footer a {
+    color: #14110c;
+    text-decoration: underline;
+    text-underline-offset: 2px;
 }
 
 [data-skin="comic"] .table-clean td,
@@ -1648,15 +1659,20 @@ html[data-skin="ember"] { background: #120d09; }
     --chart-2: #c4712a;
     --chart-fill-1: rgba(47, 122, 107, .12);
     --chart-fill-2: rgba(196, 113, 42, .10);
-    --et-network: #2f7a6b;
-    --et-parse: #35784a;
-    --et-antibot: #b3372f;
-    --et-timeout: #96600a;
-    --et-storage: #6b5b9c;
-    --et-config: #4c7a3f;
-    --et-concurrency: #9c5b2a;
-    --et-http: #9c3d70;
-    --et-other: #5f706c;
+    /* 这 9 个色既是标签底色（配白字），也是环形图的扇区色。
+       所以不能只按"白字够黑"来压暗 —— 第 123 项实测发现：原来那组（#2f7a6b/#35784a/#4c7a3f…）
+       为了白字把三个绿压成同一档暗绿，9 类齐全时环上三块绿几乎分不开。
+       这一版按色相均匀拉开（青蓝→绿→红→金→紫→黄绿→橙棕→洋红→灰蓝），
+       同时每个色的白字对比度仍 ≥5.2（实测见 README 7.10.22）。 */
+    --et-network: #1c6f8f;
+    --et-parse: #2f7a3f;
+    --et-antibot: #ab3327;
+    --et-timeout: #8a6600;
+    --et-storage: #57459c;
+    --et-config: #6d7a0f;
+    --et-concurrency: #a04d19;
+    --et-http: #a52a70;
+    --et-other: #55656f;
     --et-ink: #ffffff;
     --et-other-ink: #ffffff;
 }
@@ -1840,8 +1856,10 @@ html[data-skin="ember"] { background: #120d09; }
 [data-skin="paper"] .form-label,
 [data-skin="paper"] .field-row .field-label { color: #2c3a37; }
 
+/* 原来是 #7d8c88，在米白底 #f6f3ec 上只有 3.18:1（第 123 项实测），
+   低于小字 4.5 的下限。改用与 --text-3 同值的 #5c6c68 = 4.97:1。 */
 [data-skin="paper"] .form-text,
-[data-skin="paper"] .hint { color: #7d8c88; }
+[data-skin="paper"] .hint { color: #5c6c68; }
 
 [data-skin="paper"] .nav-tabs { background: #f1ece2; border: 1px solid #e0d9c9; }
 
@@ -2090,6 +2108,166 @@ html[data-skin="ember"] { background: #120d09; }
 [data-skin="paper"] .skin-dot { border: 1px solid #c8c0ae; }
 [data-skin="paper"] .skin-dot.is-active { box-shadow: 0 0 0 2px #2f7a6b; }
 
+/* 第五个圆点「跟随系统」：左深右浅，一眼看出是"看系统脸色"的那个 */
+.skin-dot-auto { background: linear-gradient(135deg, #070b10 0 46%, #f6f3ec 54% 100%); }
+[data-skin="comic"] .skin-dot-auto { background: linear-gradient(135deg, #14110c 0 46%, #fffdf6 54% 100%); }
+
 @media (max-width: 860px) {
     .skin-switch { margin-left: 0; order: 3; }
 }
+
+/* ===================================================================
+   换皮肤时的 120ms 淡入
+   =================================================================== */
+
+/* 只在切换那一瞬间由 JS 挂到 <html> 上，130ms 后摘掉 —— 平时一点过渡都不留，
+   不会让 hover、进度条这些已有的动效变粘。
+
+   用 transition-property 逐个列属性而不是 transition 简写：简写会把 .card:hover 的
+   transform 过渡一起冲掉，那 120ms 里鼠标正好在卡片上时手感会变硬。
+   transition-property 只留颜色/描边/阴影，几何属性完全不受影响。
+
+   prefers-reduced-motion 分支不用另写：文件前面那条 `* { transition: none !important }`
+   会把它盖掉，系统开了「减少动态效果」的用户拿到的仍是硬切。 */
+html.skin-fade,
+html.skin-fade body,
+html.skin-fade *:not(script):not(style):not(link) {
+    transition-property: background-color, background-image, border-color, color, box-shadow, fill, stroke, opacity;
+    transition-duration: .12s;
+    transition-timing-function: ease-out;
+}
+
+/* ===================================================================
+   打印
+   =================================================================== */
+
+/* 纸是无彩的：四套皮肤（尤其暗色霓虹与漫画网点）在纸上是纯浪费墨。
+   这里统一压成白底黑字 + 细线框，并显式干掉渐变字 ——
+   渐变字是 background-clip:text + text-fill-color:transparent，
+   不显式改回来的话打印出来是「白字白纸」，等于整页标题消失。 */
+@media print {
+    @page {
+        margin: 12mm;
+    }
+
+    html,
+    html[data-skin],
+    html[data-skin="comic"],
+    html[data-skin="paper"],
+    html[data-skin="ember"],
+    body {
+        background: #fff !important;
+        color: #111 !important;
+    }
+
+    /* 屏幕上的装饰与交互：纸上没有意义 */
+    .app-nav,
+    .app-footer,
+    .skin-switch,
+    .hero-actions,
+    .no-print {
+        display: none !important;
+    }
+
+    .page {
+        max-width: none !important;
+        padding: 0 !important;
+    }
+
+    /* 发光、网点、硬投影、扫描线一律不留 */
+    *,
+    *::before,
+    *::after {
+        box-shadow: none !important;
+        text-shadow: none !important;
+        animation: none !important;
+        transition: none !important;
+        background-image: none !important;
+    }
+
+    /* 上面那条 `*` 的 specificity 是 0，压不住各皮肤自己的
+       `[data-skin="paper"] .card { box-shadow: … !important }`（0,2,0）。
+       第 123 项实测就撞在这个坑上：pCardShadow 仍是
+       `inset #fff 0 1px, rgba(23,33,31,.45) 0 22px -16px`，纸上卡片右边带一道硬影。
+       这里用 html[data-skin] 抬到 0,2,1 再盖一次。 */
+    html[data-skin] .card,
+    html[data-skin] .panel,
+    html[data-skin] .card:hover,
+    html[data-skin] .panel:hover,
+    html[data-skin] .card::before,
+    html[data-skin] .panel::before {
+        box-shadow: none !important;
+        background-image: none !important;
+    }
+
+    .card,
+    .panel,
+    .stat-item,
+    .chart-box,
+    .table-wrap,
+    .doc-list,
+    .doc-p {
+        background: #fff !important;
+        border: 1px solid #999 !important;
+        border-radius: 0 !important;
+        break-inside: avoid;
+    }
+
+    /* 标题与指标数字的渐变字必须退回实色 */
+    .page-head h1,
+    .hero-state-text,
+    .stat-value,
+    h1,
+    h2,
+    h3,
+    p,
+    span,
+    li,
+    label,
+    td,
+    th,
+    a {
+        color: #111 !important;
+        -webkit-text-fill-color: #111 !important;
+        background-clip: border-box !important;
+        -webkit-background-clip: border-box !important;
+    }
+
+    .subtitle,
+    .text-muted,
+    .app-nav-links,
+    .panel-sub {
+        color: #555 !important;
+        -webkit-text-fill-color: #555 !important;
+    }
+
+    /* 表头在屏幕上是黑底白字（comic）或深底浅字，纸上改成浅灰底 + 黑字并加框线 */
+    .url-table th,
+    .error-table th,
+    .table-clean th,
+    thead th {
+        background: #f0f0f0 !important;
+        color: #111 !important;
+        -webkit-text-fill-color: #111 !important;
+        border-bottom: 1px solid #999 !important;
+    }
+
+    .url-table td,
+    .error-table td,
+    .table-clean td,
+    tbody td {
+        border-bottom: 1px solid #ddd !important;
+    }
+
+    /* 图表给纸留够高度，不然 canvas 会被压成一条 */
+    .chart-box,
+    .chart-box-ring {
+        height: 260px !important;
+        max-width: 100% !important;
+    }
+
+    a {
+        text-decoration: underline;
+    }
+}
+

@@ -2481,6 +2481,33 @@ Exception: 桌面壳退出后后端 CrawlerMonitor 仍在运行
 
 > **边界与未验证**：① CI 上跑的是 `windows-latest`，冒烟成功只证明 Windows Server 2022/2025 环境能跑，**没在真实 Win10 / Win11 用户机上静默装一遍**；② 安装包的「未知发布者」SmartScreen 提示无法在本地验证（未签名就是会提示），只能靠说明文档兜住；③ CI 出的包和本机出的包**字节不一定相同**（编译器环境差异），所以只有 CI 那份是「被 CI 冒烟验过的」，本机那份仅用于提前发现问题；④ 桌面壳在真正的「无桌面会话」环境（如 Server Core）下会不会起不来、降级分支是否真能生效，未实测；⑤ 安装包内 `.playwright` 目录只有驱动没有浏览器，装完「动态渲染」会显示 Unavailable —— 这次在本机 `$env:TEMP` 里跑冒烟时它显示 Ok，因为本机全局设了 `PLAYWRIGHT_BROWSERS_PATH`，**不能据此认为用户机上也是 Ok**。
 
+### 7.10.22 把 6 条「未验证」验掉：顺带修出 5 个真缺陷
+
+上一批收尾时列了 6 条没验的账。这一批逐条验，验的过程里撞出 5 个真问题，一并修了。结论如下。
+
+| 上批列的未验证项 | 这次验的方式 | 结果 |
+|---|---|---|
+| 皮肤切换是硬切，没有过渡动画 | 探针点另一个皮肤圆点，读 `transition-property` / `transition-duration` / 类是否挂上又摘掉 | 已加 120ms 淡入：`transDur=0.12s`，`transProp` 列的是 `background-color, background-image, border-color, color, box-shadow, fill, stroke, opacity`（逐个列，不用 `transition` 简写，免得冲掉 `.card:hover` 的 transform）；点后 `skin-fade` 在场、260ms 后已摘 |
+| 只在 chromium 里看的，桌面壳 WebView2 里没截图 | 试过 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 走 CDP | **仍未验**，见文末边界 |
+| 环形图 9 类齐全时的分隔缝、图例折行、9 色标签 | 探针往页面里持续注入 9 类分布（页面自己每 10s 刷新，单次注入会被刷掉） | 9 色环 + 图例折两行（8+1）+ 中文标签，四套皮肤都验了；**paper 的 9 色在这里被判不合格**，已改配色（见下） |
+| paper / ember 下表单校验态（红框） | 把一个数字字段改成越界值，走页面自己的 `saveConfig()` 真触发后端 400 | 页面**没有字段级红框**，只有一条 `.alert-danger` 提示条；四套皮肤下都验了对比度；paper 的辅助文字被判不达标，已改（见下） |
+| comic 网点在 4K / 高分屏下会不会显脏 | `--window-size=3840,2400` 直接截 | 不脏：网点是固定半径，屏幕越宽点越细，整体偏浅米色，比 1440 下更干净 |
+| 没有打印样式 | 本机 `chrome --print-to-pdf` 会挂死（17 个实例全卡），改成把 `@media print` 的内层规则搬到屏幕上取值 | 已有打印样式并验到：导航/皮肤圆点 `display:none`、`h1` 的 `-webkit-text-fill-color` 从 `rgba(0,0,0,0)` 改成 `rgb(17,17,17)`（渐变字不退回实色就是「白字白纸」）、白底黑字、表头浅灰底黑字；**卡片硬阴影没被盖住**，已修（见下） |
+
+这一批修掉的 5 个真缺陷：
+
+| # | 现象 | 根因 | 修法 |
+|---|---|---|---|
+| 1 | 9 类齐全时 paper 的环形图「糊成一团」 | 一套 `--et-*` 同时当「标签底色（要够深放白字）」和「环形图扇区（要够鲜明）」，为了白字把三个绿压成同一档暗绿 | 按色相均匀重排 9 色（青蓝→绿→红→金→紫→黄绿→橙棕→洋红→灰蓝），白字对比度实测最低 4.73（`config` `#6d7a0f`），全部 ≥4.5 |
+| 2 | paper 的辅助说明字偏淡 | `[data-skin="paper"] .form-text/.hint` 被硬写成 `#7d8c88`，在米白底 `#f6f3ec` 上只有 **3.18:1** | 改成与 `--text-3` 同值的 `#5c6c68` = **4.97:1** |
+| 3 | 打印出来卡片右边带一道硬影 | print 段的 `* { box-shadow: none !important }` specificity 只有 0，压不住各皮肤的 `[data-skin="paper"] .card { box-shadow: … !important }`（0,2,0） | print 段改用 `html[data-skin] .card/.panel(:hover, ::before)` 抬到 0,2,1 再盖一次，实测 `pCardShadow=none` |
+| 4 | 抓了 10 个 URL，首页仍显示 0、已抓取网址空 | 初始化 5 步串在一条 `await` 链上，`DOMContentLoaded` 的 async 没有外层 catch，**前面任一步抛异常，后面全被静默跳过**；「已抓取网址」表只由 SignalR 的 `CrawlCompleted` 逐条插行，没有回溯来源 | 5 步各自包 `safeStep` 互不阻断，并把不依赖连接的 `refreshServerStatus` 提到最前；表格用 `statistics.recentUrls` 铺一次历史（只在空态时铺，不覆盖实时行）。实测 `domTotalBefore` 从 0 变 10 |
+| 5 | comic 的黑底表头里字也是黑的，几乎读不出来；页脚「关于」是粉红链接像报错 | 表头填充色被继承链盖回；页脚 `a` 吃的是全局 accent | 表头补 `-webkit-text-fill-color: #fffdf6`；页脚链接改墨色 + 下划线 |
+
+为了验「有真实抓取数据时的观感」，用 `/api/config` 把种子指向本机页面（`http://127.0.0.1:5199/Home/Index`、`allowedDomains=127.0.0.1`、`maxPages=40`、`depth=2`），真跑了一轮：`totalUrls=10`、`recentUrls=8`、内存 13–26 MB。**这一轮还暴露两个口径问题，没改**（见下「边界与未验证」）。
+
+> **边界与未验证**：① **桌面壳 WebView2 里仍未截图**——`omni_device_use` 截桌面壳窗口在本机两次超时（`TASK_TIMEOUT`/`DEADLINE_EXCEEDED`），`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 走 CDP 这条路没试通，所以「四套皮肤在 WebView2 内核里长得一样」仍属推断（WebView2 与 Chromium 同内核，风险低但不等于验过）。② **打印只验了样式，没产出真 PDF**：本机 `chrome --print-to-pdf` 把 17 个实例挂死（已按可执行文件路径精确清掉，没碰用户浏览器），改用「把 `@media print` 规则搬到屏幕」取证，等价于样式正确，但**不等于真实分页/边距/切页位置验过**。③ **图表 canvas 内容不受打印 CSS 影响**：图例文字仍是屏幕配色，在纸上偏淡；要修得加 `beforeprint` 重绘，本批未做。④ **皮肤切换的 120ms 中间态抓不到**：无头浏览器不推进 CSS transition，只验到「过渡属性与时长已生效、类挂上又摘掉」，中间帧像素未取证。⑤ **两个口径问题未改**：`statistics.totalUrls`（累计 URL 数，含仅发现未抓的）与 `/status` 的 `processedCount`（本轮已处理）会写同一个 `#totalUrls` 元素，后写的覆盖前写的 —— 实测同一页面上「已抓取总数 10」与「已处理 0」并列，容易让人以为数据丢了；；另外 `/api/Monitor/statistics` 把 `recentUrls[].downloadResult.content`（整页 HTML）也序列化进响应，实测 185 KB，页面每 5s 拉一次，属浪费。⑥ **4K 只验了布局，没验真机缩放**：用 `--window-size=3840,2400` 模拟，`--force-device-scale-factor` 在本机会静默失败，所以「150% / 200% 系统缩放下的观感」未验。⑦ 抓本地 loopback 页面时 `enableAntiBotDetection=true` 会被判反爬（本轮第一次抓被拦 1 次），为造数据临时关掉；这是启发式判断，不是缺陷，但**内网/本机站点会被误判**这点值得后面单独看。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。

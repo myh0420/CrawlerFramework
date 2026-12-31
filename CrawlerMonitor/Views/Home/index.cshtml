@@ -244,13 +244,25 @@
         // 初始化：先连上再请求状态，否则首次 invoke 必然失败（以前这里没 await，异常被 catch 吞掉）
         document.addEventListener('DOMContentLoaded', async function() {
             initializeChart();
-            await loadCapabilities();
-            await loadExtractionAlerts();
-            await connectSignalR();
-            await loadInitialData();
-            await refreshServerStatus();
+            // 服务端统计不依赖 SignalR：先拉一次。原先这一步排在链条最后，
+            // 只要前面任何一步 await 抛异常（DOMContentLoaded 的 async 没有外层 catch），
+            // 后续就全被跳过 —— 第 123 项实测：抓了 10 个 URL，首页仍显示 0、最近活动也是空。
+            await safeStep('refreshServerStatus', refreshServerStatus);
+            await safeStep('loadCapabilities', loadCapabilities);
+            await safeStep('loadExtractionAlerts', loadExtractionAlerts);
+            await safeStep('connectSignalR', connectSignalR);
+            await safeStep('loadInitialData', loadInitialData);
             setInterval(updateStatistics, 5000);
         });
+
+        // 每步各自兜底：一步失败不该让后面的步骤全部不执行
+        async function safeStep(name, fn) {
+            try {
+                await fn();
+            } catch (error) {
+                console.error('[init] ' + name + ' 失败：', error);
+            }
+        }
 
         // 改版告警：后端在"同一字段连续 N 页取不到"时才给 structureAlerts，
         // 页面只负责把它摆到最显眼的位置，别让用户翻错误统计才发现数据是空的
@@ -530,6 +542,10 @@
                 document.getElementById('totalUrls').textContent = totalUrls;
                 document.getElementById('memoryUsage').textContent = Math.round(usedMemory);
 
+                // 刷新页面后「已抓取网址」原本会一直空着：这张表只由 SignalR 的 CrawlCompleted 逐条插行，
+                // 没有回溯来源。statistics 就带着 recentUrls，用它铺一次历史（只在空态时铺，不覆盖实时行）。
+                seedUrlListFromRecent(data.recentUrls ?? data.RecentUrls ?? []);
+
                 const now = new Date().toLocaleTimeString();
                 statsData.timestamps.push(now);
                 statsData.memory.push(usedMemory);
@@ -704,6 +720,26 @@
             const entries = logContainer.getElementsByClassName('log-entry');
             if (entries.length > 100) {
                 entries[0].remove();
+            }
+        }
+
+        // 用 statistics 里的 recentUrls 铺一次历史行；只在表格还是空态时铺，
+        // 实时 SignalR 插入的行不会被这里覆盖。
+        function seedUrlListFromRecent(list) {
+            if (!document.getElementById('urlListEmpty')) return;
+            if (!Array.isArray(list) || list.length === 0) return;
+            const emptyRow = document.getElementById('urlListEmpty');
+            if (emptyRow) emptyRow.remove();
+            const items = list.slice(0, 20).reverse();
+            for (const item of items) {
+                const req = item.request ?? item.Request ?? {};
+                const dl = item.downloadResult ?? item.DownloadResult ?? {};
+                updateUrlList({
+                    url: req.url ?? req.Url,
+                    isSuccess: dl.isSuccess ?? dl.IsSuccess ?? true,
+                    contentType: dl.contentType ?? dl.ContentType,
+                    contentLength: dl.contentLength ?? dl.ContentLength
+                });
             }
         }
 

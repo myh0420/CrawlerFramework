@@ -1,22 +1,32 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-skin="cyan">
+<html lang="zh-CN" data-skin="cyan" data-skin-mode="cyan">
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark light" />
     <meta name="theme-color" content="#070b10" />
     <title>@(ViewData["Title"] is null ? "CrawlerFramework" : ViewData["Title"] + " · CrawlerFramework")</title>
-    @* 皮肤必须在首屏绘制前定好，否则会闪一下默认配色。这里只读 localStorage，不做别的。 *@
+    @* 皮肤必须在首屏绘制前定好，否则会闪一下默认配色。这里只读 localStorage，不做别的。
+       auto 表示跟随系统深浅色：dark → cyan，light → paper。解析在早期脚本里就做掉，
+       避免先画暗色再翻成浅色那一下闪烁。 *@
     <script>
         (function () {
-            var allowed = ['cyan', 'comic', 'paper', 'ember'];
+            var allowed = ['cyan', 'comic', 'paper', 'ember', 'auto'];
             var theme = { cyan: '#070b10', comic: '#f5efe0', paper: '#f6f3ec', ember: '#120d09' };
+            function resolve(mode) {
+                if (mode !== 'auto') { return mode; }
+                try {
+                    return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'paper' : 'cyan';
+                } catch (e) { return 'cyan'; }
+            }
             try {
                 var saved = window.localStorage.getItem('cf-skin');
                 if (saved && allowed.indexOf(saved) !== -1) {
-                    document.documentElement.setAttribute('data-skin', saved);
+                    var actual = resolve(saved);
+                    document.documentElement.setAttribute('data-skin', actual);
+                    document.documentElement.setAttribute('data-skin-mode', saved);
                     var meta = document.querySelector('meta[name="theme-color"]');
-                    if (meta) { meta.setAttribute('content', theme[saved] || '#070b10'); }
+                    if (meta) { meta.setAttribute('content', theme[actual] || '#070b10'); }
                 }
             } catch (e) { /* 隐私模式下 localStorage 不可用，保持默认皮肤 */ }
         })();
@@ -50,6 +60,8 @@
                         style="background:linear-gradient(135deg,#f6f3ec,#2f7a6b)"></button>
                 <button type="button" class="skin-dot" data-skin-set="ember" title="琥珀工业" aria-label="琥珀工业"
                         style="background:linear-gradient(135deg,#fcd34d,#b45309)"></button>
+                @* 第五个：跟随系统。浅色系统用纸墨、深色系统用暗色霓虹；点过上面四个具体皮肤就永久覆盖它 *@
+                <button type="button" class="skin-dot skin-dot-auto" data-skin-set="auto" title="跟随系统深浅色" aria-label="跟随系统深浅色"></button>
             </div>
         </div>
     </header>
@@ -70,7 +82,8 @@
         (function () {
             var root = document.documentElement;
             var dots = document.querySelectorAll('.skin-dot');
-            var SKINS = ['cyan', 'comic', 'paper', 'ember'];
+            // 前四个是具体皮肤，第五个 auto 由系统深浅色决定实际用哪个
+            var SKINS = ['cyan', 'comic', 'paper', 'ember', 'auto'];
 
             function cssVar(name, fallback) {
                 var v = getComputedStyle(root).getPropertyValue(name).trim();
@@ -91,37 +104,71 @@
                 };
             };
 
-            function markActive(skin) {
+            // auto 在浅色系统解析成 paper，深色系统解析成 cyan
+            function resolve(mode) {
+                if (mode !== 'auto') { return mode; }
+                try {
+                    return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'paper' : 'cyan';
+                } catch (e) { return 'cyan'; }
+            }
+
+            function markActive(mode) {
                 for (var i = 0; i < dots.length; i++) {
-                    dots[i].classList.toggle('is-active', dots[i].getAttribute('data-skin-set') === skin);
+                    dots[i].classList.toggle('is-active', dots[i].getAttribute('data-skin-set') === mode);
                 }
             }
 
             // 浏览器 UI 的底色也跟着换（WebView2 边框、地址栏在贴边时会露出这条）
             var THEME_COLORS = { cyan: '#070b10', comic: '#f5efe0', paper: '#f6f3ec', ember: '#120d09' };
-            function syncThemeColor(skin) {
+            function syncThemeColor(actual) {
                 var meta = document.querySelector('meta[name="theme-color"]');
-                if (meta) { meta.setAttribute('content', THEME_COLORS[skin] || '#070b10'); }
+                if (meta) { meta.setAttribute('content', THEME_COLORS[actual] || '#070b10'); }
             }
 
-            function apply(skin) {
-                if (SKINS.indexOf(skin) === -1) { skin = 'cyan'; }
-                root.setAttribute('data-skin', skin);
-                try { window.localStorage.setItem('cf-skin', skin); } catch (e) { }
-                markActive(skin);
-                syncThemeColor(skin);
+            // animate：切换时挂 120ms 淡入。首屏初始化不传，避免刚打开就闪一下
+            function apply(mode, animate) {
+                if (SKINS.indexOf(mode) === -1) { mode = 'cyan'; }
+                var actual = resolve(mode);
+                var changed = actual !== root.getAttribute('data-skin');
+
+                if (animate && changed) {
+                    // 先把 class 挂上并刷一次样式，transition-property 才在属性变更前生效，
+                    // 否则同一帧里改属性浏览器会当成「没有起点」，直接硬切
+                    root.classList.add('skin-fade');
+                    void root.offsetHeight;
+                    window.setTimeout(function () { root.classList.remove('skin-fade'); }, 130);
+                }
+
+                root.setAttribute('data-skin', actual);
+                root.setAttribute('data-skin-mode', mode);
+                try { window.localStorage.setItem('cf-skin', mode); } catch (e) { }
+                markActive(mode);
+                syncThemeColor(actual);
                 try {
-                    window.dispatchEvent(new CustomEvent('cf:skinchange', { detail: { skin: skin } }));
+                    window.dispatchEvent(new CustomEvent('cf:skinchange', { detail: { skin: actual, mode: mode } }));
                 } catch (e) { }
             }
 
             for (var i = 0; i < dots.length; i++) {
                 dots[i].addEventListener('click', function () {
-                    apply(this.getAttribute('data-skin-set'));
+                    apply(this.getAttribute('data-skin-set'), true);
                 });
             }
 
-            markActive(root.getAttribute('data-skin') || 'cyan');
+            // 选了 auto 的人，系统深浅色一变就跟着换（不写 localStorage，那是选择本身）
+            if (window.matchMedia) {
+                try {
+                    var mq = window.matchMedia('(prefers-color-scheme: light)');
+                    var onSchemeChange = function () {
+                        if (root.getAttribute('data-skin-mode') === 'auto') { apply('auto', true); }
+                    };
+                    if (mq.addEventListener) { mq.addEventListener('change', onSchemeChange); }
+                    else if (mq.addListener) { mq.addListener(onSchemeChange); }
+                } catch (e) { }
+            }
+
+            var initialMode = root.getAttribute('data-skin-mode') || 'cyan';
+            markActive(initialMode);
             syncThemeColor(root.getAttribute('data-skin') || 'cyan');
         })();
     </script>
