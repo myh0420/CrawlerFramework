@@ -2163,6 +2163,18 @@ html.skin-fade *:not(script):not(style):not(link) {
         --text-3: #555 !important;
         --chart-legend: #333 !important;
         --surface-solid: #fff !important;
+        /* 第 126 项：根上是 color-scheme: dark，表单控件因此按 UA 的深色主题出图（浅色文字），
+           而打印默认不输出背景色 —— 纸上是"浅色文字画在白纸上"，配置项的当前值几乎读不出来。
+           这里切回 light，再给控件显式上色兜一层底。 */
+        color-scheme: light !important;
+    }
+
+    input,
+    select,
+    textarea {
+        color: #111 !important;
+        background: #fff !important;
+        border-color: #bbb !important;
     }
 
     html,
@@ -2333,6 +2345,30 @@ html.skin-fade *:not(script):not(style):not(link) {
     .chart-box-ring {
         height: 260px !important;
         max-width: 100% !important;
+    }
+
+    /* 第 126 项：环形图的 canvas 在真打印时不会重绘，位图尺寸停在屏幕那一份（480×316）。
+       容器一旦改成 712×260，canvas 被拉伸/裁切，紧跟在它下面的 HTML 图例就被挤出可见区
+       —— 真 PDF 里图例整个消失、只剩环形偏在左边，就是这个原因（print 媒体模拟会触发
+       Chart.js 的 resize，所以模拟截图反而是对的，差点被它骗过去）。
+       这里把环形图的尺寸钉回与屏幕一致：canvas 不需要 resize，图例也就待在原地。 */
+    .chart-box-ring {
+        height: 340px !important;
+        max-width: 480px !important;
+    }
+
+    .ring-canvas {
+        height: 316px !important;
+    }
+
+    .chart-legend {
+        min-height: 24px;
+    }
+
+    /* 第 127 项：纸上的按钮没有意义（点不了），而且「字段抽取」这类页签内容最高 814px，
+       按钮条总被挤到第 2 页，导致第二页只剩四个按钮、其余全白。打印时直接不输出。 */
+    .config-actions {
+        display: none !important;
     }
 
     a {

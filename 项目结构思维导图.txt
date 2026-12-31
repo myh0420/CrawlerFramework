@@ -1772,3 +1772,22 @@ CrawlerMonitor
 11. 误判澄清：实测里的 attempt 4 / attempt 5 不是 maxRetries 坑复发，而是 control/start 未带请求体 → maxRetries 取到配置默认值 3，叠加死信 TTL 重投让 attempt 重新起算。判断这类问题先看请求体有没有 retryPolicy。
 12. 两个代码缺陷的方案：仓库根新增《熔断与停止语义修复方案.md》。文档里 maxRetries 被 DI 配置覆盖这件事记过且已修（runMaxRetries + ApplyRetryPolicy），熔断在引擎层「开口即判终局」也记过；但「下载器内循环要不要采纳熔断结论」「stop 要不要穿透到退避等待」没有既有设计，属本方案新增。根因两处：AdvancedDownloader.cs 第 1632 行 else if (CanAutoRecover) 把熔断返回的 false 翻回 true；第 1681 行 await Task.Delay(delay) 不接收取消令牌，StopCoreAsync 只能靠第 477 行的 30 秒兜底。
 13. 产物：D:\Work\_run126\ 下 home.pdf 157062 B、err.pdf 140522 B、cfg.pdf 122296 B、canvas-edge.pdf 81353 B、canvas-test.html、probe.ps1、readme-snippet.md。
+
+【第127项】打印观感：缺陷①②③全修 + 9 色真 PDF 验收
+  ├─ 缺陷① ErrorStats 纸上图例看不见：根因是"真打印不重绘 canvas"，位图停在屏幕尺寸(480×316)，
+  │   print 段把容器改成 712×260 → canvas 被拉伸/裁切，紧随的图例被挤出可见区；模拟 print 会触发
+  │   Chart.js resize，因此模拟截图反而正常（排查陷阱）
+  ├─ 修法：Chart.js legend 关掉，改 HTML 图例（.chart-legend/#errorLegend + renderErrorLegend，
+  │   用 DOM 节点不用 innerHTML），print 段把 .chart-box-ring 钉回 340px/480px、.ring-canvas 316px
+  ├─ 缺陷② Config 纸上输入值不可读：:root{color-scheme:dark} 让控件按深色 UA 出图(浅字)，打印不输出背景
+  │   → print 段加 color-scheme: light!important + input/select/textarea 黑字白底
+  ├─ 缺陷③「字段抽取」内容高 814px，按钮条被挤到第 2 页只剩四个按钮 → print 段 .config-actions{display:none}
+  ├─ 验收：fix2-err.pdf 环形居中 + 「● 网络」可读；fix-cfg.pdf 10/3/1000/500/30 全可读
+  ├─ 验收：8 个页签逐个出 PDF（tabs/*.pdf），修复后全部 1 页，parsing 由 2 页降 1 页且内容无裁切
+  ├─ 验收：pdf9b.pdf 9 色环形完整 + 9 项图例一行放下全部可读（网络/解析/反爬/限流/超时/存储/DNS/TLS/其它）
+  ├─ 工具认知：Edge 的 Page.printToPDF 可用不挂死（挂死是 chromium-1148），10 份 PDF 72–197 KB
+  ├─ 工具认知：注入 Chart.js 数据后必须同步重建 HTML 图例，否则 PDF 图例仍是旧的一项（非产品缺陷）
+  ├─ 工具认知：tabs.ps1 切 .tab-pane 的 active/show 绕过 Bootstrap；顶部 tab 高亮不跟随是探针副作用
+  ├─ 坑：Recv-Cdp 内层超时 5s 太短，Page.printToPDF 常超时 → cts 取消后 WebSocket Aborted 不可再用，已改 120s
+  ├─ 仍未验证：桌面壳 WebView2 内的打印；超长内容跨页的表头重复；未勾选 checkbox 在纸上的可辨度
+  └─ 构建 0 错（148 警告）、单测 1224 通过 / 0 失败

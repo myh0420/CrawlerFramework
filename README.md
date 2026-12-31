@@ -2632,6 +2632,54 @@ Exception: 桌面壳退出后后端 CrawlerMonitor 仍在运行
 - 同步页对照：`--disable-sync` 关=1 个 target、开=2 个 target（第 4.5 秒出现）
 - 构建 0 错，单测 1224 通过 / 0 失败，脱敏 460 文件 0 命中
 
+### 7.10.26 打印观感修复：图例改 HTML、Config 纸面可读、按钮不上纸
+
+上一批列出 3 个打印缺陷，本批全修，并验掉 3 条遗留未验证。
+
+#### 缺陷① ErrorStats 纸上的图例几乎看不见
+
+根因不是颜色浅。Chart.js 的 legend 画在 canvas 里，而**真打印引擎不会重绘 canvas**：位图尺寸停在屏幕上那一份（480×316），print 段却把容器改成 712×260，canvas 被拉伸/裁切，紧跟在它下面的内容被挤出可见区。`Emulation.setEmulatedMedia(print)` 会触发 Chart.js 的 resize，所以**模拟 print 的截图看起来完全正常**——这一度把排查带偏。
+
+修法（按用户选定的方向，改 HTML 图例，而非监听 `matchMedia('print')`）：
+
+- `ErrorStats.cshtml`：`plugins.legend` 关掉；canvas 与环心包进 `.ring-canvas`，其下新增 `<div class="chart-legend" id="errorLegend">`；新增 `renderErrorLegend(labels, colors)`，用 DOM 节点拼接而不用 `innerHTML`——未识别的错误类型会把后端字符串带进来。
+- print 段把环形图尺寸钉回屏幕值：`.chart-box-ring{height:340px!important;max-width:480px!important}`、`.ring-canvas{height:316px!important}`、`.chart-legend{min-height:24px}`。canvas 不需要 resize，图例就待在原地。
+
+验收：真 PDF 环形居中、环心「2 错误总计」、「● 网络」清晰可读（`fix2-err.pdf`）。
+
+#### 缺陷② Config 纸上输入值不可读
+
+`:root{color-scheme:dark}` 让表单控件按 UA 深色主题出图（浅色文字），而打印默认不输出背景，浅字落在白纸上。print 段变量块加 `color-scheme: light !important`，并补 `input, select, textarea { color:#111!important; background:#fff!important; border-color:#bbb!important }`。
+
+验收：真 PDF 里 10 / 3 / 1000 / 500 / 30 全部黑色可读、有边框白底（`fix-cfg.pdf`）。
+
+#### 缺陷③ Config 长页签把按钮条挤到第 2 页
+
+「只出当前页签」是既有设计（8 个页签同屏打印会互相覆盖），保留。但逐个打 8 个页签时发现新问题：「字段抽取」内容高 814px，操作按钮条被挤到第 2 页，第 2 页只有四个按钮、其余全白。按钮在纸上没有意义，print 段加 `.config-actions { display:none!important }`（按钮条 div 补了该类名，原先是裸 `mt-3`，无法精确选中）。
+
+验收：8 个页签全部 1 页，「字段抽取」由 2 页降为 1 页，内容无裁切。
+
+#### 本批验掉的 3 条未验证
+
+| 上批遗留 | 结果 |
+|---|---|
+| `matchMedia('print')` 打印时是否真触发 | **不再需要**——方向已改为 HTML 图例，不依赖该事件 |
+| Config 其余 7 个页签的打印观感 | 已逐个出 PDF（`D:\Work\_run126\tabs\*.pdf`）。修复后均 1 页，字段与说明可读 |
+| 9 色在真 PDF 里的观感 | 已验。`pdf9b.pdf`：9 色环形完整、分隔缝正常、**9 项图例一行放下且全部可读**（网络/解析/反爬/限流/超时/存储/DNS/TLS/其它） |
+
+#### 工具认知更新（重要）
+
+- **Edge 的 `Page.printToPDF` 可用、不挂死**（本批出了 10 份 PDF，72–197 KB）。挂死是 chromium-1148 那个版本的问题，与 CDP 无关。上一批「命令行打印是新实例、注入进不去」的死结由此打开：现在可以先用 `Runtime.evaluate` 注入 9 类数据，再 `printToPDF` 出真 PDF。
+- 注入 Chart.js 数据后必须**同时重建 HTML 图例**，否则 PDF 里图例仍是旧的那一项——这是本批第一版 9 色 PDF「图例只有网络」的原因，不是产品缺陷（`pdf9-edge.pdf` 132529 B）。补上重建后 `pdf9b.pdf` 136854 B 正确。
+- 逐页签打印脚本 `D:\Work\_run126\tabs.ps1`：切 `.tab-pane` 的 `active`/`show` 类（绕过 Bootstrap JS）后直接 `printToPDF`。副作用是顶部 tab 高亮仍停在「基础」，**这是探针没同步 nav 的 active，不是产品缺陷**。
+- `Recv-Cdp` 的内层超时从 5 秒改 120 秒。`Page.printToPDF` 常超过 5 秒，短超时会取消 `ReceiveAsync`，WebSocket 随即进入 Aborted 且不可再用——这一坑此前已记录，本批再次踩到。
+
+#### 仍属实未验证
+
+- 桌面壳 WebView2 里的打印（未截图、未出 PDF）。同内核风险低，但没验过就是没验过。
+- 真 PDF 的分页策略由引擎决定，本批只验了「每页签 1 页」，未验超长内容跨页时的表头重复。
+- 「字段抽取」的复选框在纸上只有极浅的方框（未勾选态），可辨但不醒目；是否要在 print 段给 checkbox 加边框未做。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。

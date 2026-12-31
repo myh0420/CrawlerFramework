@@ -43,15 +43,30 @@
     .chart-box { position: relative; width: 100%; height: 260px; }
     /* 环形图限宽居中：卡片宽 1150 时环直径受高度限制只有 ~200px，
        放在整宽画布里会左右各空 400px，看着像没画完 */
-    .chart-box-ring { max-width: 480px; margin: 0 auto; height: 340px; }
+    .chart-box-ring {
+        max-width: 480px; margin: 0 auto; height: 340px;
+        /* 图例挪出 canvas，canvas 只画环。canvas 里的文字颜色是绘制那一刻的快照，
+           打印时不会重取 --chart-legend，浅灰落在白纸上只有 2.6:1，纸上看不见。
+           改成 HTML 图例后颜色归 CSS 管，屏幕 / 打印 / 换皮肤都自动对。 */
+        display: flex; flex-direction: column;
+    }
+    .ring-canvas { position: relative; flex: 1 1 auto; min-height: 0; }
     #errorDistributionChart { max-width: 100%; }
-    /* 环心文字：绝对居中，压在 canvas 之上但不吃鼠标事件。
-       legend 在底部约占 40px，所以垂直中心按 canvas 区域偏上取 44%。 */
+    .chart-legend {
+        flex: 0 0 auto;
+        display: flex; flex-wrap: wrap; justify-content: center;
+        gap: 2px 14px; padding-top: 4px;
+        font-size: 12px; line-height: 1.6;
+        color: var(--chart-legend);
+    }
+    .chart-legend-item { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+    .chart-legend-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; }
+    /* 环心文字：绝对居中于 .ring-canvas（不含下方的 HTML 图例），所以是 50% 不是 44% */
     .ring-center {
         position: absolute;
         left: 0;
         right: 0;
-        top: 44%;
+        top: 50%;
         transform: translateY(-50%);
         text-align: center;
         pointer-events: none;
@@ -151,14 +166,19 @@
               这样宽度仍随容器走（窄屏不留大片空白），高度稳定不会再抖。
             -->
             <div class="chart-box chart-box-ring">
-                <canvas id="errorDistributionChart"></canvas>
-                <!-- 环心的总数原先由 canvas 插件画，颜色只能靠 cssVar() 现取 ——
-                     打印时 canvas 不会重绘（Edge 的 headless 打印连 beforeprint 都不派发），
-                     纸上就是一片浅灰。改成 HTML 覆盖层后颜色归 CSS 管，屏幕/打印/换皮肤都自动对。 -->
-                <div class="ring-center">
-                    <b id="ringTotal">0</b>
-                    <span>错误总计</span>
+                <div class="ring-canvas">
+                    <canvas id="errorDistributionChart"></canvas>
+                    <!-- 环心的总数原先由 canvas 插件画，颜色只能靠 cssVar() 现取 ——
+                         打印时 canvas 不会重绘（Edge 的 headless 打印连 beforeprint 都不派发），
+                         纸上就是一片浅灰。改成 HTML 覆盖层后颜色归 CSS 管，屏幕/打印/换皮肤都自动对。 -->
+                    <div class="ring-center">
+                        <b id="ringTotal">0</b>
+                        <span>错误总计</span>
+                    </div>
                 </div>
+                <!-- 图例同理：曾放在 canvas 里的 legend，颜色是创建时急取的 --chart-legend，
+                     打印不改它，纸上只剩几不可见的浅灰。这里由 renderErrorLegend() 填。 -->
+                <div class="chart-legend" id="errorLegend"></div>
             </div>
         </div>
 
@@ -291,20 +311,10 @@
                     // 环不要顶满卡片高度，留一圈边更好看；限宽后容器 480×340，80% 约等于直径 270px
                     radius: '80%',
                     plugins: {
-                        legend: {
-                            // 图例一律放底部一行：放右侧时它会被推到 canvas 最右，离环很远
-                            position: 'bottom',
-                            align: 'center',
-                            labels: {
-                                boxWidth: 10,
-                                boxHeight: 10,
-                                padding: 14,
-                                usePointStyle: true,
-                                pointStyle: 'circle',
-                                font: { size: 12 },
-                                color: cssVar('--chart-legend', '#94a3b8')
-                            }
-                        },
+                        // 图例改用 HTML（#errorLegend，由 renderErrorLegend() 渲染）：
+                        // canvas 里的文字颜色是绘制时快照，打印不会重取 --chart-legend，
+                        // 纸上会淡到接近不可见。关掉 canvas 图例，只留环形本体。
+                        legend: { display: false },
                         tooltip: {
                             callbacks: {
                                 label: function(context) {
@@ -530,7 +540,27 @@
             });
         }
 
-        // 换皮肤后重算环形图配色与图例文字（不重建图表，不丢当前数据）
+        // 图例是 HTML：canvas 里的文字颜色不跟 CSS 变量走，打印时不可能变深，只能搬到画布外面。
+        // 用 DOM 节点拼而不是 innerHTML —— 未识别的错误类型会把后端字符串原样带进来。
+        function renderErrorLegend(labels, colors) {
+            const el = document.getElementById('errorLegend');
+            if (!el) { return; }
+            el.replaceChildren();
+            if (!labels || !labels.length) { return; }
+            for (let i = 0; i < labels.length; i++) {
+                const c = Array.isArray(colors) ? colors[i] : colors;
+                const item = document.createElement('span');
+                item.className = 'chart-legend-item';
+                const dot = document.createElement('i');
+                dot.className = 'chart-legend-dot';
+                dot.style.background = c;
+                item.appendChild(dot);
+                item.appendChild(document.createTextNode(String(labels[i])));
+                el.appendChild(item);
+            }
+        }
+
+        // 换皮肤后重算环形图配色与图例（不重建图表，不丢当前数据）
         function applyErrorChartTheme() {
             if (!errorDistributionChart) { return; }
             const ds = errorDistributionChart.data.datasets[0];
@@ -540,8 +570,8 @@
             if (errorDistributionChart.$rawTypes) {
                 ds.backgroundColor = errorTypeColors(errorDistributionChart.$rawTypes);
             }
-            const labels = errorDistributionChart.options.plugins.legend.labels;
-            labels.color = cssVar('--chart-legend', '#94a3b8');
+            // 图例文字颜色由 CSS 的 --chart-legend 决定，这里只按新配色重画圆点
+            renderErrorLegend(errorDistributionChart.data.labels, ds.backgroundColor);
             errorDistributionChart.update('none');
         }
 
@@ -566,17 +596,8 @@
             if (ringTotal) {
                 ringTotal.textContent = data.reduce((a, b) => a + (Number(b) || 0), 0);
             }
-            // 类型多于 6 种时图例会自动折行，这里只保证间距不挤；
-            // 注意这里会整体替换 labels 配置，usePointStyle 必须保留，否则圆点会变回方块。
-            errorDistributionChart.options.plugins.legend.labels = {
-                boxWidth: 10,
-                boxHeight: 10,
-                padding: 12,
-                usePointStyle: true,
-                pointStyle: 'circle',
-                font: { size: 12 },
-                color: cssVar('--chart-legend', '#94a3b8')
-            };
+            // 图例是 HTML：搬出 canvas 后颜色归 CSS 管，9 类自动折行，也不怕宽度变化
+            renderErrorLegend(labels, colors);
             errorDistributionChart.update();
         }
 
