@@ -3044,6 +3044,72 @@ var capabilityReport = app.Services.GetRequiredService<CapabilityProbe>().Probe(
 **未验证（据实）**
 
 ① 收益本身没有可测数字，理由是自检太快（见上），不是"测法不对"，但也没做对照实验去量化"自检实际耗多少毫秒"（日志无时间戳，无法从日志切分）；② 注入实验只做了 1500 ms 一档，没做 300 / 5000 ms 的多档曲线；③ 占位期间若能力真有问题，`/health` 会短暂报 `healthy`（几秒内自动纠正），这个"误报窗口"没有做故障注入验证；④ 能力真降级时 `status` 变 `degraded`、而壳只认 `healthy` —— 这是既有行为，本批没改也没验；⑤ 只测了 Release 安装形态，Debug 形态未重测。
+### 7.10.34 壳的两条探测规则下沉 + 11 个用例（第 135 项）
+
+第 130~134 项五批全在改桌面壳的启动链，而壳是 `net9.0-windows` 的界面程序集——测试项目引用不了它，这五批的正确性**完全靠手测**，CI 一点都看不到。这一批先把其中最容易判错、判错代价最大的两条规则搬进有测试的库里。
+
+**下沉了什么**
+
+`CrawlerCore.Hosting.BackendProbe`（新增）：
+
+- `IsPortListeningAsync(port, timeout, ct)`——纯 TCP 预检。超时不当作异常，而是结论：探的是本机回环，连上或 RST 拒绝都在毫秒级返回，拖到超时说明这个端口在静默丢包（本机 5000 就是这样），那本来也等于“没人听”。
+- `IsBackendHealthyAsync(port, httpClient, ct)`——只认 `/health` **顶层** `status = healthy`。
+
+壳里的两个静态方法改成薄封装（保留 250 ms 上限与进程级 `HttpClient`），`HealthPath` 常量改为引用库里的那份。行为不变。
+
+**顺带钉住一条容易被骗的语义**
+
+旧实现是全文搜关键字：
+
+```csharp
+return body.Contains("\"status\":\"healthy\"", StringComparison.OrdinalIgnoreCase);
+```
+
+而 `/health` 的 `capabilities` 数组**每一项也带 `status`**。全文搜等于把嵌套值当整体结论——一旦哪天后端给某项填上 `healthy`（或 detail 文案里出现这个词），壳就会把 `starting` / `degraded` 的后端认成已就绪，然后在页面上撞一堆接口错误。现在改成 `JsonDocument` 读顶层字段，非对象、缺字段、非 JSON 一律 false。
+
+据实说明：当前 `CapabilityStatus` 的枚举值是 `Ok / Unavailable / ...`，**不含 `healthy`，所以线上没被触发过**。这是语义收紧与回归保护，不是修一个已发生的线上 bug。
+
+**11 个用例，跑 2 秒**
+
+假后端是本机 `TcpListener` 手写的一次性 HTTP 响应（不依赖 Kestrel、不占固定端口）：
+
+| 用例 | 钉住的行为 |
+|---|---|
+| `IsPortListeningAsync_ReturnsTrue_WhenSomeoneListens` | 有人监听 → true |
+| `IsPortListeningAsync_ReturnsFalse_WhenNobodyListens` | 没人监听 → false，不抛 |
+| `IsBackendHealthyAsync_ReturnsTrue_OnHealthyStatus` | `healthy` → true |
+| `IsBackendHealthyAsync_ReturnsFalse_OnStartingStatus` | **`starting` → false**（建表期间不能当就绪） |
+| `IsBackendHealthyAsync_ReturnsFalse_OnDegradedStatus` | `degraded` → false |
+| `IsBackendHealthyAsync_ReturnsFalse_WhenOnlyNestedStatusIsHealthy` | 只有嵌套 healthy、顶层 starting → false |
+| `IsBackendHealthyAsync_ReturnsFalse_OnNonSuccessStatus` | 503 即使 body 写 healthy → false |
+| `IsBackendHealthyAsync_ReturnsFalse_OnNonJsonBody` | HTML 错误页 → false |
+| `IsBackendHealthyAsync_ReturnsFalse_WhenStatusMissing` | 缺顶层 status → false |
+| `IsBackendHealthyAsync_ReturnsFalse_WhenNothingListens` | 端口没人听 → false |
+| `IsBackendHealthyAsync_IsCaseInsensitiveOnStatus` | `Healthy` → true（沿用旧语义） |
+
+**变异验证：这些用例真能挡住回归**
+
+把 `HasHealthyStatus` 临时改回全文搜关键字，重跑：
+
+```
+[xUnit.net] BackendProbeTests.IsBackendHealthyAsync_ReturnsFalse_WhenOnlyNestedStatusIsHealthy [FAIL]
+失败!  - 失败: 1，通过: 10，总计: 11
+```
+
+立刻变红，说明用例不是摆设。改回后 11/11 全绿。
+
+**真机回归（Release、安装形态、不设 `CRAWLER_DESKTOP_APPDIR`）**
+
+| 路径 | 第 1 轮 | 第 2 轮 | 第 3 轮 | 结论 |
+|---|---|---|---|---|
+| 壳自拉后端 → 真实页首帧 | 8.73 s（新 exe 首跑） | 3.79 s | **3.60 s** | 与第 133/134 批同区间，探测改动没拖慢 |
+| 复用已在跑的后端 → 真实页首帧 | **1.91 s** | **2.25 s** | — | 复用生效（`壳是否重复拉起后端: False`） |
+| 关壳后外部后端 | 存活 | 存活 | — | 既有语义未变 |
+
+**未验证（据实）**
+
+① 下沉的只有两条探测规则，`EnsureBackendAsync` 的编排（候选循环、端口被占报错、120 秒超时、进程提前退出）**仍然没有测试**，还是靠真机；② “端口被占用但响应者不是本产品后端”这条报错路径没做成用例（要模拟一个 200 但不是 healthy 的假服务，可以做，本批没做）；③ 本机 5000 端口那种“静默丢包”没有用例——它在别的机器上未必成立，做成用例会变成环境依赖；④ 250 ms 超时上限只在“没人监听”路径上间接覆盖，真正“连得慢”的场景没构造。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。

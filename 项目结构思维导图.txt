@@ -1948,3 +1948,30 @@ CrawlerMonitor
     - 占位期间的短暂 healthy 误报窗口没做故障注入验证
     - 能力真 degraded 时壳只认 healthy 是既有行为，本批没改也没验
     - 只测 Release 安装形态，Debug 未重测
+【第135项】壳的两条探测规则下沉 + 11 个用例
+  缺口：130~134 五批全改桌面壳启动链，壳是 net9.0-windows 界面程序集，测试项目引用不了
+    - 这五批正确性完全靠手测，CI 一点看不到
+  下沉：新增 CrawlerCore\Hosting\BackendProbe.cs
+    - IsPortListeningAsync(port, timeout, ct)：纯 TCP 预检；超时不是异常而是结论（静默丢包=没人听）
+    - IsBackendHealthyAsync(port, httpClient, ct)：只认 /health 顶层 status = healthy
+    - 壳里两个静态方法改薄封装（保留 250ms 上限与进程级 HttpClient），行为不变
+  顺带收紧一条语义（旧实现是全文搜关键字）
+    - 旧：body.Contains("\"status\":\"healthy\"")  <== capabilities 每一项也带 status，会被嵌套值骗
+    - 新：JsonDocument 读顶层 status；非对象/缺字段/非 JSON 一律 false
+    - 据实：CapabilityStatus 枚举值不含 healthy，线上没触发过 => 属语义收紧+回归保护，不是修线上 bug
+  11 个用例（2 秒跑完，假后端是本机 TcpListener 手写的一次性 HTTP 响应）
+    - 端口：有人监听 true / 没人监听 false 不抛
+    - 健康：healthy→true；starting→false；degraded→false；只有嵌套 healthy→false；503→false；
+      HTML→false；缺顶层 status→false；没人听→false；Healthy 大小写→true
+  变异验证（证明用例不是摆设）
+    - 把 HasHealthyStatus 临时改回全文搜 -> WhenOnlyNestedStatusIsHealthy [FAIL]，1 失败/10 通过
+    - 改回后 11/11 全绿
+  真机回归（Release 安装形态、不设 CRAWLER_DESKTOP_APPDIR）
+    - 壳自拉后端 -> 真实页：8.73(新 exe 首跑) / 3.79 / 3.60s（与 133/134 同区间，没拖慢）
+    - 复用已在跑的后端 -> 真实页：1.91 / 2.25s，壳是否重复拉起后端 = False
+    - 关壳后外部后端：存活（既有语义未变）
+  未验证（据实）
+    - 下沉的只有两条探测，EnsureBackendAsync 的编排（候选循环/端口被占报错/120 秒超时/进程提前退出）仍无测试
+    - "端口被占用但响应者不是本产品后端"的报错路径没做成用例
+    - 本机 5000 那种静默丢包没做成用例（换机器未必成立，会变环境依赖）
+    - 250ms 上限只经"没人监听"间接覆盖，真正"连得慢"的场景没构造

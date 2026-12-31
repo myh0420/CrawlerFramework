@@ -16,13 +16,16 @@ namespace CrawlerFramework.CrawlerDesktop;
 /// </summary>
 internal sealed class BackendLauncher : IDisposable
 {
-    private const string HealthPath = "/health";
-
     // 端口与"后端在哪"的规则都在 CrawlerCore.Hosting.DesktopBackendLocator（有单测覆盖）：
     // 修前这里是写死的 BaseUrl/Port = 5180，而拉起后端时又没传 --urls，
     // 后端按自己的 appsettings 走到 ASP.NET 默认 5000，壳在 5180 上等一个不存在的 /health。
     private const int HealthTimeoutSeconds = 120;
     private const int HealthPollMilliseconds = 700;
+
+    // 两条探测规则本身在 CrawlerCore.Hosting.BackendProbe（有单测覆盖），这里只留超时与复用实例。
+    // 250ms 足够：探的是本机回环，正常结果（连上或 RST 拒绝）都在毫秒级返回；拖到超时说明这个端口
+    // 在静默丢包，那本来也等于"没人听"。
+    private static readonly TimeSpan PortProbeTimeout = TimeSpan.FromMilliseconds(250);
 
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(3) };
 
@@ -44,7 +47,7 @@ internal sealed class BackendLauncher : IDisposable
     public string AppUrl => $"http://127.0.0.1:{_port}";
 
     /// <summary>健康检查地址。</summary>
-    public string HealthUrl => this.AppUrl + HealthPath;
+    public string HealthUrl => this.AppUrl + BackendProbe.HealthPath;
 
     /// <summary>后端是否由本壳拉起、且仍在运行。</summary>
     public bool OwnsRunningBackend => _process is { HasExited: false };
@@ -56,47 +59,15 @@ internal sealed class BackendLauncher : IDisposable
     /// <param name="port">要探测的端口。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <returns>有东西在听返回 true。</returns>
-    public static async Task<bool> IsPortListeningAsync(int port, CancellationToken cancellationToken)
-    {
-        try
-        {
-            using var client = new TcpClient();
+    private static Task<bool> IsPortListeningAsync(int port, CancellationToken cancellationToken)
+        => BackendProbe.IsPortListeningAsync(port, PortProbeTimeout, cancellationToken);
 
-            // ConnectAsync 返回 ValueTask，没有 WaitAsync 重载，先转 Task 再加超时。
-            // 250ms 足够：探的是本机回环，正常结果（成功或 RST 拒绝）都在毫秒级返回；
-            // 拖到超时说明这个端口在静默丢包，那本来也等于"没人听"，没必要再等下去。
-            await client.ConnectAsync("127.0.0.1", port, cancellationToken)
-                .AsTask()
-                .WaitAsync(TimeSpan.FromMilliseconds(250), cancellationToken)
-                .ConfigureAwait(false);
-
-            return client.Connected;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    /// <summary>端口上的服务是不是我们自己的后端（认 <c>/health</c> 的返回，而不是只认端口通不通）。</summary>
-    public static async Task<bool> IsBackendHealthyAsync(int port, CancellationToken cancellationToken)
-    {
-        try
-        {
-            using var response = await Http.GetAsync($"http://127.0.0.1:{port}{HealthPath}", cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
-            {
-                return false;
-            }
-
-            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            return body.Contains("\"status\":\"healthy\"", StringComparison.OrdinalIgnoreCase);
-        }
-        catch
-        {
-            return false;
-        }
-    }
+    /// <summary>端口上的服务是不是我们自己的后端（认 <c>/health</c> 顶层的 status，而不是只认端口通不通）。</summary>
+    /// <param name="port">要探测的端口。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>确认是本产品后端且已就绪返回 true。</returns>
+    private static Task<bool> IsBackendHealthyAsync(int port, CancellationToken cancellationToken)
+        => BackendProbe.IsBackendHealthyAsync(port, Http, cancellationToken);
 
     /// <summary>
     /// 保证有一个可用的后端：已在跑就复用，没在跑就拉起并等就绪。
