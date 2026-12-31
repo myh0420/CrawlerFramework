@@ -289,9 +289,27 @@ public class MonitorController : ControllerBase
     /// 获取统计信息.
     /// </summary>
     /// <param name="domain">要获取统计信息的域名（可选）.</param>
+    /// <param name="includeContent">
+    /// 是否把最近列表里的正文一起返回（默认 false）.
+    /// </param>
     /// <returns>统计信息.</returns>
+    /// <remarks>
+    /// <para>
+    /// <paramref name="includeContent"/> 默认关闭：这个接口被首页每 5 秒轮询一次，
+    /// 而 <see cref="CrawlResult.DownloadResult"/> 里带着整页 <c>Content</c> 与 <c>RawData</c>。
+    /// 第 123 项实测：10 条最近记录就能把响应撑到 185 KB（其中 6 条本机页面各 40–64 KB），
+    /// 页面只要 url / 长度 / 类型 / 成功与否，正文一份都用不上。
+    /// </para>
+    /// <para>
+    /// 默认按"瘦投影"返回（字段形状见 <see cref="ProjectRecent"/>），需要正文时显式传
+    /// <c>?includeContent=true</c>。刻意不用"删除 Content 属性"的做法：
+    /// 那是别人读存储的公共模型，改它会波及导出与重放链路。
+    /// </para>
+    /// </remarks>
     [HttpGet("statistics")]
-    public async Task<IActionResult> GetStatistics([FromQuery] string? domain = null)
+    public async Task<IActionResult> GetStatistics(
+        [FromQuery] string? domain = null,
+        [FromQuery] bool includeContent = false)
     {
         try
         {
@@ -331,7 +349,7 @@ public class MonitorController : ControllerBase
             var stats = new
             {
                 TotalUrls = total,
-                RecentUrls = recentUrls,
+                RecentUrls = ProjectRecent(recentUrls, includeContent),
                 RecentUrlsAvailable = recentUrlsAvailable,
                 Memory = new
                 {
@@ -352,6 +370,58 @@ public class MonitorController : ControllerBase
         {
             return ErrorResponses.Fail(this, this.logger, ex, "Failed to get statistics");
         }
+    }
+
+    /// <summary>
+    /// 把最近列表投影成接口用的瘦形状：去掉 Content / RawData / ApiResponses / Headers.
+    /// </summary>
+    /// <param name="recent">存储读出来的最近记录.</param>
+    /// <param name="includeContent">是否带上正文（默认不带）.</param>
+    /// <returns>可直接序列化的对象列表.</returns>
+    private static List<object> ProjectRecent(IEnumerable<CrawlResult> recent, bool includeContent)
+    {
+        var list = new List<object>();
+        foreach (var item in recent)
+        {
+            var req = item.Request;
+            var dl = item.DownloadResult;
+            list.Add(new
+            {
+                Request = req == null
+                    ? null
+                    : new
+                    {
+                        req.Url,
+                        req.Depth,
+                        req.Referrer,
+                        req.Method,
+                    },
+                DownloadResult = dl == null
+                    ? null
+                    : new
+                    {
+                        dl.Url,
+                        dl.FinalUrl,
+                        dl.ContentLength,
+                        dl.ContentType,
+                        dl.IsSuccess,
+                        dl.StatusCode,
+                        dl.ContentSha256,
+                        dl.NotModified,
+                        dl.ContentQuality,
+                        dl.ErrorType,
+                        dl.ErrorMessage,
+                        dl.RequestId,
+                        dl.DownloadTimeMs,
+                        dl.IsTruncated,
+                        // 只有显式要求时才带正文：这两个字段就是 185 KB 的来源
+                        Content = includeContent ? dl.Content : null,
+                    },
+                item.ProcessedAt,
+            });
+        }
+
+        return list;
     }
 
     /// <summary>

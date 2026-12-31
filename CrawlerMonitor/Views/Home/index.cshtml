@@ -111,7 +111,7 @@
                 <div class="progress-fill" id="progressFill" style="width: 0%"></div>
             </div>
             <div class="progress-legend">
-                <span>已处理 <b id="processedCount">0</b></span>
+                <span>本轮已处理 <b id="processedCount">0</b></span>
                 <span>队列中 <b id="queuedCount">0</b></span>
                 <a href="/Home/ErrorStats" title="看错误类型分布与最近错误">错误 <b id="errorCount">0</b> →</a>
             </div>
@@ -119,7 +119,7 @@
         <div class="hero-metrics">
             <div class="stat-item">
                 <div class="stat-value" id="totalUrls">0</div>
-                <div class="stat-label">已抓取总数</div>
+                <div class="stat-label" title="累计 URL 数，含只发现还没抓的（口径与「本轮已处理」不同）">已抓取总数</div>
             </div>
             <div class="stat-item">
                 <div class="stat-value" id="memoryUsage">0</div>
@@ -192,6 +192,16 @@
             urls: [],
             processingTimes: []
         };
+
+        // canvas 的颜色是绘制时现取的，打印样式把 --chart-legend/--text 改深了，
+        // 但不会自己重画一次 —— 打印出来的图例会是屏幕上的浅色。
+        // beforeprint / afterprint 各重绘一次，不带动画。
+        window.addEventListener('beforeprint', function () {
+            if (performanceChart) { try { performanceChart.update('none'); } catch (e) { } }
+        });
+        window.addEventListener('afterprint', function () {
+            if (performanceChart) { try { performanceChart.update('none'); } catch (e) { } }
+        });
 
         // 状态映射
         const statusClasses = {
@@ -691,7 +701,12 @@
             // 老代码读的是 TotalUrlsProcessed——那个字段在这个字典里根本不存在
             const processed = pick(stats, 'processedCount', 'ProcessedCount', 'totalUrlsProcessed', 'TotalUrlsProcessed');
             if (processed !== undefined) {
-                document.getElementById('totalUrls').textContent = processed;
+                // 这里读到的是"本轮已处理数"，和「已抓取总数」卡片不是一个口径：
+                // 后者是 statistics.totalUrls（累计 URL 数，含只发现未抓的）。
+                // 第 123 项实测：两处都往 #totalUrls 写，页面上就出现「已抓取总数 10」和「已处理 0」并列，
+                // 看着像数字丢了。现在 processedCount 只写它自己的元素。
+                const processedEl = document.getElementById('processedCount');
+                if (processedEl) processedEl.textContent = processed;
             }
 
             const used = pick(stats, 'memory', 'Memory')?.used ?? pick(stats, 'memoryUsed', 'MemoryUsed');

@@ -2150,6 +2150,21 @@ html.skin-fade *:not(script):not(style):not(link) {
         margin: 12mm;
     }
 
+    /* 图表是 canvas 画的，CSS 的 color 管不到里面 —— 它只在绘制时通过 cssVar('--text') 之类
+       现取一次值。所以打印时要把这几个变量本身改深，再让页面在 beforeprint 里重绘一次，
+       否则环形图中心的总数与图例在纸上几乎是白的（第 124 项用 Edge 出真 PDF 才看见）。 */
+    html,
+    html[data-skin],
+    html[data-skin="comic"],
+    html[data-skin="paper"],
+    html[data-skin="ember"] {
+        --text: #111 !important;
+        --text-2: #333 !important;
+        --text-3: #555 !important;
+        --chart-legend: #333 !important;
+        --surface-solid: #fff !important;
+    }
+
     html,
     html[data-skin],
     html[data-skin="comic"],
@@ -2158,6 +2173,21 @@ html.skin-fade *:not(script):not(style):not(link) {
     body {
         background: #fff !important;
         color: #111 !important;
+    }
+
+    /* 打印时一页只有约 700 CSS px 宽，会命中窄屏断点的 2 列，10 个指标排成 5 行白占半页。
+       这里钉成 5 列 2 行，并缩小数值字号。 */
+    .stats-grid {
+        grid-template-columns: repeat(5, minmax(0, 1fr)) !important;
+        gap: 6px !important;
+    }
+
+    .stats-grid .stat-value {
+        font-size: 17px !important;
+    }
+
+    .stats-grid .stat-label {
+        font-size: 10.5px !important;
     }
 
     /* 屏幕上的装饰与交互：纸上没有意义 */

@@ -2508,6 +2508,48 @@ Exception: 桌面壳退出后后端 CrawlerMonitor 仍在运行
 
 > **边界与未验证**：① **桌面壳 WebView2 里仍未截图**——`omni_device_use` 截桌面壳窗口在本机两次超时（`TASK_TIMEOUT`/`DEADLINE_EXCEEDED`），`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 走 CDP 这条路没试通，所以「四套皮肤在 WebView2 内核里长得一样」仍属推断（WebView2 与 Chromium 同内核，风险低但不等于验过）。② **打印只验了样式，没产出真 PDF**：本机 `chrome --print-to-pdf` 把 17 个实例挂死（已按可执行文件路径精确清掉，没碰用户浏览器），改用「把 `@media print` 规则搬到屏幕」取证，等价于样式正确，但**不等于真实分页/边距/切页位置验过**。③ **图表 canvas 内容不受打印 CSS 影响**：图例文字仍是屏幕配色，在纸上偏淡；要修得加 `beforeprint` 重绘，本批未做。④ **皮肤切换的 120ms 中间态抓不到**：无头浏览器不推进 CSS transition，只验到「过渡属性与时长已生效、类挂上又摘掉」，中间帧像素未取证。⑤ **两个口径问题未改**：`statistics.totalUrls`（累计 URL 数，含仅发现未抓的）与 `/status` 的 `processedCount`（本轮已处理）会写同一个 `#totalUrls` 元素，后写的覆盖前写的 —— 实测同一页面上「已抓取总数 10」与「已处理 0」并列，容易让人以为数据丢了；；另外 `/api/Monitor/statistics` 把 `recentUrls[].downloadResult.content`（整页 HTML）也序列化进响应，实测 185 KB，页面每 5s 拉一次，属浪费。⑥ **4K 只验了布局，没验真机缩放**：用 `--window-size=3840,2400` 模拟，`--force-device-scale-factor` 在本机会静默失败，所以「150% / 200% 系统缩放下的观感」未验。⑦ 抓本地 loopback 页面时 `enableAntiBotDetection=true` 会被判反爬（本轮第一次抓被拦 1 次），为造数据临时关掉；这是启发式判断，不是缺陷，但**内网/本机站点会被误判**这点值得后面单独看。
 
+### 7.10.23 理顺两条口径问题：statistics 瘦投影 + 总数字段分家，顺带验掉 6 条未验证
+
+上一批留了两条「看着像数据丢了」的口径问题，这一批先修它们，再把仍悬着的 6 条未验证逐条验掉。验的过程里又撞出 2 个真缺陷（都在打印路径上），一并修了。
+
+**一、`/api/Monitor/statistics` 把整页 HTML 塞进响应（185 KB / 每 5 秒一次）**
+
+`GetStatistics` 原样返回 `recentUrls`，其中 `downloadResult.content` 是整页 HTML。但全仓只有 `Views/Home/index.cshtml` 消费它，且只用 `url / contentLength / contentType / isSuccess` 四个字段。
+
+修法：加 `ProjectRecent(IEnumerable<CrawlResult>, bool includeContent)` 做瘦投影，只留 `request{url,depth,referrer,method}` 与 `downloadResult` 里 14 个标量字段，`content` 置 `null`；`GetStatistics` 加 `[FromQuery] bool includeContent = false`，需要全文时显式带 `?includeContent=true`。
+
+**刻意不改 `CrawlResult` / `DownloadResult` 模型本身**——那是导出、重放、落库三条链路共用的公共模型，为一个读接口的带宽省事去动它，会把影响面扩散到不该动的地方。这一点写进了方法注释。
+
+实测响应体积：默认 **185199 B → 4412 B**（降 97.6%），`?includeContent=true` 仍可拿 **179528 B** 全文。
+
+**二、`#totalUrls` 被两个不同口径的字段抢写**
+
+`updateStatisticsDisplay`（读 `/status` 的 `processedCount`，本轮已处理）和 `refreshServerStatus`（读 `statistics.totalUrls`，累计含仅发现）都写同一个 `#totalUrls`，后写的覆盖前写的。所以同一屏上会出现「已抓取总数 10」与「已处理 0」并列，像数据丢了。
+
+修法：`processedCount` 只写 `#processedCount`；文案「已处理」→「**本轮已处理**」；「已抓取总数」的 `.stat-label` 加 `title="累计 URL 数，含只发现还没抓的（口径与「本轮已处理」不同）"`。两个口径现在各占一个位置，都留着——它们是两个真实的指标，不该合并成一个。
+
+**三、6 条未验证的验收结果**
+
+| 上批列的未验证项 | 这次验的方式 | 结果 |
+|---|---|---|
+| 桌面壳 WebView2 里没截图 | `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9223 --remote-allow-origins=*'` 起壳，`curl /json/list` 拿 ws 地址，PowerShell 用 `ClientWebSocket` 直接发 `Page.captureScreenshot` | **验成了**：1440×900 截图 176041 B，皮肤圆点、渐变状态字、性能趋势真实曲线、「本轮已处理 0 / 已抓取总数 10」、SignalR 最近活动全部与 Chromium 下一致 |
+| 打印只验样式、没出真 PDF | **chromium-1148 的 `--print-to-pdf` 挂死**，换 Edge（`msedge.exe --headless=new --print-to-pdf`）7 秒出 115–123 KB | 出了 3 轮真 PDF，并据纸面修掉 2 个新缺陷（见下） |
+| 图表 canvas 内容不受打印 CSS 影响 | 真 PDF 成实证 | 环心文字在纸上是浅灰，几乎不可见 → 已修（见下） |
+| 9 类齐全时的图例折行/分隔缝/9 色 | 上一批已验（探针注入 9 类） | 无需重验 |
+| 4K 网点 | 上一批已验 | 无需重验 |
+| 皮肤 120ms 淡入中间帧 | 无头浏览器不推进 transition，抓不到 | 仍不可验，但过渡属性与时长已取证 |
+
+**四、真 PDF 暴露的 2 个新缺陷**
+
+| # | 现象 | 根因 | 修法 |
+|---|---|---|---|
+| 1 | 打印时 10 个指标卡排成 2 列 5 行，白占半页 | A4 打印视口约 700 CSS px，命中 `@media (max-width:860px)` 的 2 列断点 | print 段把 `.stats-grid` 钉成 `repeat(5, minmax(0,1fr))`，`.stat-value` 17px、`.stat-label` 10.5px，真 PDF 里变成 **5 列 2 行** |
+| 2 | 环形图中心的总数在纸上几乎看不见 | **canvas 内容不受打印 CSS 影响**（Chart.js 画在 canvas 上）；先试 `beforeprint → chart.update('none')`，但 **Edge headless 打印不派发 `beforeprint`**，PDF 里环心仍是浅灰 | 环心改成 **HTML 覆盖层** `.ring-center`（`position:absolute; top:44%; pointer-events:none`，`b` 30px 用 `var(--text)`、`span` 12px 用 `var(--text-3)`），删掉 `centerText` 插件、`plugins: []`；屏幕与纸面都从 `--text` 取色，天然跟着皮肤和打印覆盖走 |
+
+补的还有 print 段的变量覆盖：`--text:#111 / --text-2:#333 / --text-3:#555 / --chart-legend:#333 / --surface-solid:#fff` 全部 `!important`。canvas 与 `var()` 消费方需要**变量本身变深**，改单个选择器没用。
+
+> **边界与未验证**：① **`chromium-1148` 的 `--print-to-pdf` 会挂死**（17 个实例全卡，已按可执行文件路径精确清掉、没碰用户浏览器）——本机出 PDF 只用 Edge。② **Edge headless 打印不派发 `beforeprint`**，所以任何依赖 `beforeprint` 的打印适配在本机都验不了；canvas 类内容只能改成「屏幕也生效」的 HTML 覆盖层。③ **WebView2 截图依赖 `--remote-allow-origins`**：不加上这条，`/json/list` 能读但 ws 握手会被拒；`Invoke-RestMethod` 读 `/json` 会超时，要用 `curl.exe`。④ **壳的 WebView2 进程与系统 SearchHost 的 `msedgewebview2.exe` 混在同一进程列表里**（user-data-dir 指向 `MicrosoftWindows.Client.CBS_*`），不能按进程名判断壳的内核是否带调试参数。⑤ **首页打印 PDF 未逐页看过**（只验了指标排布与首页字段，未核分页位置）。⑥ 桌面壳「复用非壳拉起的外部后端时，关壳不会停掉那个实例」这条语义未改，属既有设计。⑦ 抓取配置里 `AntiBot.enableDetection=false`、seeds 指向本机页面，是在造数据的临时状态，发布前需恢复。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。

@@ -1727,3 +1727,17 @@ CrawlerMonitor
 14. ConvertFrom-Json 对 statistics 会报「键大小写不同」（下载内容里有 Title 与 title），要用 -AsHashtable；Invoke-RestMethod 对该响应直接返回 string 而非对象。
 15. 边界：桌面壳 WebView2 里仍未截图（omni_device_use 截壳两次超时，WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 走 CDP 没试通）；打印只验样式没出真 PDF；图表 canvas 内容不受打印 CSS 影响、图例在纸上偏淡；120ms 中间帧抓不到。
 16. 两个口径问题没改：statistics.totalUrls（累计 URL 数，含仅发现未抓的）与 /status 的 processedCount（本轮已处理）写同一个 #totalUrls 元素，后写覆盖前写，实测「已抓取总数 10」与「已处理 0」并列；/api/Monitor/statistics 把 recentUrls[].downloadResult.content 整页 HTML 也序列化（实测 185 KB），页面每 5s 拉一次属浪费。
+
+【第124项】理顺两条口径问题：statistics 瘦投影 + 总数字段分家，顺带验掉 6 条未验证
+1. 真缺陷①：/api/Monitor/statistics 把 recentUrls[].downloadResult.content 整页 HTML 也序列化，实测 185199 B，页面每 5s 拉一次。加 ProjectRecent(IEnumerable<CrawlResult>, bool includeContent) 瘦投影，只留 request{url,depth,referrer,method} 与 downloadResult 14 个标量字段、content 置 null；GetStatistics 加 [FromQuery] bool includeContent = false。实测默认 4412 B（降 97.6%），?includeContent=true 仍 179528 B。
+2. 刻意不改 CrawlResult / DownloadResult 模型：那是导出、重放、落库三条链路共用模型，为单个读接口的带宽去动它会把影响面扩散。理由写进方法 XML 注释。全仓只有 index.cshtml 消费 recentUrls，且只用 url/contentLength/contentType/isSuccess 四个字段。
+3. 真缺陷②：updateStatisticsDisplay（读 /status.processedCount，本轮已处理）与 refreshServerStatus（读 statistics.totalUrls，累计含仅发现）写同一个 #totalUrls，后写覆盖前写，同一屏出现「已抓取总数 10」与「已处理 0」并列。修法：processedCount 只写 #processedCount，文案改「本轮已处理」，「已抓取总数」的 .stat-label 加 title 说明口径差异。两个口径都保留——它们是两个真实指标。
+4. 桌面壳 WebView2 截图终于验成：WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9223 --remote-allow-origins=*' 起壳 → 9223 监听 → curl.exe /json/list 拿 ws → PowerShell System.Net.WebSockets.ClientWebSocket 自己发 Emulation.setDeviceMetricsOverride + Page.captureScreenshot → base64 解码落盘。1440×900、176041 B，皮肤圆点/渐变状态字/真实性能曲线/本轮已处理 0 与已抓取总数 10/最近活动全部与 Chromium 下一致。
+5. CDP 三个坑：不加 --remote-allow-origins 时 /json/list 能读但 ws 握手被拒；Invoke-RestMethod 读 /json 会超时要用 curl.exe；壳的 msedgewebview2 与系统 SearchHost 的实例混在同一进程列表（user-data-dir 指向 MicrosoftWindows.Client.CBS_*），不能按进程名判断壳内核是否带调试参数。
+6. 真 PDF 工具链：chromium-1148 的 --print-to-pdf 会挂死（17 个实例全卡），换 msedge.exe --headless=new --disable-gpu --no-pdf-header-footer --print-to-pdf=<abs> 7 秒出 115–123 KB。Edge headless 打印不派发 beforeprint。
+7. 真缺陷③（真 PDF 暴露）：A4 打印视口约 700 CSS px，命中 @media (max-width:860px) 的 2 列断点，10 个指标排成 2 列 5 行白占半页。print 段把 .stats-grid 钉成 repeat(5, minmax(0,1fr))、.stat-value 17px、.stat-label 10.5px，真 PDF 里变 5 列 2 行。
+8. 真缺陷④（真 PDF 暴露）：环形图中心总数在纸上几乎不可见——canvas 内容不受打印 CSS 影响。先试 beforeprint → chart.update('none') 无效（Edge headless 不派发 beforeprint）。终解是环心改 HTML 覆盖层 .ring-center（position:absolute; top:44%; translateY(-50%); pointer-events:none; b 30px 用 var(--text)、span 12px 用 var(--text-3)），删 centerText 插件、plugins: []，updateErrorDistribution 写 #ringTotal。屏幕与纸面同源取色，天然跟着皮肤与打印覆盖走。
+9. print 段变量覆盖：canvas 与 var() 消费方需要变量本身变深，改单个选择器无效，故给 --text:#111 / --text-2:#333 / --text-3:#555 / --chart-legend:#333 / --surface-solid:#fff 全部加 !important。改这段时曾误删 body { background:#fff; color:#111 }，已补回。
+10. PDF 迭代三轮留档：print-paper-err.pdf 115413 B（修前，2 列 5 行 + 环心浅灰）→ pdf2-err.pdf 122824 B（5 列已好、环心仍浅灰）→ pdf3-err.pdf 123198 B（终版，5 列 2 行 + 环心黑色可读）。
+11. 边界：首页打印 PDF 未逐页看过（只验指标排布与首页字段，未核分页位置）；120ms 淡入中间帧仍抓不到（无头浏览器不推进 transition）；4K 只验布局未验系统缩放（--force-device-scale-factor 在本机静默失败）。
+12. 收尾：关壳（5180 释放、后端 5199 保留）、单测 1224 通过 0 失败、脱敏扫描 0 命中。抓取配置里 AntiBot.enableDetection=false 与指向本机页面的 seeds 是造数据临时状态，发布前需恢复。

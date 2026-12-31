@@ -45,6 +45,32 @@
        放在整宽画布里会左右各空 400px，看着像没画完 */
     .chart-box-ring { max-width: 480px; margin: 0 auto; height: 340px; }
     #errorDistributionChart { max-width: 100%; }
+    /* 环心文字：绝对居中，压在 canvas 之上但不吃鼠标事件。
+       legend 在底部约占 40px，所以垂直中心按 canvas 区域偏上取 44%。 */
+    .ring-center {
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: 44%;
+        transform: translateY(-50%);
+        text-align: center;
+        pointer-events: none;
+    }
+    .ring-center b {
+        display: block;
+        font-size: 30px;
+        font-weight: 700;
+        line-height: 1.1;
+        color: var(--text);
+        font-variant-numeric: tabular-nums;
+    }
+    .ring-center span {
+        display: block;
+        margin-top: 6px;
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--text-3);
+    }
     @@media (max-width: 860px) {
         .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
         .stat-value { font-size: 22px; }
@@ -126,6 +152,13 @@
             -->
             <div class="chart-box chart-box-ring">
                 <canvas id="errorDistributionChart"></canvas>
+                <!-- 环心的总数原先由 canvas 插件画，颜色只能靠 cssVar() 现取 ——
+                     打印时 canvas 不会重绘（Edge 的 headless 打印连 beforeprint 都不派发），
+                     纸上就是一片浅灰。改成 HTML 覆盖层后颜色归 CSS 管，屏幕/打印/换皮肤都自动对。 -->
+                <div class="ring-center">
+                    <b id="ringTotal">0</b>
+                    <span>错误总计</span>
+                </div>
             </div>
         </div>
 
@@ -210,34 +243,26 @@
             return v || fallback;
         }
 
+        // canvas 里的颜色是绘制时现取的：打印样式虽然把 --text/--chart-legend 改深了，
+        // 但不会自己重画一次。第 124 项用 Edge 出真 PDF 时，环形图中心的总数与图例几乎是白的。
+        // beforeprint / afterprint 各重绘一次（不带动画），屏幕上看不到影响。
+        function redrawChartForPrint() {
+            if (!errorDistributionChart) return;
+            try {
+                errorDistributionChart.update('none');
+            } catch (error) {
+                console.error('print 重绘失败：', error);
+            }
+        }
+
+        window.addEventListener('beforeprint', redrawChartForPrint);
+        window.addEventListener('afterprint', redrawChartForPrint);
+
         // 初始化错误分布图表
         function initializeChart() {
-            // 环形图中心写总数：暗色下空白圆心太空，写一个数才像仪表盘。
-            // 用插件在 chartArea 中心绘制，legend 占位后位置仍然准。
-            // 颜色每次绘制时现取，换皮肤不用重建图表。
-            const centerText = {
-                id: 'centerText',
-                afterDraw(chart) {
-                    const data = chart.data.datasets[0].data;
-                    const total = data.reduce((a, b) => a + (Number(b) || 0), 0);
-                    const area = chart.chartArea;
-                    if (!area) return;
-                    const cx = (area.left + area.right) / 2;
-                    const cy = (area.top + area.bottom) / 2;
-                    const ctx = chart.ctx;
-                    ctx.save();
-                    ctx.textAlign = 'center';
-                    ctx.textBaseline = 'middle';
-                    ctx.font = '700 30px system-ui, -apple-system, "Microsoft YaHei", sans-serif';
-                    ctx.fillStyle = cssVar('--text', '#eaf6fb');
-                    ctx.fillText(String(total), cx, cy - 9);
-                    ctx.font = '500 12px system-ui, -apple-system, "Microsoft YaHei", sans-serif';
-                    ctx.fillStyle = cssVar('--text-3', '#64748b');
-                    ctx.fillText('错误总计', cx, cy + 17);
-                    ctx.restore();
-                }
-            };
-
+            // 环心总数改由 HTML 覆盖层（.ring-center）承载：canvas 里画不出"打印时可读"的效果
+            // —— 打印渲染不会重绘 canvas，颜色只能靠绘制那一刻的 cssVar() 快照。
+            // 覆盖层跟着 CSS 走，屏幕/打印/换皮肤都自动正确。
             const ctx = document.getElementById('errorDistributionChart').getContext('2d');
             const ringBorder = cssVar('--surface-solid', '#0b1119');
             errorDistributionChart = new Chart(ctx, {
@@ -254,7 +279,7 @@
                         hoverBorderColor: ringBorder
                     }]
                 },
-                plugins: [centerText],
+                plugins: [],
                 options: {
                     // 父容器 .chart-box 有死高度(340px)，maintainAspectRatio:false 才不会出现
                     // 第 118 项那种"容器无高度 → 画布反复变尺寸 → 停在已清空未重画"的白板。
@@ -535,6 +560,12 @@
             errorDistributionChart.data.labels = labels;
             errorDistributionChart.data.datasets[0].data = data;
             errorDistributionChart.data.datasets[0].backgroundColor = colors;
+
+            // 环心总数写在覆盖层上（原来是 canvas 插件画的）
+            const ringTotal = document.getElementById('ringTotal');
+            if (ringTotal) {
+                ringTotal.textContent = data.reduce((a, b) => a + (Number(b) || 0), 0);
+            }
             // 类型多于 6 种时图例会自动折行，这里只保证间距不挤；
             // 注意这里会整体替换 labels 配置，usePointStyle 必须保留，否则圆点会变回方块。
             errorDistributionChart.options.plugins.legend.labels = {
