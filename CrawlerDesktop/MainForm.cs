@@ -283,19 +283,56 @@ internal sealed class MainForm : Form
         return icon;
     }
 
+    /// <summary>
+    /// 启动期间的骨架页：内核一就绪就顶上去，让"界面已经出现"不再取决于后端。
+    /// 内联 HTML（<c>NavigateToString</c> 不加载外部资源），配色跟监控页的暗色系一致。
+    /// </summary>
+    private const string BootSkeletonHtml = @"<!doctype html>
+<html lang=""zh-CN""><head><meta charset=""utf-8""><title>CrawlerFramework</title>
+<style>
+:root{color-scheme:dark}
+html,body{height:100%;margin:0}
+body{display:flex;align-items:center;justify-content:center;background:#0b1119;
+  color:#e6edf3;font-family:'Microsoft YaHei UI','Segoe UI',sans-serif}
+.box{text-align:center}
+.ring{width:46px;height:46px;margin:0 auto 18px;border-radius:50%;
+  border:3px solid rgba(34,211,238,.18);border-top-color:#22d3ee;animation:spin .9s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.t{font-size:15px;letter-spacing:.04em}
+.s{margin-top:8px;font-size:12px;color:#7d8b99}
+</style></head>
+<body><div class=""box"">
+<div class=""ring""></div>
+<div class=""t"">正在启动本地服务…</div>
+<div class=""s"">首次启动需要几秒；之后从托盘恢复会直接复用已在跑的服务</div>
+</div></body></html>";
+
+    /// <summary>
+    /// 启动链。后端与 WebView2 内核互不依赖，所以并行跑。
+    /// <para>
+    /// 修前是"内核就绪 → 再拉起后端 → 再设 Source"三段串行，实测用户要盯着覆盖层等 10.8 秒（冷启动 24 秒）。
+    /// 打点后看清了两段的真实成本：内核初始化 4~6 秒、后端经壳拉起只要 1.9 秒（自己单独跑 122ms 就报 healthy）。
+    /// 串行等于把两段相加，并行只等较长的那一段；内核一就绪就先把骨架页顶上，进一步削掉"眼巴巴等文字"的观感。
+    /// </para>
+    /// </summary>
     private async Task InitializeAsync()
     {
+        var progress = new Progress<string>(text => _overlay.Text = text);
+
+        // 先放后端跑起来，不等内核。EnsureBackendAsync 是 async 方法，异常都在 Task 里，这里不会同步抛出。
+        var backendTask = _backend.EnsureBackendAsync(progress, CancellationToken.None);
+
         try
         {
             var dataFolder = this.PrepareWebViewDataFolder();
-            var environment = await CoreWebView2Environment.CreateAsync(null, dataFolder);
-            await _webView.EnsureCoreWebView2Async(environment);
+            var environment = await CoreWebView2Environment.CreateAsync(null, dataFolder).ConfigureAwait(true);
+            await _webView.EnsureCoreWebView2Async(environment).ConfigureAwait(true);
 
             var core = _webView.CoreWebView2;
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.IsStatusBarEnabled = false;
             core.Settings.IsZoomControlEnabled = false;
-            // Ctrl+P 走 WebView2 自己的浏览器快捷键，落到 ShowPrintUIAsync(Browser)；
+            // Ctrl+P 走 WebView2 自己的浏览器快捷键，落到 ShowPrintUI(Browser)；
             // 关掉它键盘就全被页面吃掉，壳里除了工具条那个按钮再没别的打印入口。
             core.Settings.AreBrowserAcceleratorKeysEnabled = true;
             core.NewWindowRequested += OnNewWindowRequested;
@@ -309,13 +346,34 @@ internal sealed class MainForm : Form
                 + $"另一个可能是浏览器缓存目录不可用（当前指向 {PreferredWebViewDataFolder}）。",
                 ex);
 
+            // 后端这时候可能已经在拉起了：等它一次，别留下未观察的任务异常和没人管的进程
+            try
+            {
+                await backendTask.ConfigureAwait(true);
+            }
+            catch
+            {
+                // 已经在报 WebView2 的错了，后端这条不再重复报
+            }
+
             return;
+        }
+
+        // 内核就绪 → 立刻把骨架页顶上去。它是内联 HTML，不依赖后端，所以界面出现不再被后端拖住。
+        try
+        {
+            _webView.CoreWebView2.NavigateToString(BootSkeletonHtml);
+            _webView.Visible = true;
+            _overlay.Visible = false;
+        }
+        catch (Exception ex)
+        {
+            LogShell("骨架页加载失败（不影响后续加载真实页面）：" + ex.Message);
         }
 
         try
         {
-            var progress = new Progress<string>(text => _overlay.Text = text);
-            var result = await _backend.EnsureBackendAsync(progress, CancellationToken.None);
+            var result = await backendTask.ConfigureAwait(true);
             _backendStartedByShell = _backend.OwnsRunningBackend;
             _statusLabel.Text = _profileFallbackReason is null
                 ? result

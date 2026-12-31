@@ -1846,3 +1846,15 @@ CrawlerMonitor
     - 真因：DroppingServer 的断连可能被分类成 Network（可兜底）或 ConnectError（不可兜底），次数随负载变
     - 改法：次数只锁 >=1，语义改用确定性断言（DenyByCircuitOpen + 旧签名 false / IsCanceled==false）
     - 连跑 4 次全量：1234 通过 / 0 失败，四次全绿
+
+【第130项】桌面端启动链：并行拉起后端 + 骨架首屏
+  ① 打点工具：D:\Work\_run130\{startup-probe.ps1, startup-probe2.ps1}（100ms 粒度记录窗口/骨架/后端进程/health/真实页）
+  ② 量出的真相：后端单独跑 122ms 就 healthy，慢的是壳串行干三件事
+    - 修前串行：内核初始化 4~6s -> 后端 1.9s -> 才设 Source；用户等 10.8s（冷启动 24s）
+  ③ 改动 CrawlerDesktop\MainForm.cs
+    - 并行：先起 EnsureBackendAsync 的 Task 不 await，做完 WebView2 初始化再统一 await（异常都在 Task 里，不丢）
+    - 骨架首屏：内核就绪即 NavigateToString(BootSkeletonHtml)，收覆盖层；内联 HTML 不依赖后端
+    - 后端失败时 ShowFailure 会重盖覆盖层，骨架不挡报错
+  ④ 修后（3 次中位）：窗口 1.0~1.4s、骨架 3.2s 可见、health 8.3~9.2s、真实页 8.9s（省 1.9s = 后端冷启动时长）
+  ⑤ 使用建议（已写进骨架）：托盘恢复会复用已在跑的后端，那条路径秒开
+  ⑥ 未验证：只在 Debug 量过，Release/安装包未量；托盘复用秒开只按逻辑推断；首次测量有 16.9s 离群值（刚 build）
