@@ -3707,7 +3707,54 @@ node --test tests/frontend/console-state.test.mjs
 ② `serverTimeout` 的因果只在"8 s vs 默认 30 s"两点上成立，中间值（如 15 s）没测；
 ③ 5 秒定时器只观察到"每 5 秒一次"，没验它在页面隐藏（最小化到托盘）时是否被浏览器节流 ——
    chromium 对后台标签会降频，壳内最小化时的行为没测；
-④ ①②③ 三条都在本机 chromium-1148 / WebView2 上跑，换浏览器大版本没复验。
+④ ①②③ 三条都在本机 chromium-1148 / WebView2 上跑，换浏览器大版本没复验。**（更正：本机并没有 chromium-1148，
+   实际跑的是 MS Edge 159.0.4402.78，见 7.10.43）**
+
+### 7.10.43 四条「验不了 / 没验」逐条落地：DPI 身份、超时三点、托盘节律、内核口径（第 144 项）
+
+**先更正 143 的一项口径错误。** 143 写"三条都在本机 chromium-1148 / WebView2 上跑"，但 `Resolve-E2eChrome`
+实际选中的是 **MS Edge `159.0.4402.78`**（`--no-sandbox --disable-gpu --disable-sync --headless=new` 起的那个），
+本机磁盘上已经没有 Playwright 的 chromium 目录（`%LOCALAPPDATA%\ms-playwright` 不存在）。
+所以 143 那些"chromium"数字的真实出处是 Edge 159，不是 chromium-1148。
+
+**四条的结果**
+
+| # | 143 项留下的未验证 | 本批做法 | 结果 |
+|---|---|---|---|
+| ① | 真·系统缩放（150% / 200%）没验 | 系统 DPI 只有 96，改缩放要注销 —— 本机确实做不出来。改验**决定"缩放后糊不糊"的那个东西**：进程 / 窗口的 DPI 感知级别 | 壳进程 `GetProcessDpiAwareness = 2`（PerMonitor），窗口上下文 `AreDpiAwarenessContextsEqual(ctx, -4) = True`，即 **PerMonitorV2（ctx=34）**。这意味着系统缩放时窗口按逻辑像素重排、由系统按实际 DPI 栅格化，不走"96 DPI 位图整体拉伸"那条路 |
+| ② | `serverTimeout` 只在 8 s / 30 s 两点成立，中间值没测 | 把 `merge-and-timeout.ps1` 升级成 `-TimeoutMatrix`，8 / 15 / 25 三个点各挂起一次后端 | **7.7 / 14.7 / 24.7 s**（期望 8 / 15 / 25）。三点基本线性，误差就是 0.2 s 的轮询粒度 |
+| ③ | 页面最小化到托盘时，那个"5 秒再试"是否被降频没测 | 注入徽标钩子 → `ShowWindow(SW_MINIMIZE)` → 确认 `visibilityState=hidden` → 杀后端 → 观察 **420 秒**（跨过 chromium「隐藏 5 分钟后 1 次/分钟」的阈值） | **59 次间隔全是 6 秒，一次都没变 60 秒** —— WebView2 不把最小化当"可降频的隐藏页"。另：隐藏态下"5 秒"实际是 **6 秒**（隐藏页定时器被放宽到 1 秒粒度），首次落 `offline` 从 62.1 s 变成 **65.8 s** |
+| ④ | 换浏览器大版本没复验 | 查两个形态各自的内核版本 | Edge `159.0.4402.78`，壳内 WebView2 的 `Browser.getVersion` 也是 `Edg/159.0.4402.78` —— **本机只有一个内核版本，这条本机验不了**。已验的是"headless Edge"与"WebView2 窗口"两种形态 |
+
+**补测：托盘里把服务重新拉起来要多久**
+
+最小化 → 杀后端 → 等 70 秒落 `offline` → 起后端：**8.7 秒**连回（`online / 已连接`），其中约 1–2 秒是后端冷启动。
+窗口恢复后 2 秒仍是 `online`。也就是"托盘里重启服务，回来大概 9 秒"。
+
+**入仓的两个脚本 + 一处升级**
+
+- `shell-dpi-identity.ps1` —— ①：读内核版本、进程 DPI 感知、窗口 DPI 上下文、本机 DPI；
+- `minimized-cadence.ps1` —— ③：最小化后的重连节拍（`-ObserveSeconds` 可调到 420 跨阈值）；
+- `merge-and-timeout.ps1` 升级：`-TimeoutMatrix 8000,15000,25000`，默认三点，另外支持 `-ChromePath` 指内核。
+
+本批真跑：`shell-dpi-identity` 3/3、`minimized-cadence` 3/3（100 s 与 420 s 各一遍）、
+`merge-and-timeout` 8/8（含三点）。
+
+**两个坑**
+
+1. **`GetThreadDpiAwarenessContext()` 查的不是壳。** 第一次这么写，读回来的是本脚本那个 PowerShell 线程的上下文
+   （Unaware），于是判成"壳不是 PerMonitorV2"，断言 FAIL。正确 API 是 `GetWindowDpiAwarenessContext(hwnd)` ——
+   必须按窗口查。这条和 143 那个"观测点选错"是同一类错误：**测的东西得是对面那个进程的状态**。
+2. **`ApplicationHighDpiMode` 是 WinForms 的属性，写在 WPF 壳的 csproj 里不起作用。** 壳之所以是 PerMonitorV2，
+   是 .NET 9 WPF 默认清单给的，不是这行配置给的那一行。留着它不报错，但会让人以为"配置管了这件事"。
+
+**未验证（据实）**
+
+① **真·系统缩放下的观感**本机仍然没验：96 DPI 的机器上做不出 150%/200%，需要换机或注销后改缩放再登录。
+   本批能说的是「进程是 PerMonitorV2，走的是系统级重排而不是位图拉伸」，**不是**「我看过 200% 下的样子」；
+② **跨显示器拖动**没验：本机只有一块 1920×1080 @100%，没有第二块不同 DPI 的屏；
+③ 降频这条只测到 7 分钟（已跨过 5 分钟阈值），15 分钟以上的长挂没测；
+④ 换内核大版本仍没验：本机 Edge 与 WebView2 是同一个版本号，能凑出的"两个内核"不存在。
 
 ### 7.11 条件请求：304 让"没变"不再重下载
 

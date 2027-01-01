@@ -2280,3 +2280,23 @@ CrawlerMonitor
 ├─ 未验证：①真系统缩放（本机 96dpi，改缩放要注销/换机），CDP 模拟只证 CSS 层不乱、不证 WebView2 栅格化；
 │  ②serverTimeout 只在 8s vs 30s 两点成立，15s 没测；③页面隐藏/最小化到托盘时 5 秒定时器是否被降频没测；
 │  ④三条都在本机 chromium-1148 / WebView2 上跑，换大版本未复验
+
+【第144项】2026-07-14 四条「验不了 / 没验」逐条落地：DPI 身份、超时三点、托盘节律、内核口径
+├─ 先更正 143 的口径错误：本机没有 chromium-1148（%LOCALAPPDATA%\ms-playwright 不存在），
+│  Resolve-E2eChrome 实际选的是 MS Edge 159.0.4402.78
+├─ ① 真系统缩放（本机 96dpi 做不出来）→ 改验决定"糊不糊"的东西：壳进程 GetProcessDpiAwareness=2（PerMonitor）、
+│  窗口上下文 AreDpiAwarenessContextsEqual(ctx,-4)=True（PerMonitorV2，ctx=34）→ 系统缩放时按逻辑像素重排，
+│  不走"96dpi 位图整体拉伸"
+├─ ② serverTimeout 中间值：merge-and-timeout 升级 -TimeoutMatrix，8/15/25 三点 → 感知 7.7 / 14.7 / 24.7 s
+├─ ③ 最小化到托盘：ShowWindow(SW_MINIMIZE) 后 visibilityState=hidden 确认；观察 420 秒（跨 chromium 5 分钟
+│  降频阈值）→ 59 次间隔全 6 秒，一次没变 60 秒；隐藏态下"5 秒"实际是 6 秒（定时器被放宽到 1 秒粒度），
+│  首次落 offline 62.1 → 65.8 s
+├─ ③补：托盘里重启服务 → 8.7 s 连回（含后端冷启 1–2 s），恢复窗口后 2 秒仍 online
+├─ ④ 内核：Edge 159.0.4402.78 与壳内 WebView2 的 Browser.getVersion 同为 Edg/159.0.4402.78 →
+│  本机只有一个内核版本，换大版本验不了；已验的是 headless Edge 与 WebView2 窗口两种形态
+├─ 入仓：shell-dpi-identity.ps1（①）、minimized-cadence.ps1（③，-ObserveSeconds 可跨阈值）、
+│  merge-and-timeout.ps1 升级 -TimeoutMatrix + -ChromePath；本批真跑 3/3、3/3（100s 与 420s 两遍）、8/8
+├─ 两个坑：GetThreadDpiAwarenessContext() 查的是本脚本 PowerShell 的线程不是壳（要 GetWindowDpiAwarenessContext(hwnd)）；
+│  ApplicationHighDpiMode 是 WinForms 属性，写在 WPF 壳 csproj 里不起作用（PerMonitorV2 是 .NET 9 WPF 默认清单给的）
+├─ 未验证：①真系统缩放下的观感（要换机/注销）②跨显示器拖动（本机只有一块 1920×1080@100%）
+│  ③降频只测到 7 分钟，15 分钟以上未测 ④换内核大版本本机凑不出第二个内核

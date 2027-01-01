@@ -11,7 +11,9 @@ param(
     [int]$Port = 9345,
     [Parameter(Mandatory = $true)][int]$BackendPid,
     [string]$Base = 'http://127.0.0.1:5180',
-    [string]$OutDir = (Join-Path ([IO.Path]::GetTempPath()) 'crawler-e2e\out')
+    [string]$OutDir = (Join-Path ([IO.Path]::GetTempPath()) 'crawler-e2e\out'),
+    [int[]]$TimeoutMatrix = @(8000, 15000, 25000),
+    [string]$ChromePath
 )
 
 . "$PSScriptRoot\cdp-lib.ps1"
@@ -28,7 +30,8 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $profile = Join-Path $env:TEMP "cdp-$Port"
 if (Test-Path -LiteralPath $profile) { cmd /c "rd /s /q `"$profile`"" }
 
-$session = Start-E2eBrowser -Port $Port
+$session = Start-E2eBrowser -Port $Port -ChromePath $ChromePath
+"浏览器：$($session.Chrome)"
 $proc = Get-Process -Id $BackendPid
 $h = $proc.Handle
 $resumed = $false
@@ -58,46 +61,54 @@ try {
     Test-E2eAssertion $session '第二枪没带 contentLength，旧大小保留' ($r4.afterFail[3] -eq '12.06 KB') "cell3=$($r4.afterFail[3])"
     Test-E2eAssertion $session '第二枪没带 contentType，旧类型保留' ($r4.afterFail[2] -eq 'text/html') "cell2=$($r4.afterFail[2])"
 
-    $js1 = @'
+    # 多个 serverTimeout 点各测一次：只测 8 s 与默认 30 s 两点，只能说「这个数字是它打的」，
+    # 说不了「感知 ≈ serverTimeout」这条线性关系。默认给 8/15/25 三个点。
+    foreach ($ms in $TimeoutMatrix) {
+        $js1 = @"
 (() => {
-  window.__t8 = { started: Date.now(), connected: 0, closed: 0 };
-  const c = new signalR.HubConnectionBuilder().withUrl('/crawlerHub').withServerTimeout(8000).build();
-  window.__c8 = c;
-  c.onclose(() => { window.__t8.closed = Date.now(); });
-  c.start().then(() => { window.__t8.connected = Date.now(); }).catch(e => { window.__t8.err = String(e); });
+  window.__tp = { started: Date.now(), connected: 0, closed: 0 };
+  const c = new signalR.HubConnectionBuilder().withUrl('/crawlerHub').withServerTimeout($ms).build();
+  window.__cp = c;
+  c.onclose(() => { window.__tp.closed = Date.now(); });
+  c.start().then(() => { window.__tp.connected = Date.now(); }).catch(e => { window.__tp.err = String(e); });
   return 'starting';
 })()
-'@
-    Invoke-CdpEval $session $js1 | Out-Null
+"@
+        Invoke-CdpEval $session $js1 | Out-Null
 
-    $connected = $false
-    $st = $null
-    for ($i = 0; $i -lt 40; $i++) {
-        Start-Sleep -Milliseconds 250
-        $st = Invoke-CdpEval $session 'JSON.stringify(window.__t8 || {})' | ConvertFrom-Json
-        if ($st.connected) { $connected = $true; break }
+        $connected = $false
+        $st = $null
+        for ($i = 0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 250
+            $st = Invoke-CdpEval $session 'JSON.stringify(window.__tp || {})' | ConvertFrom-Json
+            if ($st.connected) { $connected = $true; break }
+        }
+        if (-not $connected) { throw "serverTimeout=$ms 那条连接没连上：$($st | ConvertTo-Json -Compress)" }
+
+        $suspendAtJs = [double](Invoke-CdpEval $session 'Date.now()')
+        [void][SuspendProbeMerge]::NtSuspendProcess($h)
+
+        $closedAt = 0
+        $waitStart = Get-Date
+        $limit = [math]::Ceiling($ms / 1000) + 20
+        while (((Get-Date) - $waitStart).TotalSeconds -lt $limit) {
+            Start-Sleep -Milliseconds 200
+            $closedAt = [double](Invoke-CdpEval $session 'String((window.__tp||{}).closed || 0)')
+            if ($closedAt -gt 0) { break }
+        }
+        $perceived = if ($closedAt -gt 0) { [math]::Round(($closedAt - $suspendAtJs) / 1000, 1) } else { -1 }
+
+        [void][SuspendProbeMerge]::NtResumeProcess($h)
+
+        $expect = [math]::Round($ms / 1000, 1)
+        "serverTimeout=$ms ms 的静默断感知 = $perceived s（期望 ≈ $expect s）"
+        Test-E2eAssertion $session "serverTimeout=$expect s 时感知 ≈ $expect s（±4 s）" (
+            $perceived -ge ($expect - 2) -and $perceived -le ($expect + 4)) "感知 $perceived s"
+
+        # 让上一条连接先恢复，再测下一个点，避免同时挂起两条互不干扰
+        Start-Sleep -Seconds 3
     }
-    if (-not $connected) { throw "serverTimeout=8 s 那条连接没连上：$($st | ConvertTo-Json -Compress)" }
-
-    $suspendAtJs = [double](Invoke-CdpEval $session 'Date.now()')
-    [void][SuspendProbeMerge]::NtSuspendProcess($h)
-
-    $closedAt = 0
-    $waitStart = Get-Date
-    for ($i = 0; $i -lt 200; $i++) {
-        Start-Sleep -Milliseconds 200
-        $closedAt = [double](Invoke-CdpEval $session 'String((window.__t8||{}).closed || 0)')
-        if ($closedAt -gt 0) { break }
-        if (((Get-Date) - $waitStart).TotalSeconds -gt 40) { break }
-    }
-    $perceived = if ($closedAt -gt 0) { [math]::Round(($closedAt - $suspendAtJs) / 1000, 1) } else { -1 }
-
-    [void][SuspendProbeMerge]::NtResumeProcess($h)
     $resumed = $true
-
-    "serverTimeout=8 s 的断开感知 = $perceived s"
-    Test-E2eAssertion $session '把 serverTimeout 调到 8 s，静默断感知跟着降到 ~8 s' (
-        $perceived -ge 6.5 -and $perceived -le 12) "感知 $perceived s"
 
     Write-E2eSummary $session -OutDir $OutDir -Name "merge-and-timeout-$Port"
 }
