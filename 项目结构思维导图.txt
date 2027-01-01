@@ -2300,3 +2300,36 @@ CrawlerMonitor
 │  ApplicationHighDpiMode 是 WinForms 属性，写在 WPF 壳 csproj 里不起作用（PerMonitorV2 是 .NET 9 WPF 默认清单给的）
 ├─ 未验证：①真系统缩放下的观感（要换机/注销）②跨显示器拖动（本机只有一块 1920×1080@100%）
 │  ③降频只测到 7 分钟，15 分钟以上未测 ④换内核大版本本机凑不出第二个内核
+
+【第145项】「字段抽取多一张白纸」（129 项遗留、原因未定位）→ 真因是 .panel 漏在 break-inside:auto 之外
+├─ 现场：print 段先给 .card/.panel/.stat-item… 设 break-inside:avoid（短卡片靠它不被撕），
+│  再把 .card/.table-wrap/.table-responsive 放回 auto —— 放回的那组漏了 .panel
+├─ 而 Config 的页签容器就是 .tab-content.panel.config-panel → 整块（页头+页签+678px 表单≈980px）
+│  被当成不可分割单元推到第 2 页，第 1 页只剩标题和页签
+├─ 所以 129 项给 .tab-pane{break-inside:auto} 的补丁注定无效：子容器允许断，父容器不许断
+├─ 8 个页签里只有「字段抽取」够高，所以只有它暴露；其余 7 个一直正常
+├─ 逐页取证（真 PDF，解内容流）：
+│  · 修前 parsing.pdf 2 页：第 1 页 6086 B / Tj 45 / 矩形 7（白纸）、第 2 页 35477 B / Tj 59
+│  · 只修 .panel：第 1 页 37091 B / 矩形 40（内容回来了）、第 2 页仅剩尾巴 3604 B
+│  · 再收内边距：1 页 40413 B / Tj 104 —— 与修前 45+59=104 完全对上，内容不丢不重
+├─ 三处改动（都在 @media print 段）
+│  ① .panel 补进 break-inside:auto 组（白纸的直接原因）
+│  ② .config-panel padding 20px→6px、末尾说明 margin-top 8px→2px（只修①还溢出 15px）
+│  ③ 纸上边框一律 1px：html[data-skin] body … （comic 把 .card 设 3px、.alert/.btn/.nav-tabs/
+│     .form-check-input 设 2px，配置页这些框比 cyan 高 24px → comic 溢出 32px 又变 2 页）
+│     选择器要带 body 才到 0,2,2，压得住各皮肤的 [data-skin="comic"] .card（0,2,0）；
+│     只改 border-width 不改 style，cyan 那种本来没框线的元素不会凭空多框
+├─ 四套皮肤逐套验：cyan/paper/ember 一直 1 页；comic 修前 2 页（底边 997px）→ 修后 1 页（973px）
+│  只验一套皮肤就会漏掉 comic —— 它是唯一"边框更粗"的皮肤，而纸张高度对边框宽度敏感
+├─ 回归网（两件入仓）
+│  · tests/frontend/print-css.test.mjs 5 条（进 node --test，CI 会跑）：按花括号配平切出 print 段，
+│    按"最后一条生效声明"判 .panel/.card/.table-wrap 的 break-inside、tbody tr 不许撕行、
+│    配置页内边距上限、交互元素隐藏；做过反向验证（把 .panel 改回 avoid → 恰好那 1 条 FAIL）
+│  · Tools/e2e/config-print-pages.ps1：8 页签各点一次各出真 PDF，数 /Type /Page，断言可见且只占 1 页
+│    本批真跑 16/16 PASS
+├─ 回归：首页 2 页（164478 B）、ErrorStats 2 页（136185 B），与 126 项一致 → 放开 .panel 跨页没打坏别的页
+├─ 坑：Page.printToPDF 在部分内核会挂死不返回（脚本必须由外层带超时启动）；
+│  点完页签要等 2.6 秒（bootstrap .fade 等 transitionend，无头不推进过渡，900ms 拿到空白中间态）
+├─ 未验证：① 没真手按 Ctrl+P（走 CDP printToPDF，同源不同入口）② 纸张是 Letter（@page 只给 margin 12mm，
+│  没给 size），A4 下的分页位置没验 ③ 只验"规则表为空"这一态，填 10 条规则后的翻页点没测
+│  ④ 其余 7 页签只验页数，逐页目视只看过 basic 与 parsing ⑤ comic 余量仅约 6px，再多一行内容就会换页

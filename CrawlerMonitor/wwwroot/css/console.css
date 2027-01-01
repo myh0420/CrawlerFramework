@@ -2436,7 +2436,50 @@ html.skin-fade *:not(script):not(style):not(link) {
         break-inside: auto !important;
     }
 
+    /* 第 145 项：Config 的页签容器是 `.tab-content.panel`，它正好撞在上面
+       「.card, .panel, … { break-inside: avoid }」那条上 —— 下面这几行只把 .card 放开了，
+       .panel 漏在外面。于是 `.tab-pane { break-inside: auto }` 白设：子容器允许断，
+       但父容器不许断，整块（页头 + 页签 + 678px 高的表单）超出一页后被整体推到第 2 页，
+       第 1 页只剩标题和页签 —— 这就是「字段抽取多出一张白纸」。
+       实测：8 个页签里只有 parsing 是 2 页，其余内容矮、推不动所以没暴露。
+       长容器必须允许跨页；短容器本来就不跨页边界，放开这条不影响它们。 */
+    /* 第 145 项：配置页是全站最长的表单。「字段抽取」在纸上量到：页头 + 页签 + 表单共 980px，
+       而 Letter 扣掉 12mm 边距只剩约 965px —— 溢出 15px，最后那段说明被推到第 2 页，
+       单独占掉一张纸。屏幕上 20px 的内边距在纸上是白扔的空白，收到 10px 就够。 */
+    .config-panel {
+        padding: 6px 16px !important;
+    }
+
+    /* panel 末尾那段「取属性留空 = …」的说明，屏幕上有 8px 上边距；纸上这一段正好压在
+       分页线上，收掉 6px 就不换页（comic 皮肤下实测底边 979px，纸张可用约 979px）。 */
+    .config-panel .form-text.mt-2 {
+        margin-top: 2px !important;
+    }
+
+    /* 第 145 项：纸上再粗的描边也只是多占几毫米。comic 皮肤把 .card 设成 3px、.alert / .btn /
+       .nav-tabs / .form-check-input 设成 2px，配置页里这些框加起来比 cyan 多 24px ——
+       「字段抽取」因此在 comic 下溢出 32px、又变回 2 页（其余三套溢出 8px、仍是 1 页）。
+       统一收成 1px 之后四套皮肤的纸上高度一致。
+       选择器为什么写成 html[data-skin] body …：各皮肤用的是 `[data-skin="comic"] .card`
+       （权重 0,2,0），只写 html[data-skin] .card 是 0,1,1，压不住；带上 body 才到 0,2,2。
+       只改宽度、不改 border-style —— 原本没有边框的元素（例如 cyan 的 .alert）不会凭空多出框线。 */
+    html[data-skin] body .card,
+    html[data-skin] body .panel,
+    html[data-skin] body .alert,
+    html[data-skin] body .btn,
+    html[data-skin] body .nav-tabs,
+    html[data-skin] body .table-wrap,
+    html[data-skin] body .form-check-input,
+    html[data-skin] body .form-control,
+    html[data-skin] body .form-select,
+    html[data-skin] body textarea,
+    html[data-skin] body input[type="checkbox"],
+    html[data-skin] body input[type="radio"] {
+        border-width: 1px !important;
+    }
+
     .card,
+    .panel,
     .table-wrap,
     .table-responsive {
         break-inside: auto !important;

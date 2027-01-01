@@ -3756,6 +3756,86 @@ node --test tests/frontend/console-state.test.mjs
 ③ 降频这条只测到 7 分钟（已跨过 5 分钟阈值），15 分钟以上的长挂没测；
 ④ 换内核大版本仍没验：本机 Edge 与 WebView2 是同一个版本号，能凑出的"两个内核"不存在。
 
+### 7.10.44 「字段抽取多一张白纸」的真因找到了，四套皮肤的纸上高度也一并对齐（第 145 项）
+
+129 项留下的那条「Config 页『字段抽取』打印多出一张白纸、原因未定位」，本批查清了：
+**不是页签本身不可分页，是它的父容器 `.tab-content.panel` 被 print 段判成了"不可分割"。**
+
+print 段先给容器统一设 `break-inside: avoid`（短卡片靠它不被撕成两半），随后再把几个选择器放回 `auto`：
+
+```css
+.card, .panel, .stat-item, .chart-box, .table-wrap, .doc-list, .doc-p { break-inside: avoid; }
+/* 后面"放回 auto"那一组 */
+.card, .table-wrap, .table-responsive { break-inside: auto !important; }
+```
+
+**放回 `auto` 的那组漏了 `.panel`。** 于是 129 项给 `.tab-pane { break-inside: auto }` 的补丁注定无效：
+子容器允许断页，父容器不许断，整块照样被当成一个不可分割单元。Config 的页签容器正是
+`.tab-content.panel.config-panel` —— 页头 + 页签 + 678px 的表单加起来 980px，超过纸张可用高度，
+整块被推到第 2 页，**第 1 页只剩标题和页签**。8 个页签里只有「字段抽取」这么高，所以只有它暴露。
+
+**逐页取证（真 PDF，不是 print 媒体截图）**
+
+用 `Page.printToPDF` 对 8 个页签各出一份 PDF，再解出每页的内容流与文本操作数：
+
+| 文件 | 页数 | 第 1 页 | 第 2 页 |
+|---|---|---|---|
+| 修前 `parsing.pdf`（184501 B） | **2** | 内容流 6086 B、Tj 45、矩形 7 ← **白纸** | 内容流 35477 B、Tj 59、矩形 34 |
+| 只修 `.panel` 后（184768 B） | 2 | 内容流 37091 B、Tj 45、矩形 40 ← 内容回来了 | 内容流 3604 B、Tj 59 ← 只剩尾巴 |
+| 再收内边距后（184084 B） | **1** | 内容流 40413 B、**Tj 104**、矩形 38 | — |
+
+注意 Tj 这一列：修前 45 + 59 = 104，修后单页也是 104 —— **内容一条没丢，也没有重复**，
+只是从"两页"合成了"一页"。
+
+**三处改动（都在 `@media print` 段里）**
+
+1. **`.panel` 补进 `break-inside: auto` 组** —— 这是白纸的直接原因。
+2. **配置页容器收紧内边距**：`.config-panel { padding: 6px 16px }`（屏幕上是 20px），
+   末尾那段说明的 `margin-top` 从 8px 收到 2px。修完 `.panel` 后仍溢出 15px，这一条把它压回一页。
+   屏幕上 20px 的内边距在纸上是纯浪费的空白。
+3. **纸上边框一律 1px**（`html[data-skin] body …`）：comic 皮肤把 `.card` 设成 3px、`.alert / .btn /
+   .nav-tabs / .form-check-input` 设成 2px，配置页里这些框加起来比 cyan 高 24px，
+   「字段抽取」因此在 comic 下**溢出 32px、又变回 2 页**（其余三套溢出 8px，仍是 1 页）。
+   只改宽度不改 `border-style`，原本没有框线的元素（例如 cyan 的 `.alert`）不会凭空多出框。
+   选择器为什么写成 `html[data-skin] body …`：各皮肤用的是 `[data-skin="comic"] .card`（权重 0,2,0），
+   写 `html[data-skin] .card` 是 0,1,1 压不住，带上 `body` 才到 0,2,2。
+
+**四套皮肤逐套验（这是本批最有价值的一段）**
+
+| 皮肤 | 修前 | 修后 |
+|---|---|---|
+| cyan / paper / ember | 1 页 | 1 页 |
+| **comic** | **2 页**（底边 997px） | **1 页**（底边 973px） |
+
+只验一套皮肤就会漏掉 comic —— 它是唯一一个"边框更粗"的皮肤，而纸张高度对边框宽度是敏感的。
+
+**回归网（两件，都入仓）**
+
+- `tests/frontend/print-css.test.mjs`（5 条，已接进 `node --test`，CI 会跑）：把 `@media print` 段
+  按花括号配平切出来，按"**最后一条生效的声明**"判 `.panel` / `.card` / `.table-wrap` 的 `break-inside`、
+  判 `tbody tr` 不许撕行、判配置页内边距上限、判交互元素打印时隐藏。
+  **做过反向验证**：把 `.panel` 临时改回 `avoid`，恰好这条 FAIL（`expected 'auto !important'` /
+  `actual 'avoid !important'`），另外 4 条仍 PASS —— 说明它测的是真东西，不是恒真断言。
+- `Tools/e2e/config-print-pages.ps1`：8 个页签逐个点击 → 各出一份真 PDF → 数 `/Type /Page`，
+  断言"每个页签都可见"且"只占 1 页"。本批真跑 **16/16 PASS**。
+
+**回归**
+
+- Config 8 个页签：全部 1 页（`basic` 314px … `parsing` 678px）；
+- 首页 `/`：2 页（164478 B），与 126 项的 `home.pdf`（2 页）一致；
+- `/Home/ErrorStats`：2 页（136185 B），与 126 项的 `err.pdf`（2 页）一致 —— 放开 `.panel` 跨页没把别的页面打坏。
+
+**未验证（据实）**
+
+① **没有真手按 Ctrl+P**：本批走的是 CDP `Page.printToPDF`，与打印管线同源，但不是真机按键路径；
+② **纸张是 Letter**：`@page` 只给了 `margin: 12mm`，没给 `size`，所以纸张可用高约 979px。
+   **A4 下的分页位置没验**（A4 更窄更高：高 297mm 比 Letter 的 279mm 多 18mm，会更宽松，但仍属未验）；
+③ **只验了"规则表为空"这一种内容态**（表格只有表头 31px）。填 10 条规则后表格变高，
+   会自然跨页 —— 那是内容驱动，不是缺陷，但"多高之后会翻页"没测；
+④ 其余 7 个页签只验了**页数**，逐页目视观感只看了 `basic` 与 `parsing` 两张；
+⑤ comic 皮肤在纸上的余量只有约 6px（底边 973 vs 可用约 979），再多一行内容就会换页。
+   这是页面高度与内容的自然关系，不是本批引入的问题。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。

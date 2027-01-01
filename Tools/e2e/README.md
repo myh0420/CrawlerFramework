@@ -28,6 +28,7 @@
 | `shell-probe.ps1` | 桌面壳内的同一批断言（是否同一份 `console-state.js`、徽标、按钮矩阵、进度条、能否截图） | 同上，`.\shell-probe.ps1 -CdpPort 9222` |
 | `shell-dpi-identity.ps1` | 壳的内核版本、进程 DPI 感知、窗口 DPI 上下文（是不是 PerMonitorV2）、本机 DPI | 同上，`.\shell-dpi-identity.ps1 -CdpPort 9222` |
 | `minimized-cadence.ps1` | 窗口最小化（收进托盘）后的重连节拍：页面是否被判 hidden、档位是否照走、"5 秒再试"有没有被降频 | `.\minimized-cadence.ps1 -BackendPid <pid> -BackendExe <exe> -BackendWorkDir <dir> -ObserveSeconds 420` |
+| `config-print-pages.ps1` | Config 页 8 个页签各出一份真 PDF，断言每个都只占 1 页（"纸上多一张白纸"这类问题只有真 PDF 才现形） | `.\config-print-pages.ps1 -Port 9355 -OutDir D:\Work\_run145\repo-run` |
 
 `reconnect-cadence.ps1` 的观测点选在链接徽标 `#linkState` 的 `data-state` 上，**不要改成数 WebSocket**：
 SignalR 每次重连先走 HTTP `negotiate`，`negotiate` 失败就根本不会建 WebSocket，数出来永远是 1 条。
@@ -40,6 +41,12 @@ SignalR 每次重连先走 HTTP `negotiate`，`negotiate` 失败就根本不会�
 `shell-dpi-identity.ps1` 里查 DPI 上下文**必须用 `GetWindowDpiAwarenessContext(hwnd)`**。写成
 `GetThreadDpiAwarenessContext()` 会拿到本脚本那个 PowerShell 线程的上下文（Unaware），于是把
 PerMonitorV2 的壳误判成不是 V2 —— 144 项第一次就是这么错的。
+
+`config-print-pages.ps1` 数页数用的是 PDF 里的 `/Type /Page` 对象数，不依赖第三方库。
+两个注意点：① `Page.printToPDF` 在部分内核上会**挂死且不返回**，所以这个脚本要由外层带超时启动
+（`Start-Process pwsh … ` + `Wait-Process -Timeout`），不要在会话里直接前台等；
+② 点完页签必须等 **2.6 秒**再打印 —— bootstrap 的 `.fade` 要等 `transitionend` 才补 `show`，
+无头渲染不推进过渡，只等 900ms 会拿到「有 active、没 show」的中间态，打出来是空白页。
 
 `reconnect-probe.ps1` 的三种模式代价不同，验的东西也不同：
 
