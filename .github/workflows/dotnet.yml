@@ -64,3 +64,13 @@ jobs:
     - name: Test
       # --no-build 会跑 build 阶段产出的 DLL，注意：新增测试文件后本地一定要重新 build
       run: dotnet test --no-build --verbosity normal
+    - name: Setup Node
+      # 前端判定（按钮矩阵 / 进度条形态 / 同行合并）在 wwwroot/js/console-state.js，
+      # 用 node:test 跑同一份文件；不装 node 这类改动在 CI 里等于没有测试。
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Test frontend logic
+      # 不带路径参数：node 从仓库根自动发现 *.test.mjs。
+      # 传裸目录（node --test tests/frontend）在本机报 MODULE_NOT_FOUND —— node 会把目录当模块入口。
+      run: node --test

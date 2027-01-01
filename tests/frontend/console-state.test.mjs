@@ -135,3 +135,33 @@ test('回到 online 后按状态恢复矩阵', () => {
     assert.equal(Cs.availability('Running', 'online').pause, true);
     assert.equal(Cs.LINK_TEXTS.online, '');
 });
+
+test('空壳事件先到、字段后来：合成一行而不是两行', () => {
+    const first = Cs.mergeUrlRow(null, { url: 'http://a/1', success: true });
+    assert.deepEqual(first, { url: 'http://a/1', success: true, contentType: '', contentLength: 0 });
+
+    const second = Cs.mergeUrlRow(first, {
+        url: 'http://a/1', success: true, contentType: 'text/html', contentLength: 65184,
+    });
+    assert.deepEqual(second, {
+        url: 'http://a/1', success: true, contentType: 'text/html', contentLength: 65184,
+    });
+});
+
+test('后来的事件缺字段时保留旧值，不把已知信息擦成空', () => {
+    const full = { url: 'http://a/2', success: true, contentType: 'text/html', contentLength: 1000 };
+    const merged = Cs.mergeUrlRow(full, { url: 'http://a/2', success: true, contentType: '', contentLength: 0 });
+    assert.equal(merged.contentType, 'text/html');
+    assert.equal(merged.contentLength, 1000);
+});
+
+test('后来的失败结论要能覆盖先前的成功', () => {
+    const ok = { url: 'http://a/3', success: true, contentType: 'text/html', contentLength: 10 };
+    const failed = Cs.mergeUrlRow(ok, { url: 'http://a/3', success: false });
+    assert.equal(failed.success, false);
+});
+
+test('没有 URL 的事件不生成行（避免"未知"壳行）', () => {
+    const merged = Cs.mergeUrlRow(null, {});
+    assert.equal(merged.url, '');
+});

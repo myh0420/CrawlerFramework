@@ -1002,45 +1002,62 @@
         function updateUrlList(data) {
             const urlList = document.getElementById('urlList');
 
+            // 同一页面会推多次 CrawlCompleted：先到的那条只有 url，表格里就是「未知 / N/A」；
+            // 后到的那条才带 content-type 与 content-length。原实现每来一条插一行，
+            // 于是同一个 URL 在表里占两行，一行空壳。现在按 URL 合并成一行（第 142 项）。
+            const incoming = {
+                url: pick(data, 'url', 'Url') || '',
+                success: pick(data, 'isSuccess', 'IsSuccess') !== false,
+                contentType: pick(data, 'contentType', 'ContentType') || '',
+                contentLength: (function () {
+                    const v = pick(data, 'contentLength', 'ContentLength');
+                    return typeof v === 'number' ? v : 0;
+                })(),
+            };
+            if (!incoming.url) return;
+
+            const existing = urlList.querySelector(`tr[data-url="${CSS.escape(incoming.url)}"]`);
+            const prev = existing ? JSON.parse(existing.dataset.row || '{}') : null;
+            const merged = ConsoleState.mergeUrlRow(prev, incoming);
+
             // 第一条真实数据到来时去掉"还没有抓到页面"占位行
             const emptyRow = document.getElementById('urlListEmpty');
             if (emptyRow) emptyRow.remove();
 
-            // 创建新行
+            // 内容类型与大小这两格会随后续事件补齐，所以统一走写函数
+            const fill = (row) => {
+                const cell = (i) => row.children[i];
+                cell(0).textContent = merged.url;
+                cell(0).title = merged.url;
+                cell(1).textContent = merged.success === false ? '失败' : '成功';
+                cell(1).style.color = merged.success === false ? cssVar('--danger', '#fda4af') : cssVar('--ok', '#6ee7b7');
+                cell(2).textContent = merged.contentType || '未知';
+                cell(3).textContent = merged.contentLength > 0
+                    ? `${(merged.contentLength / 1024).toFixed(2)} KB`
+                    : 'N/A';
+            };
+
+            if (existing) {
+                fill(existing);
+                existing.dataset.row = JSON.stringify(merged);
+                return;
+            }
+
             const row = document.createElement('tr');
-            
-            // URL列
-            const urlCell = document.createElement('td');
-            urlCell.textContent = pick(data, 'url', 'Url') || '未知';
+            row.dataset.url = merged.url;
+            row.dataset.row = JSON.stringify(merged);
+            for (let i = 0; i < 4; i++) row.appendChild(document.createElement('td'));
+            // URL 列过长时截断，完整地址放 title
+            const urlCell = row.children[0];
             urlCell.style.maxWidth = '300px';
             urlCell.style.overflow = 'hidden';
             urlCell.style.textOverflow = 'ellipsis';
             urlCell.style.whiteSpace = 'nowrap';
-            
-            // 状态列：CrawlCompleted 事件里没有 StatusCode，用成功/失败标记，别再显示 "N/A"
-            const statusCell = document.createElement('td');
-            const failed = pick(data, 'isSuccess', 'IsSuccess') === false;
-            statusCell.textContent = failed ? '失败' : '成功';
-            statusCell.style.color = failed ? cssVar('--danger', '#fda4af') : cssVar('--ok', '#6ee7b7');
-            
-            // 内容类型列
-            const typeCell = document.createElement('td');
-            typeCell.textContent = pick(data, 'contentType', 'ContentType') || '未知';
-            
-            // 大小列
-            const sizeCell = document.createElement('td');
-            const length = pick(data, 'contentLength', 'ContentLength');
-            sizeCell.textContent = length ? `${(length / 1024).toFixed(2)} KB` : 'N/A';
+            fill(row);
 
-            // 添加到行
-            row.appendChild(urlCell);
-            row.appendChild(statusCell);
-            row.appendChild(typeCell);
-            row.appendChild(sizeCell);
-            
-            // 添加到表格开头
+            // 新页插在最前
             urlList.insertBefore(row, urlList.firstChild);
-            
+
             // 限制表格行数
             const rows = urlList.getElementsByTagName('tr');
             if (rows.length > 50) {

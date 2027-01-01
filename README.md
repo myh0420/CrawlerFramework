@@ -3608,6 +3608,65 @@ node --test tests/frontend/console-state.test.mjs
 ⑥ `onclose` 耗尽后 5 秒再 `start` 的那条路径没真跑到（每次都连回来了）；
 ⑦ 抓取中同 URL 两行（「未知 / N/A」+ 正常行）这个既有观感仍未动；`ErrorStats` / `Config` 在真实数据
 态下的观感仍未逐个拍。
+### 7.10.41 前端回归网接进 CI，同 URL 两行合并，桌面壳里真跑了一遍断言（第 142 项）
+
+**这版要解决的三件事**
+
+1. 141 项把判定抽进 `console-state.js` 之后，那 18 条测试只在"本机手动 `node --test`"时跑，CI 不管；
+   真机断言脚本也散在 `D:\Work\_run141\`，换台机器就没了。
+2. 「已抓取网址」表里同一个页面会占两行：先到的那条只有 url（其余三格「未知 / N/A」），后到的那条才带
+   content-type / 大小 —— 因为 `updateUrlList` 每收到一条 `CrawlCompleted` 就无脑插一行。
+3. 141 报告自己写下"桌面壳 WebView2 里没跑这批断言（同内核，仍未截图）"，这批把它验掉。
+
+**改法**
+
+- 新增 `mergeUrlRow(prev, next)`（纯函数，进 `console-state.js`）：新字段取到就更新、`contentLength <= 0`
+  不覆盖已有值、`success` 可以被后来的 `false` 覆盖、没有 `url` 不生成行。页面 `updateUrlList` 改成
+  `tr[data-url]` 查找 + `dataset.row` 存原始值 + 一个 `fill()` 统一写四格，只有新 url 才 `insertBefore` 到最前。
+- `.github/workflows/dotnet.yml` 末尾加 `Setup Node`(22) + `Test frontend logic`(`node --test`)。
+- `Tools/e2e/` 七个文件入仓：`cdp-lib.ps1`（找浏览器：参数 → `CRAWLER_E2E_CHROME` → Playwright / Chrome /
+  Edge 常见位置；提供 `Start-E2eBrowser` / `Connect-CdpSession` / `Send-Cdp` / `Invoke-CdpEval` /
+  `Open-E2ePage` / `Save-CdpScreenshot` / `Test-E2eAssertion` / `Write-E2eSummary`，profile 默认落
+  `%TEMP%\crawler-e2e`，**不含任何本机用户名路径**）、`assert-states.ps1`、`reconnect-probe.ps1`
+  （kill / silent / exhaust 三模式）、`viewport-probe.ps1`、`url-table-probe.ps1`、`shell-probe.ps1`
+  （连桌面壳的 CDP，自己不启动浏览器）、`README.md`。
+
+**141 项那七条"未验证"现在的账**
+
+| # | 141 项留下的未验证 | 本批结果 |
+|---|---|---|
+| ① | `node --test <目录>` 报错、JS 测试没进 CI | **根因**是 node 把目录当模块入口。`node --test`（仓库根）与 `node --test "tests/frontend/*.test.mjs"` 都跑得通，**22 条全过**；CI 已加 step |
+| ② | 断言脚本不在仓库里 | 已入仓 7 个文件，零本机路径，脱敏 478 文件 0 命中 |
+| ③ | 4K / 高分屏没验 | 走 CDP `Emulation.setDeviceMetricsOverride`：dpr 1.5 截 2145×2124、dpr 2 截 2860×2782、窄屏 800×600 的 `scrollWidth` 790（无横向滚动、按钮与卡片重叠 0） |
+| ④ | 桌面壳 WebView2 里没跑 | **验了**：`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222` 起壳，`shell-probe.ps1` **6/6 通过**并截了图 |
+| ⑤ | 静默断没构造 | `NtSuspendProcess` 把后端挂住（socket 不断、只是不响应）：**29.8 s** 后界面自己说「连接已断」 |
+| ⑥ | `onclose` 耗尽后 5 秒再连没跑到 | **跑到了**：`-Mode exhaust` 杀掉后端且不重启，72 s 后徽标落 `offline` / `Disconnected`，起回后端 **1.4 s** 连回 |
+| ⑦ | 同 URL 两行 | **已修**：合并后表 5 行、重复 0、空壳 0；壳内截图同样干净 |
+
+**真机数字**（证据在 `D:\Work\_run142\e2e\`）
+
+- `assert-states.ps1` 21/21；`url-table-probe.ps1` 3/3；`viewport-probe.ps1` dpr 1.5 / 2 / 1 各 5/5；
+- `reconnect-probe.ps1 -Mode kill` 9/9（0.7 / 1.4 s 感知）、`-Mode silent` 9/9（29.8 s）、`-Mode exhaust` 11/11；
+- `shell-probe.ps1` 6/6：壳里加载的确实是同一份 `console-state.js`、没有旧的内联矩阵、徽标 `online`、
+  按钮矩阵与状态字一致（空闲时 start 可点 / stop 灰）、进度条落在四态之内、截图 183,698 B 说明渲染没塌。
+
+**两个坑，记一下**
+
+1. 桌面壳开 CDP 的关键不是壳本身，是**那个环境变量要真的被子进程继承**：
+   `$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9222'` 之后同一 session 里
+   `Start-Process <ShellExe>`，WebView2 才会把它透传给内核。之前"走 CDP 没试通"，是变量设在了另一个进程里。
+2. `ErrorActionPreference='Continue'` 在 pwsh 里不能当独立语句写，会被当成命令名，得写 `$ErrorActionPreference`。
+
+**未验证（据实）**
+
+① CI 这一步到底绿没绿 —— 步骤已写进 workflow，但要在 `push` 之后查 Actions 才知道；这批的结论写在推送前，
+   只能是"配置正确 + 本地 `node --test` 22 条全过"，不是"CI 已绿"；
+② 静默断 29.8 s 这个数字是 SignalR 默认 server timeout（30 s）的体现，改 keepalive / timeout 配置它就会变，
+   换个部署形态不要拿这个数当基准；
+③ exhaust 恢复 1.4 s 里含 `onclose` 那条 5 秒定时器，本批只量到"连回用了多久"，没单独量"定时器到点"那一刻；
+④ dpr 只在 chromium 上验，壳里 `devicePixelRatio=1`（本机 100% 缩放），高分屏机器上壳内的观感没验；
+⑤ `mergeUrlRow` 的"`success` 可被后来 `false` 覆盖"只在 5 条单测里构造过，真机没抓到一个"先成功后失败"的 URL。
+
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。

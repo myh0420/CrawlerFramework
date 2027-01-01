@@ -138,6 +138,39 @@
         };
     }
 
+    /**
+     * 已抓取网址表的同行合并。
+     *
+     * 同一页面会推多次 CrawlCompleted：先来的一条只带 url（表格里就是「未知 / N/A」），
+     * 后面那条才带 content-type 与 content-length；原实现每来一条就插一行，
+     * 于是同一 URL 在表里占两行，一行是空壳。这里按 URL 合成一行，字段取到就更新、取不到就留旧值。
+     *
+     * @param {object|null} prev 表里已有的那一行（可为空）
+     * @param {object} next 这次事件带的值（已规范成 url/success/contentType/contentLength）
+     * @returns {{url: string, success: boolean, contentType: string, contentLength: number}}
+     */
+    function mergeUrlRow(prev, next) {
+        var base = prev || {};
+        var incoming = next || {};
+
+        var url = incoming.url || base.url || '';
+        var success = typeof incoming.success === 'boolean'
+            ? incoming.success
+            : (typeof base.success === 'boolean' ? base.success : true);
+        var contentType = incoming.contentType || base.contentType || '';
+        // 0 与缺省都算"这次没说"，别拿它盖掉已有的字节数
+        var contentLength = (typeof incoming.contentLength === 'number' && incoming.contentLength > 0)
+            ? incoming.contentLength
+            : (typeof base.contentLength === 'number' ? base.contentLength : 0);
+
+        return {
+            url: url,
+            success: success,
+            contentType: contentType,
+            contentLength: contentLength,
+        };
+    }
+
     return {
         STATUS_NAMES: STATUS_NAMES,
         CONTROL_ACTIONS: CONTROL_ACTIONS,
@@ -147,5 +180,6 @@
         availability: availability,
         disabledHint: disabledHint,
         progress: progress,
+        mergeUrlRow: mergeUrlRow,
     };
 });

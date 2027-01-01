@@ -1,0 +1,38 @@
+# 仓库自带的 UI 断言脚本
+
+这目录里的脚本验的是"页面到底有没有把判定接到 DOM 上"，以及"断开 / 高分屏 / 窄屏这类环境变化下，
+界面说的是不是真话"。它们不在 `dotnet test` 里，因为需要真起一个后端和真跑一个浏览器。
+
+判定的**纯逻辑**部分（按钮矩阵、进度条形态、同行合并）在 `CrawlerMonitor/wwwroot/js/console-state.js`，
+由 `node --test` 在仓库根跑，CI 的 `Test frontend logic` 步骤就是它。
+
+## 前置
+
+1. 有一个跑着的后端（`CrawlerMonitor.exe`），默认 `http://127.0.0.1:5180`；
+2. 后端配置里填了能抓到的种子（脚本要走 `Idle → Running → Paused → Resume → Stopping → Done`）；
+3. 一个 Chromium 内核浏览器：
+   - `-ChromePath <exe>`，或
+   - 环境变量 `CRAWLER_E2E_CHROME`，或
+   - 装了 Playwright 的 chromium / 本机 Chrome / Edge（脚本会自己找）
+
+## 脚本
+
+| 脚本 | 验什么 | 典型用法 |
+| --- | --- | --- |
+| `assert-states.ps1` | 首页控制区六个状态：按钮可用性、进度条 `data-state` 与文案、连接徽标、内联矩阵是否已移除 | `.\assert-states.ps1 -Port 9333 -Skin comic` |
+| `reconnect-probe.ps1` | 连接生命周期三种断法（见下） | `.\reconnect-probe.ps1 -Mode kill -BackendExe ..\..\CrawlerMonitor\bin\Debug\net9.0\CrawlerMonitor.exe` |
+| `viewport-probe.ps1` | 高分屏（dpr）与窄屏布局 | `.\viewport-probe.ps1 -Width 1440 -Height 900 -Scale 1.5` |
+
+`reconnect-probe.ps1` 的三种模式代价不同，验的东西也不同：
+
+- `-Mode kill`：杀进程。TCP 立刻 RST，传输层当场感知，预期 1 秒左右切"重连中"；
+- `-Mode silent`：挂起进程（`NtSuspendProcess`，socket 不断、只是不响应），等价于拔网线 / 路由黑洞，
+  只能等 SignalR 的 server timeout（默认 30 秒）—— **这才是真实网络故障的延迟**；
+- `-Mode exhaust`：断开后一直不重启，等自动重连档位 `[0,2,5,10,15,30]` 全耗尽 → `onclose` → 5 秒后再连。
+
+## 注意
+
+- `simulate`/`silent` 模式会挂起后端进程，脚本在 `finally` 里兜一次 `NtResumeProcess`；手工中断时请自己确认进程没被留在假死状态。
+- 每个端口用一次就换：同一个 `-Port` 重跑前脚本会清掉自己的 `cdp-<port>` profile 目录，但**同一个端口同时只能有一个浏览器**。
+- 截图落在 `-OutDir`（默认 `%TEMP%\crawler-e2e\out`），断言明细同时写 `assert-*.txt`。
+- 这些脚本**不进 CI**：它们要真后端、真浏览器、真种子站点，跑起来几十秒到两分钟，不适合每次 push 都跑。
