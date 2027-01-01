@@ -804,6 +804,18 @@ a:hover {
 .log-success { color: #6ee7b7; background: rgba(52, 211, 153, .09); }
 .log-warning { color: #fcd34d; background: rgba(251, 191, 36, .09); }
 
+/* 历史回溯的脚注：说清这些行是"本进程启动以来的回顾"、不是新的活动。
+   不加这条时，用户会把补出来的旧行当成刚落下的新事件。 */
+.log-note {
+    padding: 8px 12px 2px;
+    font-size: 11.5px;
+    font-family: var(--mono);
+    color: #5f7186;
+    border-top: 1px dashed rgba(255, 255, 255, .08);
+}
+[data-skin="comic"] .log-note { color: #6b6559; border-top: 2px dashed #14110c; }
+[data-skin="paper"] .log-note { color: #7d8c88; border-top: 1px dashed #dcd3c2; }
+
 /* ---------- 提示条 ---------- */
 
 .banner {

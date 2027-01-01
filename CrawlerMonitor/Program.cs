@@ -113,6 +113,10 @@ internal class Program
         // 引擎事件 → SignalR 的唯一订阅点（单例 + 后台服务）
         builder.Services.AddSingleton<CrawlerEventBroadcaster>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<CrawlerEventBroadcaster>());
+
+        // 活动环形缓冲：Broadcaster 写、/api/Monitor/activity/recent 读。
+        // 页面后开时「最近活动」靠它补齐——那些行原本只由 SignalR 实时推来，没有回溯来源。
+        builder.Services.AddSingleton<CrawlerFramework.CrawlerCore.Monitoring.ActivityJournal>();
         builder.Services.AddSingleton<CapabilityProbe>();
 
         // 维护任务（RawData 清理 / blob 回收 / 索引裁剪）的运行状态：

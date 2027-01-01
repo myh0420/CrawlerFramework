@@ -2047,3 +2047,58 @@ CrawlerMonitor
     - 2851/162452 是本机 5 条页面的数字，换分布会变，比值不是常数
     - 观感问题 1~6 来自看图与读 DOM，没做像素级/对比度测量
     - 四套皮肤只拍首页，ErrorStats / Config 真实数据态未拍
+【第138项】真实数据态才暴露的三件事：文案口径、活动无追溯、两条线抢一根轴
+  背景
+    - 7.10.36 末尾记了 6 条观感问题（"真实数据态才暴露"），本批收掉影响读数的前 3 条
+    - 另 3 条（停止按钮与空闲不同步 / 空闲进度条满色 / cyan 表格偏暗）属"状态机与视觉反馈一致性"，留批
+  ① 文案口径："已抓取总数" → "已落库页面"
+    - index.cshtml 标签改写，title 说明"存储里已落库的页面数，与本轮已处理是两个口径"
+    - 同时把"最近活动"的措辞统一到前端 activityText(kind, o)：实时行与历史行同一份文案，不会一种事件两种说法
+    - 实测同屏并存：#totalUrls=7（已落库） 与 #processedCount=5（本轮尝试处理），互不覆盖
+  ② "最近活动"补回溯：ActivityJournal 环形缓冲（新增 CrawlerCore\Monitoring\ActivityJournal.cs）
+    - ActivityEntry(At, Kind, Url, Detail, Message, ContentLength, Count)：结构化字段，不做成品中文
+    - 文案只有一份在前端，历史/实时必然同措辞
+    - ActivityJournal(capacity)：DefaultCapacity=200、MinCapacity=1、lock 保护、满则覆盖最老
+    - Recent(top) 返回时间升序（最老在前）；top<=0 回空
+    - 为什么放 CrawlerCore：进程内有上限会绕回的账，属 135/136 下沉那类可测纯库（壳侧无单测）
+    - CrawlerEventBroadcaster 构造加第 4 参 journal，四路事件各写一条
+      - completed：Url / ContentLength=e.ContentLength / Count=e.DiscoveredUrls
+      - error：Detail=ErrorClassifier.Classify(0, msg)，与广播 errorType 复用同一变量
+      - discovered：Url=SourceUrl / ContentLength=总数 / Count=e.AddedUrls
+      - status：Detail=上一状态.ToString() / Message / Count=(int)当前状态
+    - Program.cs 注册 AddSingleton<ActivityJournal>
+    - 新端点 GET /api/Monitor/activity/recent?top=60
+      - Math.Clamp(top,1,Capacity)；返回 {entries, available, capacity, total}
+      - 未注册时 available=false + Note；异常走 ErrorResponses.Fail
+    - 前端 loadActivityHistory()
+      - 只在 #activityLog 还没有 .log-entry 时铺（否则实时行在前、历史在后，时序反了）
+      - 末尾追加 .log-note 脚注"以上 N 条是本进程启动以来的回顾（最多保留 M 条）"
+      - DOMContentLoaded 里排在 refreshServerStatus 之后、connectSignalR 之前
+    - addLogEntry 加第三参 at：历史条目用真实时间戳，不能盖成"现在"
+    - console.css 加 .log-note + [data-skin="comic"] / [data-skin="paper"] 两套变体
+    - 实测：全新浏览器 profile 打开拿到 13 条历史 + 脚注（logLines=14）；kind 分布 completed 5 / discovered 5 / status 3
+  顺手修掉一处 "0 B"
+    - CrawlCompletedEventArgs.ContentLength = parseResult.Content?.Length ?? 0（CrawlerEngine.Workers.cs:499）
+    - 正文不在内存时就是 0，历史行全写成"完成：… · 0 B · 发现 N 个链接"
+    - 0 B 不是"这页是空的"，是"这个事件没带大小"→ 改为 len>0 才显示大小段
+  ③ 趋势图拆双轴
+    - 内存 6~23 MB 与已落库页面 5~7 差一个数量级，共轴时后者是贴底直线
+    - dataset[1] 加 yAxisID:'y1'；scales 加 y1（position:'right'、beginAtZero、grid.drawOnChartArea:false、precision:0）
+    - y 补 position:'left'
+    - repaintChartForSkin 补守卫式颜色刷新（y.title / y1.ticks / y1.title），避免只换一半颜色
+    - 实测 DOM：axisLeftMax=16 / axisRightMax=7 / axisRightTicks=8（0~7 八档）
+    - panel-sub 改为"左轴=内存占用 (MB)，右轴=已落库页面数，保留最近 60 个采样点"
+  双轴带来的新问题（当场修掉）
+    - 第一版页面数线也 fill:true → 贴右轴顶时填色糊满整块绘图区，把内存线压住，比单轴更差
+    - 改 fill:false：计数用线，不用面积（面积填充暗示累计量）
+    - 同时去掉两根轴的 title，左/右轴含义由面板副标说明——轴标题竖排在边缘占的是数据区宽度
+  单测
+    - CrawlerCore.Tests\Monitoring\ActivityJournalTests.cs，11 条（9 Fact + 1 Theory 两 InlineData）
+    - 覆盖：空态 / 升序 / 只取最新 / 满容量丢最老 / top 超界 clamp / top<=0 回空 / 容量下限 clamp 到 1 / Record(null!) 被忽略 / 四线程并发不丢条 / 环形绕回后最新一条正确
+    - 全量 1265 通过 / 0 失败（1254 → 1265）
+    - 一条断言最初写错："并发后时间戳单调不减"——环形按写入顺序存，并发下必然乱序；是断言错不是实现错，改成"最新一条紧跟下一次写入 + 50 条互不重复"
+  未验证（据实）
+    - 四套皮肤只在 1280×960、dpr 1 下拍完成态，窄屏与高分屏没看
+    - 打印样式本批没碰，双轴图在纸上什么样没验
+    - 活动历史只验"本进程内"；重启清空是设计如此，但"用户是否期望跨重启保留"没确认
+    - 13 条是本机造数据（3 种子页、maxPages=40）的量；真实站点跑久了会不会写满 200 条、写满后滚动观感如何，没验

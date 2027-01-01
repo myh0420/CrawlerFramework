@@ -134,6 +134,11 @@ public class MonitorController : ControllerBase
     private readonly CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration.IConfigService? configService;
 
     /// <summary>
+    /// 活动环形缓冲：页面后开时靠它补出「最近活动」（未注册时为 null，此时 activity 端点回空数组）.
+    /// </summary>
+    private readonly CrawlerFramework.CrawlerCore.Monitoring.ActivityJournal? activityJournal;
+
+    /// <summary>
     /// 初始化 <see cref="MonitorController"/> 类的新实例.
     /// </summary>
     /// <param name="crawlerEngine">爬虫引擎.</param>
@@ -156,6 +161,7 @@ public class MonitorController : ControllerBase
     /// <param name="failureLedger">运行期失败账本（未注册时为 null，此时 /errors/statistics 不带 runtime 段）.</param>
     /// <param name="rateLimitWaitRegistry">限速冷却登记（未注册时为 null，此时 runtime 段不带 rateLimitedWaiting）.</param>
     /// <param name="configService">配置服务：<c>control/start</c> 不带种子时从这里补齐（未注册时为 null）.</param>
+    /// <param name="activityJournal">活动环形缓冲（未注册时为 null，此时 activity/recent 回空数组）.</param>
     public MonitorController(CrawlerEngine crawlerEngine, IStorageProvider storageProvider,
         IMetadataStore metadataStore, CapabilityProbe capabilityProbe, ILogger<MonitorController> logger,
         IConfiguration? configuration = null, BlobGarbageCollector? blobGarbageCollector = null,
@@ -171,7 +177,8 @@ public class MonitorController : ControllerBase
         ThinContentDiagnostics? thinContentDiagnostics = null,
         CrawlerFramework.CrawlerCore.Metrics.RunFailureLedger? failureLedger = null,
         CrawlerFramework.CrawlerCore.Metrics.RateLimitWaitRegistry? rateLimitWaitRegistry = null,
-        CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration.IConfigService? configService = null)
+        CrawlerFramework.CrawlerInterFaces.Interfaces.Configuration.IConfigService? configService = null,
+        CrawlerFramework.CrawlerCore.Monitoring.ActivityJournal? activityJournal = null)
     {
         this.crawlerEngine = crawlerEngine ?? throw new ArgumentNullException(nameof(crawlerEngine), "爬虫引擎参数不能为空");
         this.storageProvider = storageProvider ?? throw new ArgumentNullException(nameof(storageProvider), "存储提供程序参数不能为空");
@@ -193,6 +200,7 @@ public class MonitorController : ControllerBase
         this.failureLedger = failureLedger;
         this.rateLimitWaitRegistry = rateLimitWaitRegistry;
         this.configService = configService;
+        this.activityJournal = activityJournal;
         this.minContentLength = ReadMinContentLength(configuration);
     }
 
@@ -369,6 +377,64 @@ public class MonitorController : ControllerBase
         catch (Exception ex)
         {
             return ErrorResponses.Fail(this, this.logger, ex, "Failed to get statistics");
+        }
+    }
+
+    /// <summary>
+    /// 最近的引擎活动（进程内环形缓冲），供页面后开时补出「最近活动」.
+    /// <para>
+    /// 背景：那些行原本只由 SignalR 实时推来，没有回溯来源。于是「已抓取网址」能靠
+    /// <c>statistics.recentUrls</c> 铺出历史，旁边的「最近活动」却永远是空的——
+    /// 看着像日志坏了，其实只是没地方问。
+    /// </para>
+    /// <para>
+    /// 只活在进程内、不落盘：它回答的是"我刚打开这个窗口，刚才发生了什么"，
+    /// 不是审计。进程重启后回空是正确语义（重启前的事在 <c>logs\</c> 里）。
+    /// </para>
+    /// </summary>
+    /// <param name="top">要几条，默认 60；上限是缓冲容量.</param>
+    /// <returns>活动记录（按时间升序，最老的在前）.</returns>
+    [HttpGet("activity/recent")]
+    public IActionResult GetRecentActivity([FromQuery] int top = 60)
+    {
+        try
+        {
+            if (this.activityJournal == null)
+            {
+                return this.Ok(new
+                {
+                    Entries = Array.Empty<object>(),
+                    Available = false,
+                    Capacity = 0,
+                    Note = "活动缓冲没有注册，这个窗口只能看到实时推送",
+                });
+            }
+
+            var take = Math.Clamp(top, 1, this.activityJournal.Capacity);
+            var entries = this.activityJournal.Recent(take)
+                .Select(a => new
+                {
+                    At = a.At,
+                    Kind = a.Kind,
+                    Url = a.Url,
+                    Detail = a.Detail,
+                    Message = a.Message,
+                    ContentLength = a.ContentLength,
+                    Count = a.Count,
+                })
+                .ToList();
+
+            return this.Ok(new
+            {
+                Entries = entries,
+                Available = true,
+                Capacity = this.activityJournal.Capacity,
+                Total = this.activityJournal.Count,
+            });
+        }
+        catch (Exception ex)
+        {
+            return ErrorResponses.Fail(this, this.logger, ex, "Failed to get recent activity");
         }
     }
 

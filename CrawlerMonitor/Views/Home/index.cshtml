@@ -119,7 +119,7 @@
         <div class="hero-metrics">
             <div class="stat-item">
                 <div class="stat-value" id="totalUrls">0</div>
-                <div class="stat-label" title="累计 URL 数，含只发现还没抓的（口径与「本轮已处理」不同）">已抓取总数</div>
+                <div class="stat-label" title="存储里已落库的页面数，含只发现还没抓的（与「本轮已处理」是两个口径：后者是调度器这一轮尝试处理的次数，含重试与去重）">已落库页面</div>
             </div>
             <div class="stat-item">
                 <div class="stat-value" id="memoryUsage">0</div>
@@ -141,7 +141,7 @@
     <div class="card">
         <div class="panel-head">
             <h2>性能趋势</h2>
-            <span class="panel-sub">内存占用与已抓页面数，保留最近 60 个采样点</span>
+            <span class="panel-sub">左轴=内存占用 (MB)，右轴=已落库页面数，保留最近 60 个采样点</span>
         </div>
         <div class="chart-box is-empty">
             <canvas id="performanceChart"></canvas>
@@ -258,6 +258,9 @@
             // 只要前面任何一步 await 抛异常（DOMContentLoaded 的 async 没有外层 catch），
             // 后续就全被跳过 —— 第 123 项实测：抓了 10 个 URL，首页仍显示 0、最近活动也是空。
             await safeStep('refreshServerStatus', refreshServerStatus);
+            // 历史先铺、实时后追加：反过来会让"空态判断"因为已经有实时行而放弃补齐，
+            // 于是刚抓过的那一轮在日志里看不见（只有之后发生的事）
+            await safeStep('loadActivityHistory', loadActivityHistory);
             await safeStep('loadCapabilities', loadCapabilities);
             await safeStep('loadExtractionAlerts', loadExtractionAlerts);
             await safeStep('connectSignalR', connectSignalR);
@@ -415,14 +418,19 @@
                             fill: true
                         },
                         {
-                            label: '已抓取页面数',
+                            label: '已落库页面数',
                             data: statsData.urls,
+                            // 第 138 项：两个量纲差一个数量级（内存 6~23 MB、页面数 5~7），
+                            // 共用一根 Y 轴时后者的变化被压成一条贴底直线，等于读不出来。
+                            // 给它单独一根右轴，两根轴各自从 0 起，曲线才都看得出走势。
+                            yAxisID: 'y1',
                             borderColor: p.c2,
-                            backgroundColor: p.fill2 || alphaOf(p.c2, 0.13),
+                            // 这条不填面积：它贴着右轴顶时（页面数就是"现在存了几页"），
+                            // 填色会把整块绘图区糊成一片，把内存线压在下面。计数用线，不用面积。
+                            fill: false,
                             borderWidth: 2,
                             pointRadius: 0,
-                            tension: 0.25,
-                            fill: true
+                            tension: 0.25
                         }
                     ]
                 },
@@ -443,9 +451,19 @@
                             ticks: { maxTicksLimit: 8, font: { size: 11 }, color: p.text }
                         },
                         y: {
+                            // 左轴给内存（MB）。grid 保留，它是"读了数"的那根主轴。
+                            // 不画轴标题：右轴的说明已经写在 panel-sub 里，轴标题挤在边缘占的是数据区的宽度
+                            position: 'left',
                             beginAtZero: true,
                             grid: { color: p.grid },
                             ticks: { font: { size: 11 }, color: p.text }
+                        },
+                        y1: {
+                            // 右轴给已落库页面数。grid 关掉：两根轴的网格线叠在一起会糊成一团
+                            position: 'right',
+                            beginAtZero: true,
+                            grid: { drawOnChartArea: false },
+                            ticks: { font: { size: 11 }, color: p.text, precision: 0 }
                         }
                     },
                     animation: {
@@ -469,6 +487,17 @@
             performanceChart.options.scales.x.ticks.color = p.text;
             performanceChart.options.scales.y.grid.color = p.grid;
             performanceChart.options.scales.y.ticks.color = p.text;
+            // 第 138 项加的第二根轴：只换颜色不设 undefined 守卫，会在这里抛 TypeError、
+            // 整张图停在旧配色（换皮肤看起来"只换了一半"）
+            if (performanceChart.options.scales.y.title) {
+                performanceChart.options.scales.y.title.color = p.text;
+            }
+            if (performanceChart.options.scales.y1) {
+                performanceChart.options.scales.y1.ticks.color = p.text;
+                if (performanceChart.options.scales.y1.title) {
+                    performanceChart.options.scales.y1.title.color = p.text;
+                }
+            }
             performanceChart.update('none');
         }
 
@@ -480,24 +509,25 @@
                 console.log('SignalR Connected');
 
                 // 注册事件处理器（字段名必须和 CrawlerEventBroadcaster 发的一致）
+                // 文案统一走 activityText：历史回溯与实时推送共用一份措辞
                 connection.on('CrawlCompleted', (data) => {
-                    addLogEntry(`完成：${pick(data, 'url', 'Url')} · ${formatSize(pick(data, 'contentLength', 'ContentLength'))} · 发现 ${pick(data, 'discoveredUrlCount', 'DiscoveredUrlCount')} 个链接`, 'success');
+                    addLogEntry(activityText('completed', data), 'success');
                     updateUrlList(data);
                     // 每抓完一页都可能刚好越过"连续未命中"阈值，顺便刷一次告警（不阻塞事件处理）
                     loadExtractionAlerts();
                 });
 
                 connection.on('CrawlError', (data) => {
-                    addLogEntry(`错误[${pick(data, 'errorType', 'ErrorType') || '未知'}]：${pick(data, 'url', 'Url')} — ${pick(data, 'errorMessage', 'ErrorMessage')}`, 'error');
+                    addLogEntry(activityText('error', data), 'error');
                 });
 
                 connection.on('UrlDiscovered', (data) => {
-                    addLogEntry(`发现：${pick(data, 'sourceUrl', 'SourceUrl') || '种子页'} 新增 ${pick(data, 'addedUrls', 'AddedUrls')} 个链接（本条共 ${pick(data, 'discoveredUrlCount', 'DiscoveredUrlCount')} 个）`, 'info');
+                    addLogEntry(activityText('discovered', data), 'info');
                 });
 
                 connection.on('StatusChanged', (data) => {
                     updateStatusDisplay(data);
-                    addLogEntry(`状态：${statusLabel(pick(data, 'previousStatus', 'PreviousStatus'))} → ${statusLabel(pick(data, 'status', 'Status'))}：${pick(data, 'message', 'Message')}`, 'warning');
+                    addLogEntry(activityText('status', data), 'warning');
                 });
 
                 connection.on('CurrentStatus', (data) => {
@@ -722,20 +752,102 @@
             return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
         }
 
-        function addLogEntry(message, type = 'info') {
+        function addLogEntry(message, type = 'info', at = null) {
             const logContainer = document.getElementById('activityLog');
             const logEntry = document.createElement('div');
             logEntry.className = `log-entry log-${type}`;
-            logEntry.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
-            
+            // 历史条目带自己的发生时间，不能盖成"现在"——否则一整屏活动都写成同一秒
+            const stamp = at ? new Date(at) : new Date();
+            const timeText = isNaN(stamp.getTime()) ? '--:--:--' : stamp.toLocaleTimeString();
+            logEntry.textContent = `[${timeText}] ${message}`;
+
             logContainer.appendChild(logEntry);
             logContainer.scrollTop = logContainer.scrollHeight;
-            
+
             // 限制日志条目数量
             const entries = logContainer.getElementsByClassName('log-entry');
             if (entries.length > 100) {
                 entries[0].remove();
             }
+        }
+
+        // 实时事件与历史回溯共用同一套措辞：文案只有这一份，
+        // 否则"推过来的"和"补出来的"会用两种说法讲同一件事。
+        // 参数既能吃 SignalR 的 PascalCase，也能吃 history 端点的 camelCase。
+        function activityText(kind, o) {
+            const url = pick(o, 'url', 'Url') || '';
+            const msg = pick(o, 'message', 'Message') || '';
+            const detail = pick(o, 'detail', 'Detail') || '';
+            const len = pick(o, 'contentLength', 'ContentLength') || 0;
+            const count = pick(o, 'count', 'Count');
+
+            switch (kind) {
+                case 'completed': {
+                    // 第 138 项实测：CrawlCompletedEventArgs.ContentLength 取自 parseResult.Content?.Length，
+                    // 正文没留在内存里时就是 0，于是每一行都写成"完成：… · 0 B · 发现 N 个链接"。
+                    // "0 B" 不是"这页是空的"，是"这个事件没带大小"—— 没带就别显示，比显示个 0 更诚实。
+                    const sizeText = len > 0 ? ` · ${formatSize(len)}` : '';
+                    return `完成：${url}${sizeText} · 发现 ${count || 0} 个链接`;
+                }
+                case 'error':
+                    return `错误[${detail || '未知'}]：${url} — ${msg}`;
+                case 'discovered': {
+                    // 历史里 url 是来源页；实时事件里字段叫 sourceUrl
+                    const source = url || pick(o, 'sourceUrl', 'SourceUrl') || '种子页';
+                    const total = pick(o, 'contentLength', 'ContentLength',
+                        'discoveredUrlCount', 'DiscoveredUrlCount') || 0;
+                    return `发现：${source} 新增 ${count || 0} 个链接（本条共 ${total} 个）`;
+                }
+                case 'status': {
+                    // 历史里 detail=源状态、count=目标状态枚举；实时事件里是 previousStatus / status
+                    const prev = detail || pick(o, 'previousStatus', 'PreviousStatus');
+                    const next = (count !== undefined && count !== null)
+                        ? count
+                        : pick(o, 'status', 'Status');
+                    return `状态：${statusLabel(prev)} → ${statusLabel(next)}：${msg}`;
+                }
+                default:
+                    return msg || `${kind}：${url}`;
+            }
+        }
+
+        function activityLevel(kind) {
+            if (kind === 'completed') return 'success';
+            if (kind === 'error') return 'error';
+            if (kind === 'status') return 'warning';
+            return 'info';
+        }
+
+        // 页面后开时补「最近活动」：那些行原本只由 SignalR 实时推来，没有回溯来源，
+        // 于是「已抓取网址」有历史、旁边这块永远写着"暂无活动"。
+        // 只在容器还是空态时铺，实时推来的行不会被覆盖或重复。
+        async function loadActivityHistory() {
+            const box = document.getElementById('activityLog');
+            if (!box) return;
+            if (box.querySelector('.log-entry')) return;
+
+            const resp = await fetch('/api/Monitor/activity/recent?top=60');
+            if (!resp.ok) return;
+            const data = await resp.json();
+            const list = data.entries ?? data.Entries ?? [];
+            if (!Array.isArray(list) || list.length === 0) return;
+
+            // 拿数据这段时间可能已经有实时行进来了，再判一次空态
+            if (box.querySelector('.log-entry')) return;
+
+            const hint = box.querySelector('.log-empty');
+            if (hint) hint.remove();
+
+            for (const a of list) {
+                const kind = pick(a, 'kind', 'Kind');
+                addLogEntry(activityText(kind, a), activityLevel(kind), pick(a, 'at', 'At'));
+            }
+            box.scrollTop = box.scrollHeight;
+
+            const note = document.createElement('div');
+            note.className = 'log-note';
+            note.textContent = `以上 ${list.length} 条是本进程启动以来的回顾（最多保留 ${data.capacity ?? data.Capacity ?? 0} 条）`;
+            box.appendChild(note);
         }
 
         // 用 statistics 里的 recentUrls 铺一次历史行；只在表格还是空态时铺，
