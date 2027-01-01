@@ -3659,8 +3659,8 @@ node --test tests/frontend/console-state.test.mjs
 
 **未验证（据实）**
 
-① CI 这一步到底绿没绿 —— 步骤已写进 workflow，但要在 `push` 之后查 Actions 才知道；这批的结论写在推送前，
-   只能是"配置正确 + 本地 `node --test` 22 条全过"，不是"CI 已绿"；
+① ~~CI 是否真绿~~ **已补验**：推送后查 Actions，run `53125949245`（head `9631aa7`）结论 `success`，
+   新增的 `Setup Node` 与 `Test frontend logic` 两个 step 均 success —— 前端回归网在 CI 上真的跑起来了；
 ② 静默断 29.8 s 这个数字是 SignalR 默认 server timeout（30 s）的体现，改 keepalive / timeout 配置它就会变，
    换个部署形态不要拿这个数当基准；
 ③ exhaust 恢复 1.4 s 里含 `onclose` 那条 5 秒定时器，本批只量到"连回用了多久"，没单独量"定时器到点"那一刻；

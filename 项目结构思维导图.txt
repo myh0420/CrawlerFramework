@@ -2259,6 +2259,6 @@ CrawlerMonitor
 ├─ 真机：assert-states 21/21、url-table 3/3、viewport 各 5/5、kill 9/9、silent 9/9、exhaust 11/11、shell 6/6
 ├─ 两个坑：壳开 CDP 的关键是 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 必须让子进程继承（同 session 设 $env: 后
 │  Start-Process）；pwsh 里 ErrorActionPreference='Continue' 不能当独立语句（要 $ErrorActionPreference）
-├─ 未验证：①CI 是否真绿要推送后查 Actions（结论写在推送前）；②29.8 s 是 server timeout(30s) 的体现，换配置会变；
+├─ 未验证：①~~CI 是否真绿~~ 已补验（run 53125949245 全绿，Test frontend logic=success）；②29.8 s 是 server timeout(30s) 的体现，换配置会变；
 │  ③exhaust 的 1.4 s 含 onclose 的 5 秒定时器，没单量定时器到点那一刻；④壳内 dpr=1（本机 100% 缩放），
 │  高分屏机器上壳内观感没验；⑤“先成功后失败”的 URL 只在单测里构造过，真机没抓到
