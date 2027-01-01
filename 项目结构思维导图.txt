@@ -2102,3 +2102,43 @@ CrawlerMonitor
     - 打印样式本批没碰，双轴图在纸上什么样没验
     - 活动历史只验"本进程内"；重启清空是设计如此，但"用户是否期望跨重启保留"没确认
     - 13 条是本机造数据（3 种子页、maxPages=40）的量；真实站点跑久了会不会写满 200 条、写满后滚动观感如何，没验
+【第139项】一条 404 日志被当成 bug：日志级别按"谁的责任"定，不按"结果好坏"定
+  起因
+    - 用户贴来：fail: AdvancedDownloader[0] / Download failed for .../ErrorStats (attempt 1) / DownloadException: HTTP error: NotFound
+    - 这段日志叠着两件事：路径是我写错的、级别是产品的错
+  第一件（我的错）：路径不对
+    - ErrorStats 是 HomeController 的 action（HomeController.cs:90），不是控制器名
+    - 默认路由 {controller=Home}/{action=Index} → 正确地址是 /Home/ErrorStats，根路径 /ErrorStats 无控制器可匹配
+    - 实测：/ErrorStats 404 / 0 B；/Home/ErrorStats 200 / 44708 B；/Config 200 / 65577 B
+    - 对上细节：截图里 43.66 KB 正好 = 44708/1024（那是 /Home/ErrorStats）；errorCount=1 的唯一一条是被写错的 /ErrorStats
+    - 它自己没抓到，但爬虫从首页"错误统计 →"链接发现了正确地址，下一层抓到了 → 面板上看着"两个都在"
+    - seed-config.ps1:21 的种子已改成 /Home/ErrorStats
+  顺带：这段日志反过来证明第 85 项修复在生效
+    - 只有 attempt 1，没有 attempt 2/3；第 85 项之前 404 会被内部重试两次（三倍流量换同一个 404）
+    - 单独跑一轮：runtime.http=1、recent 只有一条 404、未落库
+  第二件（产品的错）：确定失败被打成错误级
+    - 站点回 404 是正常回答"这里没有这页"；重定向链不成立是站点配错循环 —— 都不是"我们的请求没走通"
+    - 但 catch 里先无条件 LogError、再判断能不能重试，顺序决定这类结论必然 fail:
+    - 默认日志级别 Information 下 fail: 是唯一扎眼的颜色 → "种子写错一个路径"看起来像"爬虫崩了"
+  改法
+    - catch 里先判责任再定级别：IsDeterminedFailure(ex) ? LogWarning(..."站点已给出确定结论，不再重试") : LogError
+    - IsDeterminedFailure 判据与重试判据同源，直接复用 HttpStatusPolicy.IsRetryable，不给 404 写硬编码特例
+      - RedirectChainException → 确定失败
+      - DownloadException { StatusCode: int sc } 且 sc>0 且 !IsRetryable(sc, 本轮白名单) → 确定失败
+      - 其余（网络抖动、TLS、超时、反爬、状态码 0）→ 仍是错误级
+    - 同源不是洁癖：用户把 404 列进 retryableStatusCodes 时就该真重试、级别跟着回 fail:，否则"一边在重试一边说不再重试"
+  单测
+    - 新增 CrawlerCore.Tests\Downloader\DownloadFailureLogLevelTests.cs，3 条，用只记录级别的 RecordingLogger
+    - 404（默认黑名单）：有 Warning、无 Error；服务端只被打 1 次
+    - 500（可重试）：有 Error、无该条 Warning；被打 3 次
+    - 404 + 白名单 ["404"]：有 Error（回到可重试）；被打 3 次
+    - 全量 1268 通过 / 0 失败（1265 → 1268）
+  真机取证
+    - 后端 Logging.File.Enabled=false（只写控制台）→ 把 Start-Process 的 stdout 重定向到 _run139\backend-console.log
+    - 种子只留 /ErrorStats 跑一轮，抓到的行：warn: ... Download failed for .../ErrorStats (attempt 1): 站点已给出确定结论，不再重试
+    - 级别统计：fail: 0 / warn: 11 / crit: 0 / info: 93（改动前这条是 fail:）
+  未验证（据实）
+    - 真机只造了 404；405/410/422 走同一判据但没各自跑
+    - "其余仍是 fail:" 由单测（500）与代码路径保证，真机这轮没产生非确定性失败（fail: 0）
+    - 文件日志（Logging.File）这轮没打开，取证走 stdout 重定向；文件 sink 的格式与级别过滤没验
+    - processed=7 仍不是干净实验：后端从 crawler_data 恢复了历史 url_states 队列

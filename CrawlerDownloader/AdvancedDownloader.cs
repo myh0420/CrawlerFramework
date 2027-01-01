@@ -728,6 +728,35 @@ namespace CrawlerFramework.CrawlerDownloader
         }
 
         /// <summary>
+        /// 判断这次失败是不是「已经问到答案了」——站点回了一个不该重试的码，或重定向链本身不成立.
+        /// </summary>
+        /// <param name="exception">本次下载抛出的异常.</param>
+        /// <returns>true 表示这是确定性结论，日志按警告记、不再重试.</returns>
+        /// <remarks>
+        /// <para>
+        /// 只用于定日志级别与语义说明，不参与重试判定本身 —— 重试判定仍在
+        /// <c>HttpStatusPolicy.IsRetryable</c> 与各状态码专分支里，两处结论必须一致，
+        /// 所以这里直接复用同一个判据，不另写一套。
+        /// </para>
+        /// <para>
+        /// 状态码 0（请求没到 HTTP 层）永远不算确定性失败：那可能是 DNS 抖动或连接被拒，
+        /// 下次未必如此。<c>HttpStatusPolicy.IsRetryable</c> 对 0 也一律给"可重试"，
+        /// 与这里的口径相同。
+        /// </para>
+        /// </remarks>
+        private bool IsDeterminedFailure(Exception exception)
+        {
+            if (exception is RedirectChainException)
+            {
+                return true;
+            }
+
+            return exception is DownloadException { StatusCode: int statusCode }
+                && statusCode > 0
+                && !HttpStatusPolicy.IsRetryable(statusCode, this.ResolveRetryableStatusCodes());
+        }
+
+        /// <summary>
         /// 本轮是否跑反爬检测；null = 沿用 <see cref="config"/>（appsettings）里的值.
         /// </summary>
         private bool? runAntiBotDetection;
@@ -1596,7 +1625,25 @@ namespace CrawlerFramework.CrawlerDownloader
                 catch (Exception ex)
                 {
                     lastException = ex;
-                    this.logger.LogError(ex, "Download failed for {Url} (attempt {Attempt})", request.Url, retryCount + 1);
+
+                    // 第 139 项：日志级别按「谁的责任」定，不按「结果好坏」定。
+                    // 站点回 404/405/410/422 这类不该重试的码，是它在正常回答"这里没有这个页面"，
+                    // 用 LogError 打出来在默认级别下看着像产品故障 —— 实测被当成 bug 追问过一次
+                    // （用户贴的就是这条：fail: Download failed for .../ErrorStats NotFound）。
+                    // 重定向链不成立同理：那是站点配置问题，我们的请求本身没错。
+                    // 其余（网络抖动、TLS、超时、反爬）仍是 LogError —— 那些才是"这次没走通"。
+                    if (this.IsDeterminedFailure(ex))
+                    {
+                        this.logger.LogWarning(
+                            ex,
+                            "Download failed for {Url} (attempt {Attempt}): 站点已给出确定结论，不再重试",
+                            request.Url,
+                            retryCount + 1);
+                    }
+                    else
+                    {
+                        this.logger.LogError(ex, "Download failed for {Url} (attempt {Attempt})", request.Url, retryCount + 1);
+                    }
 
                     // 重定向链不成立属于确定失败：同一个 302 循环再打一次还是循环，白烧十几请求
                     if (ex is RedirectChainException)

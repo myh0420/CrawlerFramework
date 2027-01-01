@@ -3327,6 +3327,101 @@ SignalR 只推"从现在起"发生的事，页面后开就什么都没有。新�
 3. `cyan` 下表格正文偏暗（对比度未测，只凭肉眼）。
 
 这三条都属"状态机与视觉反馈的一致性"，适合一批一起改，与上面三条"读数"问题不是一类。
+### 7.10.38 一条 404 日志被当成 bug：级别按"谁的责任"定，不按"结果好坏"定（第 139 项）
+
+上一批收尾时用户贴来一段日志：
+
+```
+fail: CrawlerFramework.CrawlerDownloader.AdvancedDownloader[0]
+      Download failed for http://127.0.0.1:5180/ErrorStats (attempt 1)
+      ...DownloadException: HTTP error: NotFound
+```
+
+这段日志里其实叠着两件事，一件是我的错、一件是产品的错。
+
+**第一件（我的错）：路径写错，不是爬虫的问题**
+
+`ErrorStats` 是 `HomeController` 里的**一个 action**（`HomeController.cs:90`），不是控制器名。
+默认路由是 `{controller=Home}/{action=Index}`，所以正确地址是 `/Home/ErrorStats`，根路径
+`/ErrorStats` 根本没有控制器能匹配。实测：
+
+| 路径 | 状态码 | 响应体 |
+|---|---|---|
+| `/ErrorStats` | **404** | **0 B** |
+| `/Home/ErrorStats` | 200 | 44,708 B |
+| `/Config`（`ConfigController`，走约定路由） | 200 | 65,577 B |
+
+对得上的细节：上一批截图里表格中的 `43.66 KB` 正好 = 44,708 / 1024，那是 `/Home/ErrorStats`；
+`errorCount=1` 的唯一一条就是被我写错的 `/ErrorStats`——它自己没抓到，但爬虫从首页的
+「错误统计 →」链接发现了正确地址，下一层抓到了，所以面板上看着"两个都在"。
+
+`seed-config.ps1:21` 的种子已改成 `/Home/ErrorStats`。
+
+**顺带：这段日志反过来证明第 85 项的修复在生效**
+
+日志里只有 `attempt 1`，没有 `attempt 2` / `attempt 3`。第 85 项之前，404 会在下载器内部被
+重试两次（三倍流量换同一个 404）；`AdvancedDownloader.cs` 那道"抛异常路径上的状态码可重试判定"
+把它拦在了第一次。单独跑一轮验证：`runtime.http = 1`、`recent` 里只有一条 404、没有落库。
+
+**第二件（产品的错）：失败记成了错误级，看着像我们自己坏了**
+
+站点回 404 是它在正常回答"这里没有这个页面"，重定向链不成立是站点配错了循环——这两种都不是
+"我们的请求没走通"。但 `catch` 里先无条件 `LogError`、再判断能不能重试，顺序决定了这类结论
+必然被打成 `fail:`。在默认日志级别（`Information`）下，`fail:` 是唯一会让人坐起来看的颜色，
+于是"种子写错了一个路径"看起来像"爬虫崩了"。
+
+改法：`catch` 里先判一次责任，再决定级别。
+
+```csharp
+if (this.IsDeterminedFailure(ex))   // 站点已给出确定结论
+    logger.LogWarning(ex, "Download failed for {Url} (attempt {Attempt}): 站点已给出确定结论，不再重试", ...);
+else
+    logger.LogError(ex, "Download failed for {Url} (attempt {Attempt})", ...);
+```
+
+`IsDeterminedFailure` 的判据必须与重试判据**同源**，所以它直接复用 `HttpStatusPolicy.IsRetryable`，
+不给 404 写硬编码特例：
+
+- `RedirectChainException` → 确定失败；
+- `DownloadException { StatusCode: int sc }` 且 `sc > 0` 且 `!IsRetryable(sc, 本轮白名单)` → 确定失败；
+- 其余（网络抖动、TLS、超时、反爬、状态码 0）→ 仍是错误级。
+
+同源这件事不是洁癖：用户把 404 列进 `retryableStatusCodes` 时，它就该真的重试，级别也得跟着回到
+`fail:`——否则会出现"一边在重试、一边在日志里说不再重试"的自相矛盾。这一条单独写了用例钉住。
+
+**单测**：`CrawlerCore.Tests\Downloader\DownloadFailureLogLevelTests.cs`，3 条，用一个只记录
+级别的 `RecordingLogger` 断言：
+
+| 用例 | 期望 |
+|---|---|
+| 404（默认黑名单判据） | 有 `Warning`、无 `Error`；服务端只被打 **1** 次 |
+| 500（可重试） | 有 `Error`、无该条 `Warning`；被打 3 次 |
+| 404 + 白名单 `["404"]` | 有 `Error`（回到可重试）；被打 3 次 |
+
+全量 **1268 通过 / 0 失败**（1265 → 1268）。
+
+**真机取证**
+
+后端 `Logging.File.Enabled=false`（只写控制台），所以把 `Start-Process` 的 stdout 重定向到
+`D:\Work\_run139\backend-console.log` 再抓。种子只留 `/ErrorStats` 跑一轮：
+
+```
+warn: CrawlerFramework.CrawlerDownloader.AdvancedDownloader[0]
+      Download failed for http://127.0.0.1:5180/ErrorStats (attempt 1): 站点已给出确定结论，不再重试
+info: HTTP 404 for .../ErrorStats is not retryable under the current policy, skip in-downloader retries
+```
+
+级别统计：`fail: 0` / `warn: 11` / `crit: 0` / `info: 93`。改动前这条是 `fail:`，现在是 `warn:`。
+
+**未验证（据实）**
+
+① 真机只造了 404 一种确定性失败；`405/410/422` 走的是同一条判据，但没有各自跑一遍；
+② "其余仍是 `fail:`" 这一点由单测（500 用例）与代码路径保证，**真机这一轮没有产生任何非确定性
+失败**（`fail: 0`），所以"真机上错误级还在"没被实测；
+③ 文件日志（`Logging.File`）这轮没打开，取证走的是 stdout 重定向——两者用同一个 `ILogger`，
+但文件 sink 的格式与级别过滤没验；
+④ 这一轮 `processed=7` 仍不是干净实验：后端从 `crawler_data` 恢复了历史 `url_states` 队列，
+7 条里混着上一批的 URL。
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。
