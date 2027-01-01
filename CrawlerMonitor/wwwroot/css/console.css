@@ -2525,3 +2525,64 @@ html.skin-fade *:not(script):not(style):not(link) {
 [data-skin="ember"] .url-table td {
     color: #cdbba6;
 }
+/* 第 141 项：连接状态徽标。
+   以前断线在界面上完全没有痕迹：按钮还是亮的、状态字还是"运行中"，
+   后端已经没了 —— 用户点下去只会得到一句控制台报错。 */
+.link-state {
+    font-size: 12px;
+    line-height: 1;
+    padding: 4px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border, rgba(148, 163, 184, .35));
+    color: var(--text-dim, #94a3b8);
+    white-space: nowrap;
+}
+
+.link-state[data-state="online"] {
+    color: var(--ok, #6ee7b7);
+    border-color: rgba(110, 231, 183, .35);
+    background: rgba(110, 231, 183, .08);
+}
+
+.link-state[data-state="reconnecting"] {
+    color: #fbbf24;
+    border-color: rgba(251, 191, 36, .5);
+    background: rgba(251, 191, 36, .1);
+    animation: linkPulse 1.4s ease-in-out infinite;
+}
+
+.link-state[data-state="offline"] {
+    color: #fda4af;
+    border-color: rgba(253, 164, 175, .5);
+    background: rgba(253, 164, 175, .12);
+}
+
+@keyframes linkPulse {
+    50% { opacity: .5; }
+}
+
+/* comic：贴纸感，黑描边 + 硬投影，别用圆胶囊 */
+[data-skin="comic"] .link-state {
+    border-radius: 0;
+    border: 2px solid #14110c;
+    box-shadow: 2px 2px 0 #14110c;
+    font-weight: 700;
+}
+
+/* paper：像书页边上的印章，去掉发光的呼吸动画 */
+[data-skin="paper"] .link-state {
+    border-radius: 2px;
+    animation: none;
+}
+
+/* ember：工业标签，左粗边 */
+[data-skin="ember"] .link-state {
+    border-radius: 2px;
+    border-left-width: 3px;
+}
+/* 断线时压暗状态灯：主状态字已经补了「连接已断」，灯别再亮着绿 */
+.status-indicator.status-linkdown {
+    background: #94a3b8 !important;
+    box-shadow: none !important;
+    animation: none !important;
+}

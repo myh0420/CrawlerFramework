@@ -2192,3 +2192,52 @@ CrawlerMonitor
   踩到的坑
     - PowerShell 脚本参数 [switch]$Shot 与局部变量 $shot 大小写不敏感冲突 → 改名 $shotResp
     - chromium CDP Page.captureScreenshot 不带 captureBeyondViewport=true 时返回空 result
+【第141项】前端判定收进可测件，连接断了界面自己说出来
+  起因
+    - 140 项四条改动全在 index.cshtml 内联 script 里，只能"跑一轮 + 读 DOM + 看图"验，没有回归网
+    - 改了判定逻辑没有任何东西能自动告诉你还对不对
+  抽出可测件
+    - 新增 CrawlerMonitor/wwwroot/js/console-state.js（UMD：浏览器挂 window.ConsoleState，node 直接 require）
+    - 只放判定、不放 DOM：STATUS_NAMES/statusName、availability(status, link)、disabledHint(status, action, link)、progress(status, processed, queued)
+    - 页面删掉内联 controlAvailability 矩阵与 disabledHint，applyControlAvailability/applyProgressState 只剩"取矩阵 → 写 DOM"
+    - 全项目枚举映射只剩一份（以前页面另有 statusNames 数组）
+  测试
+    - tests/frontend/console-state.test.mjs，18 条，node --test tests/frontend/console-state.test.mjs
+    - 覆盖七状态 × 连接三态、start 在 Running/Paused 必关、未知状态退 Idle、数字枚举、Stopping 全禁、计数异常不产生 NaN
+    - 18/18 通过；C# 侧 1268 通过 / 0 失败（本批未改 C# 逻辑）
+  真机断言
+    - D:\Work\_run141\assert-states.ps1：长驻 CDP 会话，一个页面走 Idle → Running → Paused → Resume → Stopping → Done
+    - 140 项的 state-probe.ps1 每次起新浏览器，只能看某一刻，驱动不了 pause/resume/stop
+    - 四套皮肤各 20 条，共 80 条全过（cyan/comic/paper/ember）
+    - Stopping 判据是"点真实停止按钮后四个按钮同时按住"，10–12 ms 内成立；服务端随后推 Stopping → Idle（用 updateStatusDisplay 钩子记录到 ["Stopping","Idle"]）
+  顺手验掉的旧未验证项
+    - Paused 真机：继续/停止可点、进度条 paused、文案"已暂停在 76%"
+    - ember done/running 区分度量化：同一块区域平均亮度 running 131.41 / done 68.59，差 62.82；bg 由 rgb(245,158,11) 变 rgb(124,90,42)，box-shadow 由有到无
+    - 窄屏 800×600：scrollWidth 790 < 800、无横向滚动、按钮与进度条不越界、前 6 张卡片重叠 0 对
+  挖出来的真缺陷：连接断了页面不说
+    - HubConnectionBuilder 没有 withAutomaticReconnect → 后端重启一次页面永久失联
+    - connection.on 六个处理器注册在 await connection.start() 之后 → 一加自动重连就会重复注册，日志写三遍
+    - 断开时界面毫无痕迹：主状态字还写"运行中"、指示灯还是绿的
+  修法
+    - withAutomaticReconnect([0, 2000, 5000, 10000, 15000, 30000])，耗尽进 onclose，5 秒后再 start 一轮
+    - 六个处理器移到 start 之前，只注册一次
+    - 新增 #linkState 徽标（已连接/重连中/已断开）+ setLinkState(kind)；availability 与 disabledHint 加 link 参数，非 online 时四按钮全按住
+    - 断线时主状态字补"· 连接已断"、指示灯压暗（.status-linkdown）；重连后 statusLabel 写回真值
+    - onreconnected 主动 RequestCurrentStatus 拉全量状态 + 补刷 /api/Monitor/Statistics
+    - 徽标四套皮肤各有结构信号：comic 黑描边方贴纸、paper 方角印章、ember 左粗边工业标签、cyan 圆胶囊
+  真机数字（reconnect-probe.ps1，10 条全过）
+    - 杀后端进程后 0.7 / 1.4 s 界面切到"重连中"（传输层立刻感知，不用等 30 s server timeout）
+    - 后端重启 2.9 / 3.3 s 后自动连回、按钮按真实状态恢复、主状态字从"运行中"回到"空闲"、控制指令仍可用
+  未验证（据实）
+    - node --test tests/frontend 传目录报 MODULE_NOT_FOUND，只能给文件路径；JS 测试没接进 CI，也没接进 dotnet test
+    - CDP 断言脚本在 D:\Work\_run141\，不在仓库里
+    - 4K / 高分屏仍未验（--force-device-scale-factor 在本机静默失败）
+    - 桌面壳 WebView2 里没跑这批断言
+    - 断线感知 0.7 s 是"杀进程"场景（TCP 立刻 RST）；网线拔掉、路由黑洞这类静默断要等 keepalive 超时，没构造
+    - onclose 耗尽后 5 秒再 start 那条路径没真跑到（每次都连回来了）
+    - 抓取中同 URL 两行（"未知/N/A"）仍未动；ErrorStats/Config 真实数据态观感仍未逐个拍
+  踩到的坑
+    - 控制端点不对称：HTTP 只有 control/start 与 control/stop，pause/resume 只走 SignalR 的 ControlCrawler
+    - PowerShell 里 (if (...) {...}) 当表达式会报"if 不是 cmdlet"，要写 $(if ...)
+    - here-string 里再嵌 here-string 会让外层提前闭合，改用 Edit 工具做多行替换
+    - dotnet build 全解决方案带 restore 会卡在联网（10 分钟 CPU 不动），加 --no-restore 后 100 秒完成

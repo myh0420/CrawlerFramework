@@ -7,6 +7,8 @@
 @section Head {
     <script src="~/lib/chartjs/chart.umd.min.js"></script>
     <script src="~/lib/signalr/signalr.min.js"></script>
+@* 第 141 项：状态矩阵与进度判定的唯一实现，node 侧 tests/frontend 直接测这份文件 *@
+<script src="~/js/console-state.js"></script>
     <style>
     /* 页面级只留监控台特有的：指标网格、进度条、日志区、图表高度。
        字体/颜色/卡片/按钮/表格统一走 wwwroot/css/console.css。
@@ -100,6 +102,7 @@
                 <div class="hero-caption">开始 = 开新一轮；暂停 / 继续作用于当前这一轮</div>
             </div>
             <div class="hero-actions control-panel">
+                <span class="link-state" id="linkState" data-state="online" title="与服务端的实时连接">已连接</span>
                 <button class="btn btn-start" id="btnStart" onclick="startCrawler()">开始抓取</button>
                 <button class="btn btn-pause" id="btnPause" onclick="pauseCrawler()">暂停</button>
                 <button class="btn btn-resume" id="btnResume" onclick="resumeCrawler()">继续</button>
@@ -179,9 +182,43 @@
 @section Scripts {
     <script>
         // SignalR连接
+        // 第 141 项：以前没有 withAutomaticReconnect。后端重启一次（装更新、崩溃、托盘里重启服务），
+        // 页面就永久失联 —— 界面还停在断开前的状态，按钮照样能点，点下去只会在控制台里抛错。
+        // 重试间隔给一组有限值：断开后立刻试一次，然后 2/5/10/15/30 秒，耗尽了再走 onclose。
         const connection = new signalR.HubConnectionBuilder()
             .withUrl("/crawlerHub")
+            .withAutomaticReconnect([0, 2000, 5000, 10000, 15000, 30000])
             .build();
+
+        // 连接状态：online / reconnecting / offline。按钮的可用性以它为前提，
+        // 断线期间"能不能点"的答案一律是不能 —— 这才是界面在说真话。
+        let linkState = 'online';
+
+        function setLinkState(kind) {
+            linkState = kind;
+            const badge = document.getElementById('linkState');
+            if (badge) {
+                badge.dataset.state = kind;
+                badge.textContent = ConsoleState.LINK_LABELS[kind] || ConsoleState.LINK_LABELS.offline;
+                badge.title = linkState === 'online'
+                    ? '与服务端的实时连接'
+                    : (ConsoleState.LINK_TEXTS[kind] || '');
+            }
+            // 断线期间没有推送，主状态字会一直停在断开前的值（截图里那句"运行中"）。
+            // 那是整页最醒目的一行，它说假话比按钮能点更误导，所以在这里补后缀并压暗指示灯；
+            // 重连后 statusLabel 会把它写回真值。
+            const statusTextEl = document.getElementById('statusText');
+            const indicator = document.getElementById('statusIndicator');
+            if (kind === 'online') {
+                if (statusTextEl) statusTextEl.textContent = statusLabel(lastStatus);
+                if (indicator) indicator.classList.remove('status-linkdown');
+            } else {
+                if (statusTextEl) statusTextEl.textContent = statusLabel(lastStatus) + ' · 连接已断';
+                if (indicator) indicator.classList.add('status-linkdown');
+            }
+            // 断线时按住；重连成功后按最近一次状态恢复
+            applyControlAvailability(lastStatus);
+        }
 
         // 图表和数据
         let performanceChart;
@@ -215,12 +252,10 @@
             'Idle': 'status-stopped'
         };
 
-        // 枚举在 JSON 里是数字（Idle=0 … Error=6），这里转成名字，别让页面显示 "0"
-        const statusNames = ['Idle', 'Running', 'Paused', 'Stopping', 'Stopped', 'Completed', 'Error'];
-
+        // 枚举在 JSON 里是数字（Idle=0 … Error=6），这里转成名字，别让页面显示 "0"。
+        // 映射与按钮/进度条判定一起放在 console-state.js，node 直接测那一份（第 141 项）
         function statusName(value) {
-            if (typeof value === 'number') return statusNames[value] || 'Unknown';
-            return value || 'Unknown';
+            return ConsoleState.statusName(value);
         }
 
         // 页面显示走中文标签；statusName 的英文值仍用于 CSS 类名匹配，两者别混用，
@@ -504,47 +539,76 @@
 
         window.addEventListener('cf:skinchange', repaintChartForSkin);
 
+        // 事件处理器只注册一次，放在 start 之前。
+        // 以前写在 await connection.start() 之后：一旦加上自动重连，每重连一次就会再注册一遍，
+        // 同一条抓取日志会被写三遍、四遍。
+        // 字段名必须和 CrawlerEventBroadcaster 发的一致。
+        // 文案统一走 activityText：历史回溯与实时推送共用一份措辞。
+        connection.on('CrawlCompleted', (data) => {
+            addLogEntry(activityText('completed', data), 'success');
+            updateUrlList(data);
+            // 每抓完一页都可能刚好越过"连续未命中"阈值，顺便刷一次告警（不阻塞事件处理）
+            loadExtractionAlerts();
+        });
+
+        connection.on('CrawlError', (data) => {
+            addLogEntry(activityText('error', data), 'error');
+        });
+
+        connection.on('UrlDiscovered', (data) => {
+            addLogEntry(activityText('discovered', data), 'info');
+        });
+
+        connection.on('StatusChanged', (data) => {
+            updateStatusDisplay(data);
+            addLogEntry(activityText('status', data), 'warning');
+        });
+
+        connection.on('CurrentStatus', (data) => {
+            updateCurrentStatus(data);
+        });
+
+        connection.on('ControlResult', (data) => {
+            if (pick(data, 'success', 'Success')) {
+                addLogEntry(`操作：${pick(data, 'message', 'Message')}`, 'success');
+            } else {
+                addLogEntry(`操作失败：${pick(data, 'message', 'Message')}`, 'error');
+            }
+        });
+
+        // 断线 → 先把控制按下去；重连成功 → 服务端在 OnConnectedAsync 里会推一次 StatusChanged，
+        // 若它没及时到，这里再主动要一次全量状态，别让按钮停在"断开时"的样子。
+        connection.onreconnecting(() => {
+            setLinkState('reconnecting');
+            addLogEntry('与服务端的实时连接断了，正在重连…', 'warning');
+        });
+
+        connection.onreconnected(async () => {
+            setLinkState('online');
+            addLogEntry('已重新连上服务端', 'success');
+            try {
+                await connection.invoke('RequestCurrentStatus');
+            } catch (e) {
+                console.error('重连后拉状态失败: ', e);
+            }
+            // 断线期间可能错过若干轮统计刷新，重连后补一次
+            refreshServerStatus();
+        });
+
+        connection.onclose(async () => {
+            setLinkState('offline');
+            addLogEntry('与服务端的连接已断开（重试次数用尽），5 秒后再试。', 'error');
+            setTimeout(connectSignalR, 5000);
+        });
+
         async function connectSignalR() {
             try {
                 await connection.start();
                 console.log('SignalR Connected');
-
-                // 注册事件处理器（字段名必须和 CrawlerEventBroadcaster 发的一致）
-                // 文案统一走 activityText：历史回溯与实时推送共用一份措辞
-                connection.on('CrawlCompleted', (data) => {
-                    addLogEntry(activityText('completed', data), 'success');
-                    updateUrlList(data);
-                    // 每抓完一页都可能刚好越过"连续未命中"阈值，顺便刷一次告警（不阻塞事件处理）
-                    loadExtractionAlerts();
-                });
-
-                connection.on('CrawlError', (data) => {
-                    addLogEntry(activityText('error', data), 'error');
-                });
-
-                connection.on('UrlDiscovered', (data) => {
-                    addLogEntry(activityText('discovered', data), 'info');
-                });
-
-                connection.on('StatusChanged', (data) => {
-                    updateStatusDisplay(data);
-                    addLogEntry(activityText('status', data), 'warning');
-                });
-
-                connection.on('CurrentStatus', (data) => {
-                    updateCurrentStatus(data);
-                });
-
-                connection.on('ControlResult', (data) => {
-                    if (pick(data, 'success', 'Success')) {
-                        addLogEntry(`操作：${pick(data, 'message', 'Message')}`, 'success');
-                    } else {
-                        addLogEntry(`操作失败：${pick(data, 'message', 'Message')}`, 'error');
-                    }
-                });
-
+                setLinkState('online');
             } catch (err) {
                 console.error('SignalR Connection Error: ', err);
+                setLinkState('offline');
                 setTimeout(connectSignalR, 5000);
             }
         }
@@ -679,8 +743,9 @@
             document.getElementById('processedCount').textContent = processed;
             document.getElementById('errorCount').textContent = pick(crawlState, 'totalErrors', 'TotalErrors') || 0;
 
-            // 进度条交给 applyProgressState：它还要知道当前状态才能区分"在跑"和"跑完了"
-            applyProgressState(lastStatus, processed, processed + discovered);
+            // 进度条交给 applyProgressState：它还要知道当前状态才能区分"在跑"和"跑完了"。
+            // 第三参是"已发现但还没处理"（队列里排着的），由 ConsoleState.progress 自己加总
+            applyProgressState(lastStatus, processed, discovered);
         }
 
         function updateProgress() {
@@ -708,18 +773,8 @@
         // 控制按钮的可用性矩阵：状态是唯一判据，按钮只管反映它。
         // 第 140 项之前这四个按钮永远全亮 —— 抓取结束后界面写着"空闲"，"停止抓取"却还点得动，
         // 点下去服务端只能回一句"没在跑"，用户看到的是"点了没反应"。
-        // start 走 control/start＝开新一轮，所以运行/暂停中不开它：那会把正在跑的这轮静默换掉。
-        const controlAvailability = {
-            'Idle': { start: true, pause: false, resume: false, stop: false },
-            'Stopped': { start: true, pause: false, resume: false, stop: false },
-            'Completed': { start: true, pause: false, resume: false, stop: false },
-            'Error': { start: true, pause: false, resume: false, stop: false },
-            'Running': { start: false, pause: true, resume: false, stop: true },
-            'Paused': { start: false, pause: false, resume: true, stop: true },
-            // 正在停止：停止已发出、还没落地，四个都不该再接新指令
-            'Stopping': { start: false, pause: false, resume: false, stop: false },
-        };
-
+        // 第 141 项把矩阵与禁用原因挪进 console-state.js，node 直接测那一份；
+        // 页面只保留"哪个动作对应哪个按钮 id"这种 DOM 关注点。
         const controlButtons = {
             start: 'btnStart',
             pause: 'btnPause',
@@ -732,69 +787,30 @@
 
         function applyControlAvailability(status) {
             const name = statusName(status);
-            const matrix = controlAvailability[name] || controlAvailability['Idle'];
+            const matrix = ConsoleState.availability(name, linkState);
             for (const [action, id] of Object.entries(controlButtons)) {
                 const button = document.getElementById(id);
                 if (!button) continue;
                 const enabled = matrix[action] === true;
                 button.disabled = !enabled;
                 // 悬停提示说清楚"为什么不能点"，别让人猜
-                button.title = enabled ? '' : disabledHint(name, action);
-            }
-        }
-
-        function disabledHint(status, action) {
-            switch (action) {
-                case 'start':
-                    return status === 'Running' || status === 'Paused'
-                        ? '正在跑这一轮；要重开先停止'
-                        : '正在停止，等它落地';
-                case 'stop':
-                    return status === 'Idle' || status === 'Stopped' || status === 'Completed'
-                        ? '这一轮已经结束，没有可停的'
-                        : '正在停止，等它落地';
-                case 'pause':
-                    return status === 'Paused' ? '已经暂停了' : '只有运行中才能暂停';
-                default:
-                    return status === 'Running' ? '没有暂停，谈不上继续' : '当前状态不能继续';
+                button.title = enabled ? '' : ConsoleState.disabledHint(name, action, linkState);
             }
         }
 
         // 进度条三态：running 是活的进度、paused 停在原地、done 是这一轮的结果。
         // 第 140 项之前的算法是 processed/(processed+discovered)：队列抓空时 discovered=0，
         // 于是刚跑完就 100% 满色 —— 和"卡在 100% 不动"长得一模一样。
-        function applyProgressState(status, processed, total) {
+        // 第 141 项起这段判定由 ConsoleState.progress 给出，页面只负责写进 DOM。
+        function applyProgressState(status, processed, queued) {
             const fill = document.getElementById('progressFill');
             const label = document.getElementById('progressState');
             if (!fill) return;
 
-            const name = statusName(status);
-            const running = name === 'Running' || name === 'Paused';
-            const percent = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
-
-            if (running) {
-                fill.dataset.state = name === 'Paused' ? 'paused' : 'running';
-                fill.style.width = `${percent}%`;
-                if (label) {
-                    label.textContent = name === 'Paused' ? `已暂停在 ${percent}%` : `${percent}%`;
-                }
-            } else if (processed > 0) {
-                // 本轮跑过：满格表示"覆盖到底了"，但用 done 样式（降饱和 + 斜纹 + 不发光），
-                // 与"正在跑"的发光渐变区分开，一眼能看出这是结果、不是还在走
-                fill.dataset.state = 'done';
-                fill.style.width = '100%';
-                if (label) {
-                    // 不在这里重复数字：左边图例已经写着「本轮已处理 N」，
-                    // 而这里再写一个数会和它抢"到底哪个是条数"（processed 含重试与去重）
-                    label.textContent = name === 'Stopping' ? '正在停止…' : '本轮已结束';
-                }
-            } else {
-                fill.dataset.state = 'idle';
-                fill.style.width = '0%';
-                if (label) {
-                    label.textContent = name === 'Stopping' ? '正在停止…' : '尚未开始';
-                }
-            }
+            const p = ConsoleState.progress(status, processed, queued);
+            fill.dataset.state = p.state;
+            fill.style.width = `${p.percent}%`;
+            if (label) label.textContent = p.label;
         }
 
         function updateStatusDisplay(status) {
@@ -821,7 +837,7 @@
 
             const processedNow = parseInt(document.getElementById('processedCount')?.textContent || '0', 10) || 0;
             const queuedNow = parseInt(document.getElementById('queuedCount')?.textContent || '0', 10) || 0;
-            applyProgressState(currentStatus, processedNow, processedNow + queuedNow);
+            applyProgressState(currentStatus, processedNow, queuedNow);
         }
 
         function updateStatisticsDisplay(stats) {
@@ -855,7 +871,7 @@
             // 数字变了，进度条的分母跟着变；状态没变也要重算一次
             const processedNow = parseInt(document.getElementById('processedCount')?.textContent || '0', 10) || 0;
             const queuedNow = parseInt(document.getElementById('queuedCount')?.textContent || '0', 10) || 0;
-            applyProgressState(lastStatus, processedNow, processedNow + queuedNow);
+            applyProgressState(lastStatus, processedNow, queuedNow);
         }
 
         function formatSize(bytes) {

@@ -3515,6 +3515,99 @@ info: HTTP 404 for .../ErrorStats is not retryable under the current policy, ski
 ⑤ 1280×960、dpr 1 单一视口，窄屏与高分屏仍未看；
 ⑥ 抓取中截图里出现同 URL 两行（一行「未知 / N/A」、一行正常）——这是既有的"抓到即插行、metadata 后补"
 的观感，本批没动。
+### 7.10.40 前端判定收进可测件，连接断了界面自己说出来（第 141 项）
+
+**为什么动这个**
+
+第 140 项那四条改动（四按钮矩阵、进度条四态、队列数接线、正文色）全写在 `index.cshtml` 内联
+`<script>` 里，验证方式只有"跑一轮 + 读 DOM + 看图"。这是当时自己写下的最大短板：改了判定逻辑，
+没有任何东西能自动告诉你"还对不对"。这批就把判定抽出来，做成 node 能直接测的纯函数。
+
+**抽到哪里、测什么**
+
+新增 `CrawlerMonitor/wwwroot/js/console-state.js`（UMD：浏览器挂 `window.ConsoleState`，node 里
+`require` 同一份文件）。里面只有判定，没有 DOM：
+
+| 导出 | 作用 |
+| --- | --- |
+| `STATUS_NAMES` / `statusName(v)` | 唯一的枚举映射（`Idle=0 … Error=6`），以前页面里另存一份 `statusNames` |
+| `availability(status, link)` | 状态 × 连接态 → 四个动作开关 |
+| `disabledHint(status, action, link)` | 禁用原因文案（可用时为空串） |
+| `progress(status, processed, queued)` | `{state, percent, label}`，`state ∈ idle/running/paused/done` |
+
+页面侧同步瘦身：删掉内联 `controlAvailability` 矩阵与 `disabledHint`，`applyControlAvailability` /
+`applyProgressState` 只剩"取矩阵 → 写 DOM"。`/json/list` 里 `typeof controlAvailability` 现在是
+`undefined`（有断言盯着）。
+
+新增 `tests/frontend/console-state.test.mjs`，18 条，跑法：
+
+```bash
+node --test tests/frontend/console-state.test.mjs
+```
+
+覆盖：七种状态 × 连接三态、`start` 在 Running/Paused 必须关（`control/start`＝开新一轮，会把在跑的
+那轮静默换掉）、未知状态退回 `Idle` 而不是全禁、数字枚举、`Stopping` 全禁、`done` 只在本轮跑过时
+出现、计数为负/`undefined`/字符串时不产生 `NaN` 与超 100 的宽度。全部通过（18/18）。
+
+**真机断言：把"看图"换成断言**
+
+`D:\Work\_run141\assert-states.ps1` 是一个长驻 CDP 会话（140 项的 `state-probe.ps1` 每次起新浏览器，
+只能看某一刻，驱动不了 pause/resume/stop）。它在一个页面里走完
+`Idle → Running → Paused → Resume → Stopping → Done`，每步读 DOM 断言。四套皮肤各 20 条，全过：
+
+- 页面加载了 `ConsoleState`、`statusName(2)` 是 `Paused`、内联矩阵已消失（三条接线断言）
+- `Idle` 只有 `开始抓取` 可点，`停止` 的 title 是「这一轮已经结束，没有可停的」
+- `Running`：`start.disabled=true` 且 title 是「正在跑这一轮；要重开先停止」，`pause`/`stop` 可点
+- `Paused`：`resume`/`stop` 可点，进度条 `data-state="paused"`，文案「已暂停在 76%」
+- `Stopping`：点真实的停止按钮后 **10–12 ms** 内四个按钮同时按住，`stop.title` 是「正在停止，等它落地」
+- `Done`：只有 `start` 可点，进度条 `100%` + `data-state="done"` + 文案「本轮已结束」（不带数字）
+
+**顺手验掉的 141 之前那批未验证项**
+
+| 项目 | 结果 |
+| --- | --- |
+| `Paused` 真机 | 通过：继续/停止可点、暂停与开始禁用、进度条 paused、文案带百分比 |
+| `Stopping` 真机 | 通过：点按钮 10 ms 内全禁；服务端随后推 `Stopping → Idle`（用 `updateStatusDisplay` 钩子记录到序列 `["Stopping","Idle"]`，采样 UI 抢不到是因为它活得比采样间隔短） |
+| `ember` 的 done/running 区分度 | 量化了：同一块区域（填充条前 35% 宽）平均亮度 **running 131.41 / done 68.59，差 62.82**；`background-image` 由亮琥珀 `rgb(245,158,11)` 变暗棕 `rgb(124,90,42)`，`box-shadow` 由 `rgba(245,158,11,.45) 0 0 12px` 变 `none` |
+| 窄屏 | 800×600：`scrollWidth 790 < 800`、无横向滚动条、四个按钮与进度条均未越界、前 6 张卡片两两重叠对数 **0** |
+
+**挖出来的真缺陷：连接断了，页面不说**
+
+验"断线重连后按钮恢复"时发现三件事：
+
+1. `HubConnectionBuilder` **没有 `withAutomaticReconnect`**。后端重启一次（装更新、崩溃、托盘里重启
+   服务），页面就永久失联，界面停在断开前那一帧 —— 按钮照样能点，点下去只在 console 里抛错。
+2. `connection.on(...)` 六个处理器**注册在 `await connection.start()` 之后**。只要有自动重连，每重连
+   一次就再注册一遍，同一条抓取日志会被写三、四遍。
+3. 断开这件事**在界面上完全没有痕迹**：主状态字还写着"运行中"，指示灯还是绿的。
+
+修法：
+
+- `.withAutomaticReconnect([0, 2000, 5000, 10000, 15000, 30000])`（有限档位，耗尽后进 `onclose`，5 秒
+  后再 `start` 一轮）
+- 六个处理器移到 `start` 之前，只注册一次
+- 新增 `#linkState` 徽标（`已连接` / `重连中` / `已断开`）+ `setLinkState(kind)`；`availability` 与
+  `disabledHint` 都加了 `link` 参数：非 `online` 时四个按钮一律按住、title 换成「与服务端的连接已断开，
+  正在重连…」
+- 断线时主状态字补后缀「· 连接已断」、指示灯压暗（`.status-linkdown`）；重连后 `statusLabel` 写回真值
+- `onreconnected` 主动 `RequestCurrentStatus` 拉一次全量状态，并补刷一次 `/api/Monitor/Statistics`
+
+真机数字（`reconnect-probe.ps1`，10 条断言全过）：杀掉后端进程后 **0.7 / 1.4 s** 界面自己切到"重连中"
+（SignalR 传输层立刻感知，不用等 30 s 的 server timeout）；后端重启 **2.9 / 3.3 s** 后自动连回、按钮按
+真实状态恢复、主状态字从"运行中"回到"空闲"、控制指令仍可用。
+
+**未验证（据实）**
+
+① `node --test tests/frontend` 传目录在本机报 `MODULE_NOT_FOUND`，只能给到文件路径；这些 JS 测试**没有
+接进 CI**（`.github/workflows` 里没加 step），也没接进 `dotnet test`；
+② CDP 断言脚本在 `D:\Work\_run141\`，**不在仓库里**，换台机器要重新准备 chromium 与脚本；
+③ 4K / 高分屏仍未验（`--force-device-scale-factor` 在本机静默失败，只能验布局不能验 dpr）；
+④ 桌面壳 WebView2 里没跑这批断言（同内核，仍未截图）；
+⑤ 断线感知 0.7 s 是**杀进程**这个场景（TCP 立刻 RST）；网线被拔、路由黑洞这类"静默断"要等 keepalive
+超时，没构造；
+⑥ `onclose` 耗尽后 5 秒再 `start` 的那条路径没真跑到（每次都连回来了）；
+⑦ 抓取中同 URL 两行（「未知 / N/A」+ 正常行）这个既有观感仍未动；`ErrorStats` / `Config` 在真实数据
+态下的观感仍未逐个拍。
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。
