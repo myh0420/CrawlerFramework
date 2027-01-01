@@ -2262,3 +2262,21 @@ CrawlerMonitor
 ├─ 未验证：①~~CI 是否真绿~~ 已补验（run 53125949245 全绿，Test frontend logic=success）；②29.8 s 是 server timeout(30s) 的体现，换配置会变；
 │  ③exhaust 的 1.4 s 含 onclose 的 5 秒定时器，没单量定时器到点那一刻；④壳内 dpr=1（本机 100% 缩放），
 │  高分屏机器上壳内观感没验；⑤“先成功后失败”的 URL 只在单测里构造过，真机没抓到
+
+【第143项】2026-07-14 把剩下四条「未验证」验掉，顺手做成能复跑的脚本
+├─ 起因：142 报告末尾留了四条据实未验证（serverTimeout 因果 / onclose 5 秒定时器 / 壳内高 DPR / 先成功后失败）
+├─ ① serverTimeout 因果：同一挂起场景另建 withServerTimeout(8000) 的连接 → 7.7 / 7.8 s 判定断开；
+│  默认 30 s 那次是 29.8 s（142 实测），两点成线，证明那个数字是 serverTimeout 打的
+├─ ② onclose 5 秒定时器：注入 #linkState 钩子，杀后端不重启 → 首次落 offline 62.1 s（=0+2+5+10+15+30）；
+│  之后 5/5/5/5/5/5/5 s 七次一次不差
+├─ ③ 壳内 DPR：系统 DPI 实测 96（100%），真系统缩放本机做不出来 → 改走 CDP Emulation.setDeviceMetricsOverride；
+│  dsf 1.5 → 2160×1928、2 → 2880×2570，scrollWidth 不超 innerWidth，1.5 下文字与网格线仍锐利
+├─ ④ 先成功后失败：真页面真 DOM 连打两条 CrawlCompleted（先成功 12345B、后失败不带长度类型）→
+│  URL 仍 1 行、状态改判失败、text/html 与 12.06 KB 保留
+├─ 入仓三个脚本（参数化、默认落 %TEMP%\crawler-e2e\out、零本机路径）：merge-and-timeout.ps1 /
+│  reconnect-cadence.ps1 / shell-dpr.ps1；本批真跑 6/6、2/2、6/6
+├─ 三个坑：WebSocket 钩子抓不到重连（negotiate 失败就不建 WS，观测点要放 #linkState）；
+│  param([string]$Base) 与局部 $base 同一变量，对象被静默转成字符串；[int]$Dsf 把 1.5 四舍五入成 2
+├─ 未验证：①真系统缩放（本机 96dpi，改缩放要注销/换机），CDP 模拟只证 CSS 层不乱、不证 WebView2 栅格化；
+│  ②serverTimeout 只在 8s vs 30s 两点成立，15s 没测；③页面隐藏/最小化到托盘时 5 秒定时器是否被降频没测；
+│  ④三条都在本机 chromium-1148 / WebView2 上跑，换大版本未复验

@@ -22,6 +22,14 @@
 | `assert-states.ps1` | 首页控制区六个状态：按钮可用性、进度条 `data-state` 与文案、连接徽标、内联矩阵是否已移除 | `.\assert-states.ps1 -Port 9333 -Skin comic` |
 | `reconnect-probe.ps1` | 连接生命周期三种断法（见下） | `.\reconnect-probe.ps1 -Mode kill -BackendExe ..\..\CrawlerMonitor\bin\Debug\net9.0\CrawlerMonitor.exe` |
 | `viewport-probe.ps1` | 高分屏（dpr）与窄屏布局 | `.\viewport-probe.ps1 -Width 1440 -Height 900 -Scale 1.5` |
+| `merge-and-timeout.ps1` | ① 同一 URL 先成功后失败时的合并行为；② `serverTimeout` 与"静默断感知时间"的因果 | `.\merge-and-timeout.ps1 -BackendPid (Get-Process CrawlerMonitor).Id` |
+| `reconnect-cadence.ps1` | 重连节拍：档位是否走完才落 `offline`、之后是否每 5 秒再试 | `.\reconnect-cadence.ps1 -BackendPid <pid> -BackendExe <exe> -BackendWorkDir <dir> -ObserveSeconds 100` |
+| `shell-dpr.ps1` | 桌面壳 WebView2 内的 `devicePixelRatio`（1 / 1.5 / 2），截图真实像素与横向溢出 | 先设 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222` 起壳，再 `.\shell-dpr.ps1 -CdpPort 9222` |
+| `shell-probe.ps1` | 桌面壳内的同一批断言（是否同一份 `console-state.js`、徽标、按钮矩阵、进度条、能否截图） | 同上，`.\shell-probe.ps1 -CdpPort 9222` |
+
+`reconnect-cadence.ps1` 的观测点选在链接徽标 `#linkState` 的 `data-state` 上，**不要改成数 WebSocket**：
+SignalR 每次重连先走 HTTP `negotiate`，`negotiate` 失败就根本不会建 WebSocket，数出来永远是 1 条。
+这条在 143 项里踩过一次（100 秒只数到 1 条，三条断言全 FAIL）。
 
 `reconnect-probe.ps1` 的三种模式代价不同，验的东西也不同：
 
