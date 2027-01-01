@@ -2142,3 +2142,53 @@ CrawlerMonitor
     - "其余仍是 fail:" 由单测（500）与代码路径保证，真机这轮没产生非确定性失败（fail: 0）
     - 文件日志（Logging.File）这轮没打开，取证走 stdout 重定向；文件 sink 的格式与级别过滤没验
     - processed=7 仍不是干净实验：后端从 crawler_data 恢复了历史 url_states 队列
+【第140项】让界面说的每句话都是真的：按钮、进度条、队列数、正文亮度
+  背景
+    - 7.10.37 末尾留了三条"状态机与视觉反馈不一致"，本批收；收的过程中又挖出第四条（队列数写死）
+    - 四条同一件事：界面在说假话
+  ① 按钮状态不同步
+    - 现象：抓取结束状态写"空闲"，"停止抓取"仍亮着、点得动，点下去服务端只回"没在跑"
+    - 原来四个按钮无 id、裸 onclick，没有任何可用性逻辑
+    - 加 #btnStart/#btnPause/#btnResume/#btnStop + controlAvailability 矩阵
+      - Idle/Stopped/Completed/Error：只开 start
+      - Running：开 pause + stop
+      - Paused：开 resume + stop
+      - Stopping：四个全关
+    - 运行时不 open start：control/start 语义是"开新一轮"，点了会把正在跑的这轮静默换掉
+    - 禁用时 title 说明原因（"这一轮已经结束，没有可停的"）
+    - stopCrawler 点击瞬间置 Stopping 防连点，失败退回原状态；start/pause/resume 同样先按住自己
+  ② 进度条分不清"跑完"与"卡住"
+    - 原算法 processed/(processed+discovered)：队列抓空时 discovered=0 → 刚跑完就 100% 满色，与"卡在 100%"同形
+    - 改 data-state 三态：running（真实百分比 + 发光渐变）/ paused（停在原处 + 琥珀）/ done（100% 降饱和 + 细斜纹 + 不发光）/ idle（0%）
+    - 图例右侧加状态字：38% / 已暂停在 38% / 本轮已结束 / 尚未开始
+    - 四套皮肤各保留结构信号：comic 灰绿斜纹 + 2px 黑描边、paper 木纹斜纹、ember 深琥珀工业斜纹
+    - done 态的文案不带数字：左边图例已有"本轮已处理 N"，再写一个会和它抢"哪个是条数"（processed 含重试与去重）
+  ③ 正文偏暗
+    - cyan 下表格正文硬编码 #b9c5d6 → 提到 #dbe4f0（两张表主要内容是 URL 与状态值，要逐字看）
+    - ember 单独给暖色 #cdbba6：冷灰落在暖琥珀底上显脏
+  ④ 顺手挖出："队列中 0" 是写死的
+    - #queuedCount 全项目只在 HTML 出现一次，没有任何 JS 写过它 → 那一格永远 0
+    - statistics 里本来就有 QueueLength，接上
+  真机取证（CDP 读 DOM）
+    - 抓取中：status=运行中、start disabled（title 说明）、pause 可用、resume disabled（title）、stop 可用
+      progress.state=running、width=38%、label=38%、processed=3、queued=2
+    - 结束态（四套皮肤读数一致）：status=空闲、只有 start 可用、stop disabled（title="这一轮已经结束，没有可停的"）
+      progress.state=done、width=100%、label=本轮已结束、processed=5、queued=0
+    - queued=2 同时证明第 ④ 条：队列里真有 2 条，以前恒显示 0
+    - 截图：state-{cyan,comic,paper,ember}-done、state-{cyan,comic}-running、state-comic-done2、state-ember-done2
+  禁用态要"灰得住"
+    - 第一版只靠 opacity:.45，comic 的实心黄/粉/蓝按钮淡了仍像能点
+    - 补 filter: grayscale(.65)；重截 state-comic-done2.png 确认
+  这一批没有单测
+    - 改的全是 index.cshtml 的前端 JS 与 console.css，本项目没有前端测试设施
+    - 只有真机 CDP 读数与截图，是这批最大的短板
+  未验证（据实）
+    - 前端无自动化测试，四条改动全靠"跑一轮 + 读 DOM + 看图"，没有回归网
+    - 只验 Idle 与 Running；Paused 与 Stopping 没真跑过（琥珀进度条与"已暂停在 N%"只有代码推断）
+    - SignalR 断线时按钮会停在乐观状态，重连后的可用性恢复没验
+    - ember 的 done 与 running 都是琥珀斜纹、只差明度，区分度弱于其他三套（看图判断，未量化）
+    - 1280×960、dpr 1 单一视口，窄屏与高分屏仍未看
+    - 抓取中截图出现同 URL 两行（一行"未知/N/A"、一行正常），是既有"抓到即插行、metadata 后补"的观感，本批没动
+  踩到的坑
+    - PowerShell 脚本参数 [switch]$Shot 与局部变量 $shot 大小写不敏感冲突 → 改名 $shotResp
+    - chromium CDP Page.captureScreenshot 不带 captureBeyondViewport=true 时返回空 result

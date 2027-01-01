@@ -760,7 +760,9 @@ a:hover {
     padding: 9px 12px;
     border-bottom: 1px solid rgba(255, 255, 255, .05);
     vertical-align: top;
-    color: #b9c5d6;
+    /* 第 140 项：原来是 #b9c5d6，在 #0a0f16 这类底色上读网址显得发灰发暗。
+       两张表的主要正文是 URL 与状态值，属于"要逐字看"的内容，提到接近 --text 的亮度。 */
+    color: #dbe4f0;
 }
 
 .table-clean tbody tr:last-child td,
@@ -2457,3 +2459,69 @@ html.skin-fade *:not(script):not(style):not(link) {
     }
 }
 
+
+/* ---------- 第 140 项：控制反馈 ---------- */
+
+/* 按钮禁用态的"灰掉"要压得住原有皮肤配色：
+   comic/paper/ember 各自有实心高饱和的按钮配色，opacity:.45 之后仍像能点，
+   这里再收掉投影，让它一眼是"停用"而不是"颜色淡了"。 */
+.btn[disabled] {
+    box-shadow: none !important;
+    /* comic / paper / ember 的按钮是实心高饱和块，只降 opacity 会留下"黄色/粉色但淡了"的观感，
+       看着仍像能点。去色到 0.65 才是一眼"停用"；文字提示（title）不受影响，仍可悬停看原因。 */
+    filter: grayscale(.65);
+}
+
+/* 进度条图例右侧的状态字：进度条本身只说宽度，说不清"这宽度是过程还是结果" */
+.progress-legend .progress-state {
+    margin-left: auto;
+    color: var(--text-3);
+    font-variant-numeric: tabular-nums;
+}
+
+/* 进度条三态。放在文件末尾并提高一档选择器权重，
+   是为了压过各皮肤自带的 .progress-fill 配色（ember 的斜纹琥珀条会盖掉后面写的规则）。 */
+.progress .progress-fill[data-state="idle"] {
+    width: 0 !important;
+    box-shadow: none;
+}
+
+/* paused：停在原地，用警示琥珀，别让它看起来还在前进 */
+.progress .progress-fill[data-state="paused"] {
+    background: linear-gradient(90deg, #b45309, #fbbf24 60%, #fde68a);
+    box-shadow: 0 0 12px rgba(251, 191, 36, .45);
+}
+
+/* done：这一轮的结果，不是还在走的进度。
+   降饱和 + 细斜纹 + 不发光 —— 与运行中那条发光渐变一眼可分，
+   解决"满格到底是跑完了还是卡住了"。 */
+.progress .progress-fill[data-state="done"] {
+    background: repeating-linear-gradient(
+        135deg,
+        rgba(34, 211, 238, .55) 0 6px,
+        rgba(34, 211, 238, .22) 6px 12px);
+    box-shadow: none;
+    opacity: .85;
+}
+
+/* 各皮肤下的 done：保留该皮肤的结构信号（comic 黑描边、paper 木纹、ember 工业斜纹），
+   只把"结果态"从"进行态"里分出来，不强行统一成青色斜纹。 */
+[data-skin="comic"] .progress .progress-fill[data-state="done"] {
+    background: repeating-linear-gradient(135deg, #9aa89b 0 6px, #c9d3c6 6px 12px);
+    border: 2px solid #14110c;
+}
+
+[data-skin="paper"] .progress .progress-fill[data-state="done"] {
+    background: repeating-linear-gradient(135deg, #b9c9bd 0 6px, #d7e2d8 6px 12px);
+}
+
+[data-skin="ember"] .progress .progress-fill[data-state="done"] {
+    background: repeating-linear-gradient(135deg, #7c5a2a 0 9px, #4a3315 9px 18px);
+    box-shadow: none;
+}
+
+/* ember 的正文原来是冷灰 #b9c5d6，落在暖琥珀底上偏脏；改成暖调 */
+[data-skin="ember"] .table-clean td,
+[data-skin="ember"] .url-table td {
+    color: #cdbba6;
+}

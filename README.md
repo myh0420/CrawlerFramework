@@ -3422,6 +3422,99 @@ info: HTTP 404 for .../ErrorStats is not retryable under the current policy, ski
 但文件 sink 的格式与级别过滤没验；
 ④ 这一轮 `processed=7` 仍不是干净实验：后端从 `crawler_data` 恢复了历史 `url_states` 队列，
 7 条里混着上一批的 URL。
+### 7.10.39 让界面说的每句话都是真的：按钮、进度条、队列数、正文亮度（第 140 项）
+
+7.10.37 末尾留了三条"状态机与视觉反馈不一致"的问题，这一批收掉。收的过程中又挖出第四条：
+`队列中 0` 从来没人写。四条都属同一件事——**界面在说假话**。
+
+**① 按钮状态不同步**
+
+抓取结束后状态写着「空闲」，「停止抓取」却还亮着、还点得动。点下去服务端只能回一句"没在跑"，
+用户看到的却是"点了没反应"。
+
+原来四个按钮是无 `id` 的裸 `onclick`，没有任何可用性逻辑。现在：
+
+- 加 `#btnStart` / `#btnPause` / `#btnResume` / `#btnStop`；
+- 一张 `controlAvailability` 矩阵，键是状态名、值是四动作的布尔：
+
+| 状态 | 开始 | 暂停 | 继续 | 停止 |
+|---|---|---|---|---|
+| Idle / Stopped / Completed / Error | ✅ | — | — | — |
+| Running | — | ✅ | — | ✅ |
+| Paused | — | — | ✅ | ✅ |
+| Stopping | — | — | — | — |
+
+- 运行时**不开「开始抓取」**：`control/start` 的语义是"开新一轮"，运行中点它会把正在跑的这轮
+  静默换掉。
+- 禁用时用 `title` 说明原因（"这一轮已经结束，没有可停的"），别让人猜。
+- 点击瞬间先按住自己：`stopCrawler` 立刻置成 `Stopping` 视觉防连点，失败再退回原状态。
+
+**② 进度条分不清"跑完"和"卡住"**
+
+原算法 `processed / (processed + discovered)`：队列抓空时 `discovered = 0`，于是**刚跑完就是 100%
+满色**，与"卡在 100% 不动"长得一模一样。
+
+改成三态，由 `data-state` 驱动：
+
+| 状态 | 宽度 | 样子 |
+|---|---|---|
+| `running` | 真实百分比 | 原发光渐变 |
+| `paused` | 停在原处 | 琥珀渐变，别看着还在前进 |
+| `done` | 100% | **降饱和 + 细斜纹 + 不发光** |
+| `idle` | 0% | 空槽 |
+
+图例右侧加一格状态字（「38%」/「已暂停在 38%」/「本轮已结束」/「尚未开始」）。
+四套皮肤各保留自己的结构信号：comic 是灰绿斜纹 + 2px 黑描边、paper 是木纹斜纹、ember 是深琥珀
+工业斜纹，只把"结果态"从"进行态"里分出来，不强行统一成一条青色斜纹。
+
+**③ 正文偏暗**
+
+`cyan` 下表格正文原来硬编码 `#b9c5d6`，两张表的主要内容是 URL 与状态值，属于要逐字看的，读着发灰。
+提到 `#dbe4f0`。`ember` 单独给暖色 `#cdbba6`——冷灰落在暖琥珀底上显脏。
+
+**④ 顺手挖出来的：「队列中 0」是写死的**
+
+`#queuedCount` 全项目只有一处出现：HTML 里那个 `<b id="queuedCount">0</b>`。**没有任何 JS 写过它**，
+所以那一格永远是 0，而 `statistics` 里本来就有 `QueueLength`。接上了。
+
+**真机取证**（CDP 读 DOM，不是看图猜）
+
+抓取中（`requestDelay=3s` 拖慢以捕捉运行态）：
+
+```json
+{"status":"运行中","buttons":{"start":{"disabled":true,"title":"正在跑这一轮；要重开先停止"},
+ "pause":{"disabled":false},"resume":{"disabled":true,"title":"没有暂停，谈不上继续"},"stop":{"disabled":false}},
+ "progress":{"state":"running","width":"38%"},"progressLabel":"38%","processed":"3","queued":"2"}
+```
+
+结束态（四套皮肤读数一致）：
+
+```json
+{"status":"空闲","buttons":{"start":{"disabled":false},"pause":{"disabled":true},"resume":{"disabled":true},
+ "stop":{"disabled":true,"title":"这一轮已经结束，没有可停的"}},
+ "progress":{"state":"done","width":"100%"},"progressLabel":"本轮已结束","processed":"5","queued":"0"}
+```
+
+`queued":"2"` 这条同时证明第 ④ 条：抓取队列里真有 2 条，以前这里恒显示 0。
+
+**禁用的按钮要"灰得住"**：第一版只靠 `opacity:.45`，`comic` 那种实心黄/粉/蓝按钮淡了之后仍像能点，
+补了 `filter: grayscale(.65)`。重新截图确认（`state-comic-done2.png`）。
+
+**这一批没有单测**
+
+改的全是 `index.cshtml` 里的前端 JS 与 `console.css`，本项目没有前端测试设施，所以只有真机 CDP
+读数与截图。这是这批最大的短板，写在下面。
+
+**未验证（据实）**
+
+① 前端无自动化测试，四条改动全靠"跑一轮 + 读 DOM + 看图"，**没有回归网**；
+② 只验了 `Idle` 与 `Running` 两个状态，**`Paused` 与 `Stopping` 没真跑过**——`paused` 的琥珀进度条
+与"已暂停在 N%"这行字只有代码推断；
+③ 状态推送失败（SignalR 断线）时按钮会停在乐观状态，**断线重连后的可用性恢复没验**；
+④ `ember` 的 `done` 与 `running` 都是琥珀斜纹，只差明度，**区分度弱于其他三套**（看图判断，未量化）；
+⑤ 1280×960、dpr 1 单一视口，窄屏与高分屏仍未看；
+⑥ 抓取中截图里出现同 URL 两行（一行「未知 / N/A」、一行正常）——这是既有的"抓到即插行、metadata 后补"
+的观感，本批没动。
 ### 7.11 条件请求：304 让"没变"不再重下载
 
 定时重抓整站时，绝大多数页面是没变的。以前每轮都重下全文、重解析、重写一份内容文件——字节、CPU、磁盘写三笔全付，只为了得到和上次一模一样的内容。
