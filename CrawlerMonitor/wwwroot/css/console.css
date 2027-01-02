@@ -2161,6 +2161,12 @@ html.skin-fade *:not(script):not(style):not(link) {
    不显式改回来的话打印出来是「白字白纸」，等于整页标题消失。 */
 @media print {
     @page {
+        /* 第 146 项：不给 size 时浏览器按自己的默认纸排（Chromium/Edge 是 Letter，
+           215.9×279.4mm），而国内打印纸上基本都是 A4（210×297mm）—— 同一份配置页
+           在两种纸上分页位置不同：Letter 可用高约 979px、A4 约 1032px。
+           纸上按 A4 排，用户拿 A4 打出来才和看到的一致。
+           如果确实要用 Letter，把这一行换成 size: letter。 */
+        size: A4;
         margin: 12mm;
     }
 
@@ -2336,11 +2342,32 @@ html.skin-fade *:not(script):not(style):not(link) {
         -webkit-text-fill-color: #555 !important;
     }
 
+    /* 第 146 项：表单下的小字说明（.form-text 是 bootstrap 的 #6c757d）在纸上偏淡，
+       和上面那串换色清单擦肩而过。给一档更深的灰，纸上才读得顺。 */
+    .form-text,
+    small {
+        color: #333 !important;
+        -webkit-text-fill-color: #333 !important;
+    }
+
+    /* 第 146 项：规则表最后一列是「删」按钮 —— 纸上点不了，还白占 6% 宽度。
+       删掉这一列，宽度还给 CSS 选择器列。（表头与单元格一起藏，否则列会错位） */
+    #parsing table th:last-child,
+    #parsing table td:last-child {
+        display: none !important;
+    }
+
     /* 表头在屏幕上是黑底白字（comic）或深底浅字，纸上改成浅灰底 + 黑字并加框线 */
     .url-table th,
     .error-table th,
     .table-clean th,
-    thead th {
+    thead th,
+    /* 第 146 项：卡片头也是「深底浅字」，但它是 div.card-header、不在上面那串换色清单里，
+       纸上一路沿用皮肤的浅灰蓝（实测「重试策略」那行几乎看不见）。
+       跟表头一样处理：浅底、黑字、一条下框线。 */
+    .card-header,
+    .panel-head,
+    .panel-title {
         background: #f0f0f0 !important;
         color: #111 !important;
         -webkit-text-fill-color: #111 !important;

@@ -2333,3 +2333,27 @@ CrawlerMonitor
 ├─ 未验证：① 没真手按 Ctrl+P（走 CDP printToPDF，同源不同入口）② 纸张是 Letter（@page 只给 margin 12mm，
 │  没给 size），A4 下的分页位置没验 ③ 只验"规则表为空"这一态，填 10 条规则后的翻页点没测
 │  ④ 其余 7 页签只验页数，逐页目视只看过 basic 与 parsing ⑤ comic 余量仅约 6px，再多一行内容就会换页
+
+【第146项】打印纸张改成 A4（原为浏览器默认 Letter）+ 纸上三处观感缺口
+├─ 缺口：@page 只给了 margin: 12mm、没给 size → Chromium/Edge 默认 Letter（215.9×279.4mm），
+│  国内打印纸基本是 A4（210×297mm），两种纸可用高差 67px（Letter≈965px、A4≈1032px），分页位置不同
+├─ 改法：@page { size: A4; margin: 12mm }；要 Letter 就把这行换成 size: letter
+├─ A4 实测：/MediaBox 读到 595.0×841.9 pt = 209.9×297.0 mm（改前是 215.9×279.4）
+│  · Config 8 页签全 1 页（parsing 183902 B），断言 16/16 PASS
+│  · 「字段抽取」四皮肤全 1 页：comic 172143 / paper 181171 / ember 184116 / cyan 183902
+│  · 填 10 条规则 → 2 页（239261 B），内容驱动跨页，不是缺陷（空表 31px、10 行撑到跨页）
+│  · 首页 2 页（164376 B）、ErrorStats 2 页（136329 B），与 Letter 下一致
+├─ 第 145 项为塞进 Letter 把 comic 余量压到 6px；A4 下同一份内容余量 69px（963 vs 1032），
+│  那几处收边距的改动保留（省的是纸上真实空白，不是纯为塞页）
+├─ 纸上另外三处缺口（都是"屏幕正常、纸上难看"）
+│  ① .card-header 不在换色清单（清单是 h1/h2/h3/p/span/li/label/td/th/a，而卡片头是 div）→
+│     纸上沿用皮肤浅灰蓝，实测「重试策略」那行几乎看不见 → 改成浅灰底 + #111 + 下框线
+│  ② .form-text 用 bootstrap 的 #6c757d，纸上偏淡 → 加深到 #333
+│  ③ 规则表最后一列「删」按钮印在纸上（点不了、白占 6% 宽）→ 表头与单元格一起隐藏，
+│     宽度还给 CSS 选择器列（10 条规则 PDF 从 259422 B 降到 239261 B）
+├─ 回归网 5 → 8 条（print-css.test.mjs，node --test 会跑）：新增 @page size 必须 A4
+│  （删掉 size 会退回 Letter，这条立刻变红）、.card-header 纸上必须深色、#parsing 首尾列 display:none
+├─ 未验证：① 仍没真手按 Ctrl+P（CDP printToPDF，同源不同入口）② A4 只验 PDF 尺寸、没走真打印机
+│  （纸盒/驱动"适应页面"缩放会改变最终效果）③ 用 Letter 纸的人会被缩放约 6%，方向有意但没验观感
+│  ④ 10 条规则时第 2 页分到几行只看了页数与字节，没逐页目视 ⑤ basic/domains/performance/seeds
+│  在 A4 下的纸上观感仍没逐张看（antibot/proxy/storage 已看截图）

@@ -92,3 +92,25 @@ test('打印时隐藏交互元素（按钮条、导航、皮肤切换）', () =>
         assert.ok(hidden.has(sel), `${sel} 在打印时应隐藏`);
     }
 });
+
+test('打印纸张固定为 A4', () => {
+    // 第 146 项：@page 只给 margin 时，Chromium/Edge 按自己的默认纸排（Letter，215.9×279.4mm），
+    // 而国内打印纸上基本都是 A4（210×297mm）。两种纸的可用高度差 67px，分页位置就不一样。
+    const size = lastDeclared(printBlock(css), '@page', 'size');
+    assert.equal(String(size).toUpperCase(), 'A4',
+        '@page 必须写明 size: A4 —— 不写就是浏览器默认纸（Letter），拿 A4 打出来会和看到的排版不一致');
+});
+
+test('打印时卡片头与表头一样换成浅底黑字', () => {
+    // 第 146 项：.card-header 是 div、不在原来那串「h1/h2/h3/p/span/…」换色清单里，
+    // 纸上沿用皮肤的浅灰蓝，实测「重试策略」那行几乎看不见。
+    const color = lastDeclared(printBlock(css), '.card-header', 'color');
+    assert.ok(color && /#111|#000|black|rgb\(17,\s*17,\s*17\)/i.test(color),
+        `.card-header 在纸上必须是深色字（当前 ${color}）`);
+});
+
+test('打印时规则表的「删」列不出现（纸上点不了，还占宽度）', () => {
+    const b = printBlock(css);
+    assert.equal(lastDeclared(b, '#parsing table td:last-child', 'display'), 'none !important');
+    assert.equal(lastDeclared(b, '#parsing table th:last-child', 'display'), 'none !important');
+});
