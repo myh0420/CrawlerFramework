@@ -29,6 +29,7 @@
 | `shell-dpi-identity.ps1` | 壳的内核版本、进程 DPI 感知、窗口 DPI 上下文（是不是 PerMonitorV2）、本机 DPI | 同上，`.\shell-dpi-identity.ps1 -CdpPort 9222` |
 | `minimized-cadence.ps1` | 窗口最小化（收进托盘）后的重连节拍：页面是否被判 hidden、档位是否照走、"5 秒再试"有没有被降频 | `.\minimized-cadence.ps1 -BackendPid <pid> -BackendExe <exe> -BackendWorkDir <dir> -ObserveSeconds 420` |
 | `config-print-pages.ps1` | Config 页 8 个页签各出一份真 PDF，断言每个都只占 1 页（"纸上多一张白纸"这类问题只有真 PDF 才现形） | `.\config-print-pages.ps1 -Port 9355 -OutDir D:\Work\_run145\repo-run` |
+| `arena.py` | 本机靶场：造"真实抓取数据态"的样本站点（161 个大小混排的正常页 + 404/500/429/坏 gzip/两阶段超时/空壳页） | `py -3 arena.py 5198`，再把种子指过去 |
 
 `reconnect-cadence.ps1` 的观测点选在链接徽标 `#linkState` 的 `data-state` 上，**不要改成数 WebSocket**：
 SignalR 每次重连先走 HTTP `negotiate`，`negotiate` 失败就根本不会建 WebSocket，数出来永远是 1 条。
@@ -54,6 +55,14 @@ PerMonitorV2 的壳误判成不是 V2 —— 144 项第一次就是这么错的�
 - `-Mode silent`：挂起进程（`NtSuspendProcess`，socket 不断、只是不响应），等价于拔网线 / 路由黑洞，
   只能等 SignalR 的 server timeout（默认 30 秒）—— **这才是真实网络故障的延迟**；
 - `-Mode exhaust`：断开后一直不重启，等自动重连档位 `[0,2,5,10,15,30]` 全耗尽 → `onclose` → 5 秒后再连。
+
+`arena.py` 是第 147 项为了"把真数据造出来"写的：前 146 项的四套皮肤截图全在空数据态下拍的，
+空态没有数字要对齐，什么都看得过去。它起一个本地站点（默认 5198），40 个一级页各带 3 个子页
+（深度 2 共 161 页），页面大小从 300 B 到 38 KB 混着来；另挂 404 / 500 / 429 / 声称 gzip 实为明文 /
+拖 9 秒不发头 / 发半截正文后卡住 / 空壳页。把种子指到这些端点、`timeoutSeconds` 压到 3、关掉反爬检测，
+错误统计页才会出现密集数字与多类失败。访问日志默认写 `%TEMP%\crawler-arena-access.log`，
+可用环境变量 `CRAWLER_ARENA_LOG` 指定。要验"连接被拒"与"DNS 失败"，再往种子里补一条**未监听端口**
+和一条 **`.invalid` 域名** —— 这两类不在靶场里。
 
 ## 注意
 

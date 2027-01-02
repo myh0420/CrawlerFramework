@@ -1060,6 +1060,19 @@ a:hover {
     color: var(--text-2) !important;
 }
 
+/* 第 147 项：最近错误表多了一列「来源」（历史 / 本轮）。两个口径从此混在一张表里，
+   来源标必须能一眼分清但不能抢戏 —— 用边框 + 次要文字色，不用彩色底。 */
+.badge-soft {
+    display: inline-block;
+    padding: 1px 7px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    color: var(--text-2);
+    font-size: 0.78em;
+    line-height: 1.55;
+    white-space: nowrap;
+}
+
 .alert {
     padding: 12px 15px;
     border: 1px solid var(--border);

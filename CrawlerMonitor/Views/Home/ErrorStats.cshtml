@@ -34,6 +34,14 @@
     .error-type-other { background-color: var(--et-other); }
     .error-type-unknown { background-color: var(--et-other); }
     .error-type-other, .error-type-unknown { color: var(--et-other-ink); }
+    /* 第 147 项：后端把失败拆细之后（DnsError / ConnectError / TlsError / TimeoutHeader /
+       TimeoutBody / RateLimited），标签的 class 变成 error-type-dnserror 这种，上面那组
+       "一个类型一条规则" 就全落空了 —— 标签退化成「透明底 + --et-ink 深色字」，
+       暗色皮肤下基本看不见（真实抓取里的「超时·读正文」就是这样隐身）。
+       细分类型统一并回大类配色，和环形图 ERROR_TYPE_EXTRA_VARS 的映射保持一致。 */
+    .error-type-dnserror, .error-type-connecterror, .error-type-tlserror { background-color: var(--et-network); }
+    .error-type-timeoutheader, .error-type-timeoutbody { background-color: var(--et-timeout); }
+    .error-type-ratelimited { background-color: var(--et-antibot); }
     .status-code { display: inline-block; padding: 1px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
     .status-code-4xx { background-color: var(--warn-soft); color: var(--warn); }
     .status-code-5xx { background-color: var(--danger-soft); color: var(--danger); }
@@ -111,7 +119,7 @@
 
         <!-- 错误统计概览 -->
         <div class="card">
-            <h2>错误概览</h2>
+            <h2>错误概览 <span style="font-size:0.8em;font-weight:normal;color:var(--text-3);">（只算落库历史；本轮真的抓失败在下面死信账本）</span></h2>
             <div class="stats-grid">
                 <div class="stat-item">
                     <div class="stat-value" id="totalErrors">0</div>
@@ -158,7 +166,7 @@
 
         <!-- 错误类型分布 -->
         <div class="card">
-            <h2>错误类型分布</h2>
+            <h2>错误类型分布 <span id="ringSourceHint" style="font-size:0.8em;font-weight:normal;color:var(--text-3);">（落库历史 + 本轮死信）</span></h2>
             <!--
               第 118 项：裸 canvas 放在"宽度自适应、高度不限"的容器里，responsive 会把画布改成
               "容器宽 × 容器宽"，尺寸反复变化时先清画布再等下一帧重画 → 图区一片空白（实测不透明像素 0）。
@@ -174,6 +182,9 @@
                     <div class="ring-center">
                         <b id="ringTotal">0</b>
                         <span>错误总计</span>
+                        <!-- 第 147 项：环里 0 的时候这块 340px 面板就是一片空白，看不出是"真没失败"
+                             还是"图没画出来"。空态必须自己说明理由，尤其重投队列里还有东西的时候。 -->
+                        <div id="ringEmptyHint" style="display:none;font-size:0.72em;line-height:1.5;color:var(--text-3);margin-top:6px;max-width:210px;text-align:center;"></div>
                     </div>
                 </div>
                 <!-- 图例同理：曾放在 canvas 里的 legend，颜色是创建时急取的 --chart-legend，
@@ -235,11 +246,12 @@
                             <th>状态码</th>
                             <th>错误信息</th>
                             <th>重试次数</th>
+                            <th>来源</th>
                             <th>时间</th>
                         </tr>
                     </thead>
                     <tbody id="recentErrorsList">
-                        <tr id="recentErrorsEmpty"><td colspan="6" class="empty-cell">暂无错误记录 — 这一栏只在真的抓失败时才有内容</td></tr>
+                        <tr id="recentErrorsEmpty"><td colspan="7" class="empty-cell">暂无错误记录 — 落库历史与本轮死信都为空</td></tr>
                     </tbody>
                 </table>
             </div>
@@ -401,10 +413,10 @@
                 updateRuntimeLedger(errorStats);
 
                 // 更新错误分布图表
-                updateErrorDistribution(errorDist);
+                updateErrorDistribution(errorDist, errorStats);
 
                 // 更新最近错误列表
-                updateRecentErrors(recentErrors);
+                updateRecentErrors(recentErrors, errorStats);
 
                 console.log('Error statistics updated successfully');
             } catch (error) {
@@ -533,9 +545,21 @@
         };
         const ERROR_TYPE_FALLBACK_VARS = ['--et-network', '--et-parse', '--et-antibot', '--et-timeout', '--et-storage', '--et-config', '--et-concurrency', '--et-http', '--et-other'];
 
+        // 第 147 项补的键：死信账本用的是更细的枚举名（DnsError / ConnectError / TLS / 两个超时阶段），
+        // 不补这组，环形图里它们会落到 fallback 按数组下标取色 —— 换个顺序就串色。
+        const ERROR_TYPE_EXTRA_VARS = {
+            'dnserror': '--et-network',
+            'connecterror': '--et-network',
+            'tlserror': '--et-network',
+            'ratelimited': '--et-antibot',
+            'timeoutheader': '--et-timeout',
+            'timeoutbody': '--et-timeout'
+        };
+
         function errorTypeColors(rawTypes) {
             return rawTypes.map(function (t, i) {
-                const name = ERROR_TYPE_VARS[String(t).toLowerCase()] || ERROR_TYPE_FALLBACK_VARS[i % ERROR_TYPE_FALLBACK_VARS.length];
+                const key = String(t).toLowerCase();
+                const name = ERROR_TYPE_VARS[key] || ERROR_TYPE_EXTRA_VARS[key] || ERROR_TYPE_FALLBACK_VARS[i % ERROR_TYPE_FALLBACK_VARS.length];
                 return cssVar(name, '#64748b');
             });
         }
@@ -577,13 +601,67 @@
 
         window.addEventListener('cf:skinchange', applyErrorChartTheme);
 
-        function updateErrorDistribution(distribution) {
-            const items = pick(distribution, 'distribution', 'Distribution');
-            if (!items) return;
+        // 第 147 项：真实抓取里 HTTP/传输失败从不落库，分布接口只返回落库历史 ——
+        // 不合并运行期账本，环形图在真跑起来时永远是空的（而下面死信账本明明写着 7）。
+        // 两个口径不能相加当成一个数，所以合并后仍带 source，图例上标「·本轮」。
+        function runtimeToDistribution(runtime) {
+            if (!runtime) return [];
+            const out = [];
+            const push = function (key, type, label) {
+                const n = Number(pick(runtime, key, key)) || 0;
+                if (n > 0) out.push({ errorType: type, count: n, sourceLabel: '本轮' });
+            };
+            push('network', 'Network');
+            push('dns', 'DnsError');
+            push('connect', 'ConnectError');
+            push('tls', 'TlsError');
+            push('antiBot', 'AntiBot');
+            push('rateLimited', 'RateLimited');
+            push('http', 'Http');
+            push('parse', 'Parse');
+            push('storage', 'Storage');
+            push('unknown', 'Unknown');
 
-            const rawTypes = items.map(item => String(pick(item, 'errorType', 'ErrorType') || ''));
-            const labels = items.map(item => errorTypeLabelOf(item && (item.errorType || item.ErrorType)));
-            const data = items.map(item => pick(item, 'count', 'Count'));
+            // 超时分两阶段；只有分不出阶段的旧记录才落回 Timeout 桶，避免同一份失败被数两遍
+            const th = Number(pick(runtime, 'timeoutHeader', 'TimeoutHeader')) || 0;
+            const tb = Number(pick(runtime, 'timeoutBody', 'TimeoutBody')) || 0;
+            const tt = Number(pick(runtime, 'timeout', 'Timeout')) || 0;
+            if (th > 0) out.push({ errorType: 'TimeoutHeader', count: th, sourceLabel: '本轮' });
+            if (tb > 0) out.push({ errorType: 'TimeoutBody', count: tb, sourceLabel: '本轮' });
+            if (tt - th - tb > 0) out.push({ errorType: 'Timeout', count: tt - th - tb, sourceLabel: '本轮' });
+            return out;
+        }
+
+        function updateErrorDistribution(distribution, statsOrRuntime) {
+            // 调用方既可以传整份 /errors/statistics（runtime 在 .runtime 上），也可以直接传 runtime；
+            // 只传整份时若不解这一层，pick(runtime,'network') 永远 undefined —— 合并出来是空的。
+            const runtime = (statsOrRuntime && (statsOrRuntime.runtime || statsOrRuntime.Runtime)) || statsOrRuntime;
+            const items = pick(distribution, 'distribution', 'Distribution') || [];
+            const runtimeItems = runtimeToDistribution(runtime);
+
+            // 合并同一类型：图例里一条类型只有一行，后缀说明其中多少来自本轮
+            const merged = new Map();
+            items.forEach(function (item) {
+                const type = String(pick(item, 'errorType', 'ErrorType') || '');
+                if (!type) return;
+                const cur = merged.get(type) || { errorType: type, history: 0, runtime: 0 };
+                cur.history += Number(pick(item, 'count', 'Count')) || 0;
+                merged.set(type, cur);
+            });
+            runtimeItems.forEach(function (item) {
+                const cur = merged.get(item.errorType) || { errorType: item.errorType, history: 0, runtime: 0 };
+                cur.runtime += item.count;
+                merged.set(item.errorType, cur);
+            });
+
+            const all = Array.from(merged.values());
+            const rawTypes = all.map(function (x) { return x.errorType; });
+            const labels = all.map(function (x) {
+                const base = errorTypeLabelOf(x.errorType);
+                // 全来自历史的类型不挂后缀：历史口径原本就只看落库
+                return x.runtime > 0 ? base + '·本轮' : base;
+            });
+            const data = all.map(function (x) { return x.history + x.runtime; });
             const colors = errorTypeColors(rawTypes);
 
             errorDistributionChart.$rawTypes = rawTypes;
@@ -592,9 +670,31 @@
             errorDistributionChart.data.datasets[0].backgroundColor = colors;
 
             // 环心总数写在覆盖层上（原来是 canvas 插件画的）
+            const totalCount = data.reduce((a, b) => a + (Number(b) || 0), 0);
             const ringTotal = document.getElementById('ringTotal');
             if (ringTotal) {
-                ringTotal.textContent = data.reduce((a, b) => a + (Number(b) || 0), 0);
+                ringTotal.textContent = totalCount;
+            }
+
+            // 0 的时候说清为什么是 0：重投队列还没跑完时，"0 条失败"和"还有 N 条在等"要一起出现
+            const emptyHint = document.getElementById('ringEmptyHint');
+            if (emptyHint) {
+                if (totalCount === 0) {
+                    const dl = Number(pick(runtime || {}, 'deferredLive', 'DeferredLive')) || 0;
+                    emptyHint.textContent = dl > 0
+                        ? ('本轮 0 条终局失败，另有 ' + dl + ' 条在重投队列里等结果')
+                        : '本轮与落库历史都没有失败';
+                    emptyHint.style.display = 'block';
+                } else {
+                    emptyHint.style.display = 'none';
+                }
+            }
+            // 标题旁的小字把两个口径的分量写出来，别让人以为是一个数
+            const hint = document.getElementById('ringSourceHint');
+            if (hint) {
+                const h = all.reduce(function (a, x) { return a + x.history; }, 0);
+                const r = all.reduce(function (a, x) { return a + x.runtime; }, 0);
+                hint.textContent = '（落库历史 ' + h + ' · 本轮死信 ' + r + '）';
             }
             // 图例是 HTML：搬出 canvas 后颜色归 CSS 管，9 类自动折行，也不怕宽度变化
             renderErrorLegend(labels, colors);
@@ -602,9 +702,43 @@
         }
 
         // 更新最近错误列表
-        function updateRecentErrors(recentErrors) {
-            const rows = pick(recentErrors, 'errors', 'Errors');
-            if (!rows) return;
+        // 第 147 项：这张表原来只读落库历史，而 HTTP/传输失败与"熔断跳过"从不落库 ——
+        // 真跑起来时表里写着"暂无错误记录"，同一屏下面死信账本却有 7 条。两个来源都读，行上标出处。
+        function safeTimeText(value) {
+            if (!value) return '—';
+            const d = new Date(value);
+            return isNaN(d.getTime()) ? '—' : d.toLocaleString();
+        }
+
+        function updateRecentErrors(recentErrors, statsOrRuntime) {
+            // 同 updateErrorDistribution：传整份 statistics 时先取出 runtime 那一段
+            const runtime = (statsOrRuntime && (statsOrRuntime.runtime || statsOrRuntime.Runtime)) || statsOrRuntime;
+            const historyRows = (pick(recentErrors, 'errors', 'Errors') || []).map(function (r) {
+                return {
+                    url: pick(r, 'url', 'Url'),
+                    errorType: pick(r, 'errorType', 'ErrorType') || 'Unknown',
+                    statusCode: pick(r, 'statusCode', 'StatusCode'),
+                    errorMessage: pick(r, 'errorMessage', 'ErrorMessage'),
+                    retryCount: pick(r, 'retryCount', 'RetryCount'),
+                    timestamp: pick(r, 'timestamp', 'Timestamp'),
+                    source: 'history'
+                };
+            });
+
+            const runtimeRows = ((runtime && (runtime.recent || runtime.Recent)) || []).map(function (r) {
+                return {
+                    url: pick(r, 'url', 'Url'),
+                    errorType: pick(r, 'errorType', 'ErrorType') || 'Unknown',
+                    statusCode: pick(r, 'statusCode', 'StatusCode'),
+                    errorMessage: pick(r, 'message', 'Message'),
+                    retryCount: pick(r, 'attempts', 'Attempts'),
+                    timestamp: pick(r, 'atUtc', 'AtUtc'),
+                    source: 'runtime'
+                };
+            });
+
+            // 本轮的放前面：正在排障的人先看刚刚发生的
+            const rows = runtimeRows.concat(historyRows);
 
             const errorList = document.getElementById('recentErrorsList');
             errorList.innerHTML = ''; // 清空现有内容
@@ -613,9 +747,9 @@
             if (!rows.length) {
                 const tr = document.createElement('tr');
                 const td = document.createElement('td');
-                td.colSpan = 6;
+                td.colSpan = 7;
                 td.className = 'empty-cell';
-                td.textContent = '暂无错误记录 — 这一栏只在真的抓失败时才有内容';
+                td.textContent = '暂无错误记录 — 落库历史与本轮死信都为空';
                 tr.appendChild(td);
                 errorList.appendChild(tr);
                 return;
@@ -664,13 +798,20 @@
 
                 // 重试计数列
                 const retryCountCell = document.createElement('td');
-                retryCountCell.textContent = pick(error, 'retryCount', 'RetryCount') || 0;
+                retryCountCell.textContent = pick(error, 'retryCount', 'RetryCount') || '—';
+
+                // 来源列：落库历史 / 本轮死信。两个口径混在一张表里，不标出处就又是一个假数据
+                const sourceCell = document.createElement('td');
+                const sourceSpan = document.createElement('span');
+                sourceSpan.className = 'badge-soft';
+                sourceSpan.textContent = error.source === 'runtime' ? '本轮' : '历史';
+                sourceCell.appendChild(sourceSpan);
 
                 // 时间戳列
                 const timestampCell = document.createElement('td');
                 const timestampSpan = document.createElement('span');
                 timestampSpan.className = 'timestamp';
-                timestampSpan.textContent = new Date(pick(error, 'timestamp', 'Timestamp')).toLocaleString();
+                timestampSpan.textContent = safeTimeText(pick(error, 'timestamp', 'Timestamp'));
                 timestampCell.appendChild(timestampSpan);
 
                 // 添加到行
@@ -679,6 +820,7 @@
                 row.appendChild(statusCodeCell);
                 row.appendChild(errorMessageCell);
                 row.appendChild(retryCountCell);
+                row.appendChild(sourceCell);
                 row.appendChild(timestampCell);
 
                 // 添加到表格
