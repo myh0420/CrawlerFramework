@@ -144,8 +144,7 @@ public sealed class RunFailureLedgerTests
 
     [Fact]
     public void Reset_ClearsDeferredToo()
-    {
-        var ledger = new RunFailureLedger();
+    {        var ledger = new RunFailureLedger();
         ledger.RecordDeferred("http://a.test/wait", 429, "AntiBot", null);
 
         ledger.Reset();
@@ -153,6 +152,79 @@ public sealed class RunFailureLedgerTests
         Assert.Equal(0, ledger.DeferredTotal);
         Assert.Empty(ledger.GetDeferredCounts());
         Assert.Empty(ledger.GetDeferredRecent());
+    }
+
+    /// <summary>
+    /// 第 148 项：终局那一跳是被熔断拦下的，死信类型仍按上一次真实失败记.
+    /// </summary>
+    /// <remarks>
+    /// 真实链路：一个域名解析不了的 URL → 重投（deferred 记 DnsError）→ 期间的失败把域名熔断打开 →
+    /// 最后一次在预检就被拦下、一次请求都没发。若按最后一次记，账本上只会写"熔断跳过"，
+    /// 而它当初是 DNS 问题还是连接问题、还是超时，全丢了。实测就是这么丢的。
+    /// </remarks>
+    [Fact]
+    public void Record_CircuitOpenAsFinal_KeepsTheRealFailureType()
+    {
+        var ledger = new RunFailureLedger();
+        const string url = "http://dns-fail.invalid/x";
+
+        ledger.RecordDeferred(url, 500, "DnsError", "No such host is known.");
+        ledger.Record(url, 0, "CircuitOpen", "域名熔断中，未发起请求");
+
+        var counts = ledger.GetCounts();
+        Assert.Equal(1, counts["DnsError"]);
+        Assert.False(counts.ContainsKey("CircuitOpen"), "熔断跳过不该顶掉真实的失败原因");
+        Assert.Equal(1, ledger.CircuitOpenFinalTotal);
+
+        // 原始失败文案要带出来，别只剩一句"最后一次被熔断拦下"
+        var sample = ledger.GetRecent(1)[0];
+        Assert.Contains("No such host is known", sample.Message, StringComparison.Ordinal);
+
+        // 下载器异常路径把状态码兜底填 500，但 DNS 失败根本没有响应可得，不许搬过来
+        Assert.Equal(0, sample.StatusCode);
+    }
+
+    /// <summary>
+    /// 有真实响应的类型（反爬 403）才把状态码搬过来 —— 那不是编的，是站点真返的.
+    /// </summary>
+    [Fact]
+    public void Record_CircuitOpenAsFinal_KeepsHttpStatusWhenThereWasOne()
+    {
+        var ledger = new RunFailureLedger();
+        const string url = "http://a.test/blocked";
+
+        // 403 是站点真返的，搬过来不算编；0 的状态码（DNS 失败那种兜底 500）不能搬
+        ledger.RecordDeferred(url, 403, "AntiBot", "返回疑似反爬页面");
+        ledger.Record(url, 500, "CircuitOpen", "域名熔断中，未发起请求");
+
+        var sample = ledger.GetRecent(1)[0];
+        Assert.Equal("AntiBot", sample.ErrorType);
+        Assert.Equal(403, sample.StatusCode);
+    }
+
+    /// <summary>
+    /// 没有上一次真实样本时（第一次就被拦），照实记成熔断跳过 —— 那是一句真话，只是信息少.
+    /// </summary>
+    [Fact]
+    public void Record_CircuitOpenWithoutPrior_StaysCircuitOpen()
+    {
+        var ledger = new RunFailureLedger();
+
+        ledger.Record("http://a.test/blocked", 0, "CircuitOpen", "域名熔断中，未发起请求");
+
+        Assert.Equal(1, ledger.GetCounts()["CircuitOpen"]);
+        Assert.Equal(1, ledger.CircuitOpenFinalTotal);
+    }
+
+    [Fact]
+    public void Reset_ClearsCircuitOpenFinalToo()
+    {
+        var ledger = new RunFailureLedger();
+        ledger.Record("http://a.test/blocked", 0, "CircuitOpen", "域名熔断中，未发起请求");
+
+        ledger.Reset();
+
+        Assert.Equal(0, ledger.CircuitOpenFinalTotal);
     }
 
     [Fact]

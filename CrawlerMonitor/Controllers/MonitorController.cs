@@ -1437,6 +1437,14 @@ public class MonitorController : ControllerBase
                     Total = runtimeCounts.Values.Sum(),
                     ShellOnly = GetCount(runtimeCounts, "ContentInsufficient"),
                     Network = GetCount(runtimeCounts, "Network"),
+
+                    // 第 148 项：熔断跳过从 Network 里拆出来。它一次请求都没发出去，
+                    // 算进网络错误等于让排障者去查一个根本没参与的东西。
+                    CircuitOpen = GetCount(runtimeCounts, "CircuitOpen"),
+
+                    // 而"最后被熔断拦下"的条数单独报：这些 URL 的失败原因按上一次真实请求记，
+                    // 不报这个数就没人知道"为什么这条 DNS 失败会在第 4 次才落死信"
+                    CircuitOpenFinal = this.failureLedger.CircuitOpenFinalTotal,
                     Dns = GetCount(runtimeCounts, "DnsError"),
                     Connect = GetCount(runtimeCounts, "ConnectError"),
                     Tls = GetCount(runtimeCounts, "TlsError"),
@@ -1470,6 +1478,8 @@ public class MonitorController : ControllerBase
                     RateLimitedWaitingCount = rateLimitWaits?.Count ?? 0,
 
                     Note = "本进程本轮进了死信的终局失败（不落库，故不在上面的历史计数里）；"
+                        + "circuitOpen 是本地熔断已开、请求一次都没发出去的那部分（不是网络故障，站点没被访问）；"
+                        + "circuitOpenFinal 是终局那一跳被熔断拦下的条数，这些 URL 的失败类型仍按上一次真实请求记；"
                         + "deferred 是已重投、尚未终局的那部分，它们既不算成功也不算失败；"
                         + $"deferredLive/deferredStale 按 TTL（{this.failureLedger.DeferredTtl.TotalSeconds:0}s）切分，"
                         + "rateLimitedWaiting 是还在冷却中的域名与剩余秒数",
@@ -1481,6 +1491,11 @@ public class MonitorController : ControllerBase
                 TotalErrors = summary?.TotalErrors ?? 0,
                 ShellOnlyPages = GetCount(byType, "ContentInsufficient"),
                 NetworkErrors = GetCount(byType, "Network"),
+
+                // 第 148 项：熔断跳过单列。落库侧基本恒为 0（终局失败从不落库），
+                // 键留在这里是为了让"历史 + 本轮"合并口径在任何一侧都认得这个类型，
+                // 不至于因为少一个键就把它算成 Unknown。
+                CircuitOpenErrors = GetCount(byType, "CircuitOpen"),
 
                 // 三种"根本没连上"从 Network 里拆出来：处置分别是查域名、查端口/服务、查证书，
                 // NetworkErrors 仍是合计口径（历史数据只有这个笼统类型），细分键用来回答"该改哪里"

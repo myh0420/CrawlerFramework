@@ -31,6 +31,9 @@
     .error-type-config { background-color: var(--et-config); }
     .error-type-concurrency { background-color: var(--et-concurrency); }
     .error-type-http { background-color: var(--et-http); }
+    /* 熔断跳过：本地熔断已开，这个 URL 一次都没发出去。它和 Network 必须两种颜色 ——
+       同色就还会被读成"网络问题"，那正是第 148 项要修的那件事。 */
+    .error-type-circuitopen { background-color: var(--et-circuited); }
     .error-type-other { background-color: var(--et-other); }
     .error-type-unknown { background-color: var(--et-other); }
     .error-type-other, .error-type-unknown { color: var(--et-other-ink); }
@@ -219,6 +222,10 @@
                     <div class="stat-label">其它网络错误</div>
                 </div>
                 <div class="stat-item">
+                    <div class="stat-value" id="rtCircuitOpen">0</div>
+                    <div class="stat-label">熔断跳过（没发请求）</div>
+                </div>
+                <div class="stat-item">
                     <div class="stat-value" id="rtTimeoutHeader">0</div>
                     <div class="stat-label">超时·等响应头</div>
                 </div>
@@ -363,6 +370,7 @@
                 ['rtConnect', 'connect', 'Connect'],
                 ['rtTls', 'tls', 'Tls'],
                 ['rtNetwork', 'network', 'Network'],
+                ['rtCircuitOpen', 'circuitOpen', 'CircuitOpen'],
                 ['rtTimeoutHeader', 'timeoutHeader', 'TimeoutHeader'],
                 ['rtTimeoutBody', 'timeoutBody', 'TimeoutBody'],
                 ['rtDeferredLive', 'deferredLive', 'DeferredLive']
@@ -371,7 +379,15 @@
                 document.getElementById(item[0]).textContent = pick(runtime, item[1], item[2]) ?? 0;
             });
 
-            const deferred = pick(runtime, 'deferredTotal', 'DeferredTotal') ?? 0;            note.textContent = '仍在重投的累计 ' + deferred + ' 条（其中未过期的算"当前在重投"，过期的只留在累计里）。';
+            const deferred = pick(runtime, 'deferredTotal', 'DeferredTotal') ?? 0;
+            // 第 148 项：一条 URL 反复失败会把域名熔断打开，最后一次尝试在预检就被拦下。
+            // 那时死信的类型仍按上一次真实请求记（DNS/连接/超时），这里说明"它是怎么终结的"，
+            // 否则读者会奇怪"为什么这条 DNS 失败要到第 4 次才落死信"。
+            const coFinal = pick(runtime, 'circuitOpenFinal', 'CircuitOpenFinal') ?? 0;
+            note.textContent = '仍在重投的累计 ' + deferred + ' 条（其中未过期的算"当前在重投"，过期的只留在累计里）。'
+                + (Number(coFinal) > 0
+                    ? ' 另有 ' + coFinal + ' 条的最后一跳被熔断拦下了（这些的真实原因按上一次请求记，所以没算进"熔断跳过"）。'
+                    : '');
         }
 
         // 刷新数据
@@ -486,6 +502,7 @@
         // 返回英文原名是为了让 CSS 类名（.error-type-network）继续匹配
         const errorTypeLabels = {
             'Network': '网络',
+            'CircuitOpen': '熔断跳过',
             'DnsError': '域名解析失败',
             'ConnectError': '连接被拒/重置',
             'TlsError': 'TLS/证书失败',
@@ -499,6 +516,9 @@
             'Config': '配置',
             'Concurrency': '并发',
             'Http': 'HTTP',
+            // 第 148 项真实数据态才发现：这个类型一直没中文标签，图例上直接写英文枚举名，
+            // 而同一屏的概览里它叫「空壳页（无正文）」—— 同一件事两个名字
+            'ContentInsufficient': '空壳页（无正文）',
             'Other': '其它',
             'Unknown': '未知'
         };
@@ -533,6 +553,10 @@
         // 换皮肤时标签和环形图不会各说各话。
         const ERROR_TYPE_VARS = {
             'network': '--et-network',
+            'circuitopen': '--et-circuited',
+            // 空壳页是"HTTP 成功但没正文"，属内容/解析侧问题，用解析绿；
+            // 不标这一条它会按下标取色（谁排第一谁拿网络青），换个顺序就串色
+            'contentinsufficient': '--et-parse',
             'parse': '--et-parse',
             'antibot': '--et-antibot',
             'timeout': '--et-timeout',
@@ -544,7 +568,6 @@
             'unknown': '--et-other'
         };
         const ERROR_TYPE_FALLBACK_VARS = ['--et-network', '--et-parse', '--et-antibot', '--et-timeout', '--et-storage', '--et-config', '--et-concurrency', '--et-http', '--et-other'];
-
         // 第 147 项补的键：死信账本用的是更细的枚举名（DnsError / ConnectError / TLS / 两个超时阶段），
         // 不补这组，环形图里它们会落到 fallback 按数组下标取色 —— 换个顺序就串色。
         const ERROR_TYPE_EXTRA_VARS = {
@@ -612,6 +635,9 @@
                 if (n > 0) out.push({ errorType: type, count: n, sourceLabel: '本轮' });
             };
             push('network', 'Network');
+            // 第 148 项：熔断跳过（本地熔断已开、一次请求都没发出去）不再算进 network。
+            // 它是"我们自己掐掉的"，和后端 runtime.circuitOpen 一一对应。
+            push('circuitOpen', 'CircuitOpen');
             push('dns', 'DnsError');
             push('connect', 'ConnectError');
             push('tls', 'TlsError');

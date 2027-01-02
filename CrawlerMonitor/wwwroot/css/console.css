@@ -60,8 +60,10 @@
     --chart-fill-1: rgba(34, 211, 238, .16);
     --chart-fill-2: rgba(244, 114, 182, .13);
 
-    /* 错误类型 9 色：CSS 标签和 Chart.js 环形图读同一组变量，
-       换皮肤时两边必然一致，不会出现"标签是青色、图例是红色"的错位 */
+    /* 错误类型 10 色：CSS 标签和 Chart.js 环形图读同一组变量，
+       换皮肤时两边必然一致，不会出现"标签是青色、图例是红色"的错位。
+       --et-circuited 是第 148 项加的"熔断跳过"（本地熔断已开、请求没发出去）：
+       它原来挤在 --et-network 里，于是"自己掐掉的请求"看起来像网络故障。 */
     --et-network: #22d3ee;
     --et-parse: #34d399;
     --et-antibot: #fb7185;
@@ -70,6 +72,7 @@
     --et-config: #4ade80;
     --et-concurrency: #fb923c;
     --et-http: #f472b6;
+    --et-circuited: #60a5fa;
     --et-other: #5a6779;
     --et-ink: #04161d;
     --et-other-ink: #f1f5f9;
@@ -1307,6 +1310,7 @@ html[data-skin="ember"] { background: #120d09; }
     --et-config: #8bc34a;
     --et-concurrency: #ff8a3d;
     --et-http: #ec69b0;
+    --et-circuited: #4d9bf5;
     --et-other: #8d8474;
     --et-ink: #14110c;
     --et-other-ink: #14110c;
@@ -1699,6 +1703,7 @@ html[data-skin="ember"] { background: #120d09; }
     --et-config: #6d7a0f;
     --et-concurrency: #a04d19;
     --et-http: #a52a70;
+    --et-circuited: #1f4f8f;
     --et-other: #55656f;
     --et-ink: #ffffff;
     --et-other-ink: #ffffff;
@@ -1977,6 +1982,7 @@ html[data-skin="ember"] { background: #120d09; }
     --et-config: #4ade80;
     --et-concurrency: #fb923c;
     --et-http: #f472b6;
+    --et-circuited: #38bdf8;
     --et-other: #9d8d78;
     --et-ink: #1a1206;
     --et-other-ink: #1a1206;

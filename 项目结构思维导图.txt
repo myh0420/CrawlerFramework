@@ -2399,3 +2399,48 @@ CrawlerMonitor
 │  真相不是网络故障而是本地熔断把同域剩余 URL 一起判死 —— 要动 FailureLedger 与调度器，另立一项
 └─ 未验证：真 PDF 里的环形图深色观感（printToPDF 本机挂死）；429/DnsError 在真实链路里各只出现过一条
    （随后同域被熔断）；靶场在 loopback，与真实外网（代理/TLS/CF）不同；上千行表格的滚动/分页观感没验
+【第148项】熔断跳过单列成桶 + 终局被拦时还原真实原因（2027-01-02）
+├─ 起因：7.10.46 遗留第一条「域名熔断中，未发起请求」被记成 Network，页面上算"其它网络错误"
+├─ 为什么必须分开：这条失败里站点根本没被访问过（TCP 没建、DNS 没查、TLS 没握手）；
+│  记成网络错误等于让排障的人去查一个从未参与这件事的东西
+├─ 改动一（类型/记账/界面三层）：
+│  · CrawlErrorSummary 加 CircuitOpen 常量 + IsCircuitOpenMessage()（域名熔断中/未发起请求/circuit open/breaker）
+│    + AllTypes 加项；Classify 里这条判据放在"拿不到响应"分支最前（放后面会被 DNS/连接/超时抢走）
+│  · AdvancedDownloader 熔断预检那条 DownloadResult 的 ErrorType：Network → ErrorClassifier.CircuitOpen
+│  · MonitorController：runtime 加 circuitOpen / circuitOpenFinal，note 补两句；扁平字段加 circuitOpenErrors
+│  · ErrorStats.cshtml：标签「熔断跳过」、ERROR_TYPE_VARS 加 --et-circuited、runtimeToDistribution 推入、
+│    死信账本加一格「熔断跳过（没发请求）」
+│  · console.css 四皮肤 --et-circuited：cyan #60a5fa / comic #4d9bf5 / paper #1f4f8f / ember #38bdf8，
+│    皮肤色数注释「9 色」→「10 色」（这句以前一直少写一格）
+├─ 改动二（真机撞出的第二层）：熔断跳过会把真实原因吃掉
+│  · 现场：只放一条 dns-fail.invalid 作种子，第一次失败进 deferred 重投三次，期间同域失败把熔断打开，
+│    最后一次在预检就被拦下 → 死信类型成了 CircuitOpen，DNS 这个真实原因一个字都没留
+│  · 反推：7.10.46 那 7 条"熔断中"的死信，当初到底是 DNS 挂、连接被拒还是超时，全被最后一跳覆盖
+│  · 修法：RunFailureLedger 归一化到 CircuitOpen 时先累计 circuitOpenFinal，再从 deferred 逆序找同 URL
+│    上一次真实发起过请求的样本，找到就换回类型与文案，消息写「（最后一次被熔断拦下、未发起请求；
+│    真实失败：<原文案>）」；找不到（第一次就被拦）照实记熔断跳过 —— 真话，只是信息少
+│  · 页面 note 在 circuitOpenFinal>0 时补一句"另有 N 条的最后一跳被熔断拦下（真实原因按上一次请求记）"
+├─ 改动三：状态码不许跟着搬
+│  · 现场：死信表里一条 DnsError 旁边写着 500 —— 下载器异常路径把 StatusCode 兜底填成 500，
+│    而 DNS 失败根本没有响应可得；搬过来就成了"域名解析失败 + 状态码 500"，比不写还糟
+│  · 新增 HasRealHttpStatus()（CrawlerCore 内部静态）：只有真拿到过响应的类型才搬状态码
+│    （AntiBot/RateLimited/Http/Parse/Unknown/ContentInsufficient），其余按"没有"处理，页面显示 —
+├─ 修后实测一（单种子 dns-fail.invalid，补丁后二进制）：
+│  修前 dns=0 / circuitOpen=1 → 修后 dns=1 / circuitOpen=0 / circuitOpenFinal=1，死信行 code=0（页面 —）
+├─ 修后实测二（靶场十种子、163 页）：死信 9 = 熔断跳过 6 + 域名解析失败 1 + 网络 1 + 超时读正文 1；
+│  circuitOpenFinal=8 比 circuitOpen=6 大 2，那 2 条正是被还原回真实原因的 —— 两个数对得上
+├─ 页面断言 11/11（期望值从接口取，不硬编码）：死信合计、熔断跳过格、其它网络错误格、图例含「熔断跳过」、
+│  熔断段取 --et-circuited（cyan rgb(96,165,250)）、六行中文标签、来源列「本轮」、消息含「未发起请求」、
+│  注入 ContentInsufficient 后图例是中文「空壳页（无正文）」而非英文枚举名
+├─ 顺带结掉 7.10.46 遗留：
+│  · DnsError 真实出现 ✓（上表）
+│  · 「上千行表格」不成立 ✓ 实测渲染层不设限（注入 200 行渲染 200 行），上限在数据源
+│    MaxRecentSamples=50 + 落库历史上限；补了 70 行密集态截图（cyan/comic/paper + print）
+│  · 图例断言写死"不许出现网络·本轮"是我的坏断言 → 改成与接口 network 是否为 0 一致
+├─ 回归：单测 1268 → 1274（+6：还原真实原因/无 prior 照记/Reset 清计数/403 才搬状态码 等）；
+│  前端 35 → 43（新增 tests/frontend/errorstats-circuit-open.test.mjs，8 条）
+├─ 踩坑：CrawlerEntity 新增公开成员时本机增量编译不识别（CrawlerCore 报 CS0117、单独编 Entity 却 0 错、
+│  --no-incremental 也报），最后把判定放进 CrawlerCore 内部静态方法才通；原因没查清，属本机工具链现象
+└─ 未验证（据实）：真 4K 物理屏（本机 DPI 96、--force-device-scale-factor 静默失败）；真 PDF（printToPDF 挂死，
+   只能用 print 媒体截图）；真实外网链路（代理/TLS/CF）无靶场；circuitOpenFinal 还原依赖 deferred 队列
+   MaxDeferredSamples=20，同域失败过多时上一次真实失败可能已被挤出，那种情况会退回记熔断跳过（未构造用例）

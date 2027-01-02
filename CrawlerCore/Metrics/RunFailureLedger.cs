@@ -65,6 +65,7 @@ public sealed class RunFailureLedger
     private long total;
     private long deferredTotal;
     private long deferredDropped;
+    private long circuitOpenFinal;
     private DateTimeOffset sinceUtc = DateTimeOffset.UtcNow;
 
     /// <summary>
@@ -95,6 +96,18 @@ public sealed class RunFailureLedger
     /// 否则"最近重投中"只有 20 条，看起来就像总共只有 20 次重投。
     /// </remarks>
     public long DeferredDroppedTotal => Interlocked.Read(ref this.deferredDropped);
+
+    /// <summary>
+    /// Gets 终局那一跳其实是被熔断拦下的条数（这些 URL 的失败原因另按上一次真实请求记账）.
+    /// </summary>
+    /// <remarks>
+    /// 真实链路里这条数很关键：一个 URL 一直失败 → 重投 → 期间的失败把域名熔断打开 →
+    /// 最后一次尝试在<b>熔断预检</b>就被拦下、一次请求都没发。如果死信按这最后一次记，
+    /// 账本上只会写"熔断跳过"，而它当初是 DNS 解析不了、还是连接被拒、还是超时，全丢了。
+    /// 第 148 项实测：只放一条 DNS 失败的种子，最终死信就是"熔断跳过"。
+    /// 所以这里把"最后被拦"和"死信类型"分开算：类型仍取上一次真实失败，这条数说明"它是怎么终结的"。
+    /// </remarks>
+    public long CircuitOpenFinalTotal => Interlocked.Read(ref this.circuitOpenFinal);
 
     /// <summary>Gets 计数起点（最近一次 <see cref="Reset"/> 的时间）.</summary>
     public DateTimeOffset SinceUtc => this.sinceUtc;
@@ -139,6 +152,25 @@ public sealed class RunFailureLedger
     {
         var normalized = NormalizeType(statusCode, errorType, errorMessage);
 
+        // 熔断跳过不是"这一页为什么失败"的答案，它只是"最后一次没发出去"。
+        // 同一个 URL 之前真打过的失败还留在 deferred 里，取那条才是原因（第 148 项实测的坑：
+        // 只放一条 DNS 失败的种子，重投几次后域名熔断打开，最终死信就变成了"熔断跳过"）。
+        if (string.Equals(normalized, ErrorClassifier.CircuitOpen, StringComparison.OrdinalIgnoreCase))
+        {
+            Interlocked.Increment(ref this.circuitOpenFinal);
+
+            var prior = this.FindLastRealFailureSample(url);
+            if (prior != null)
+            {
+                normalized = prior.ErrorType;
+
+                // 状态码只在这类错误"真的收到过响应"时才跟着搬：下载器异常路径会把 StatusCode
+                // 兜底填成 500，搬过来就成了"域名解析失败 + 状态码 500"，比不写还糟。
+                statusCode = HasRealHttpStatus(prior.ErrorType) ? prior.StatusCode : 0;
+                errorMessage = $"（最后一次被熔断拦下、未发起请求；真实失败：{prior.Message ?? "—"}）";
+            }
+        }
+
         this.counts.AddOrUpdate(normalized, 1, static (_, existing) => existing + 1);
         Interlocked.Increment(ref this.total);
 
@@ -154,6 +186,60 @@ public sealed class RunFailureLedger
         {
             // 队列超上限：丢最旧的一条，保留最近现场
         }
+    }
+
+    /// <summary>
+    /// 这类错误有没有"真实的 HTTP 状态码"可言.
+    /// </summary>
+    /// <param name="errorType">错误类型名.</param>
+    /// <returns>这个类型意味着请求已拿到响应时返回 true.</returns>
+    /// <remarks>
+    /// 第 148 项真机撞出来的：下载器异常路径把 <c>StatusCode</c> 兜底填成 500，
+    /// 于是死信表里一条"域名解析失败"旁边写着 500 —— 看起来像站点返了 500，其实站点从没被访问过。
+    /// 凡是一次请求都没拿到响应的类型（DNS/连接/TLS/超时/熔断/存储…），状态码一律按"没有"处理，页面显示 —。
+    /// </remarks>
+    internal static bool HasRealHttpStatus(string? errorType)
+    {
+        if (string.IsNullOrEmpty(errorType))
+        {
+            return false;
+        }
+
+        if (string.Equals(errorType, ErrorClassifier.AntiBot, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(errorType, ErrorClassifier.RateLimited, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // 这几个在 AllTypes 里是字面量（没有对应常量），状态码通常来自真实响应：
+        // 普通 4xx/5xx、解析失败（拿到 200 的坏页面）、坏 gzip 之类、正文不足的空壳页。
+        return string.Equals(errorType, "Http", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(errorType, "Parse", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(errorType, "Unknown", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(errorType, "ContentInsufficient", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 找这个 URL 之前真实发起过请求的那次失败（新的优先）.
+    /// </summary>
+    /// <param name="url">URL.</param>
+    /// <returns>找到时返回样本，否则 null.</returns>
+    /// <remarks>
+    /// 队列只留最近 20 条重投样本：批量抓取时更早的记录可能已经被挤掉。
+    /// 找不到就退回"熔断跳过"照记 —— 那至少是一句真话，只是信息少了些。
+    /// </remarks>
+    private RunFailureSample? FindLastRealFailureSample(string url)
+    {
+        foreach (var sample in this.deferredRecent.Reverse())
+        {
+            if (string.Equals(sample.Url, url, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(sample.ErrorType, ErrorClassifier.CircuitOpen, StringComparison.OrdinalIgnoreCase))
+            {
+                return sample;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -232,6 +318,7 @@ public sealed class RunFailureLedger
         this.deferredCounts.Clear();
         Interlocked.Exchange(ref this.deferredTotal, 0);
         Interlocked.Exchange(ref this.deferredDropped, 0);
+        Interlocked.Exchange(ref this.circuitOpenFinal, 0);
         this.deferredRecent.Clear();
         this.sinceUtc = DateTimeOffset.UtcNow;
     }

@@ -81,6 +81,16 @@ public static class ErrorClassifier
     public const string TlsError = "TlsError";
 
     /// <summary>
+    /// 熔断跳过：本地熔断已开，这个 URL **一次请求都没发出去**.
+    /// </summary>
+    /// <remarks>
+    /// 它必须和 <see cref="Network"/> 分开。以前熔断跳过记成 Network，站点那边一次都没收到请求，
+    /// 面板上却写着"网络错误"—— 于是一堆人去查网络、查代理、查 DNS，真正该看的是"哪个域名刚才把熔断打穿了"。
+    /// 第 147 项真实数据态实测：一次抓取里 7 条死信有 5 条是这种，全部堆在"其它网络错误"里。
+    /// </remarks>
+    public const string CircuitOpen = "CircuitOpen";
+
+    /// <summary>
     /// 分类。
     /// </summary>
     /// <param name="statusCode">HTTP 状态码，0 表示没拿到响应.</param>
@@ -142,6 +152,13 @@ public static class ErrorClassifier
             // 以前这里一律算 Network —— 超时被记成"网络错误"，于是没人去调 timeoutSeconds。
             if (!string.IsNullOrEmpty(errorMessage))
             {
+                // 熔断跳过必须排在所有"拿不到响应"的判断之前：这条失败的真相是
+                // "压根没发请求"，不是网络。放在后面就会被后面的规则抢走。
+                if (IsCircuitOpenMessage(errorMessage))
+                {
+                    return CircuitOpen;
+                }
+
                 if (errorMessage.Contains("没有收到响应头", StringComparison.Ordinal))
                 {
                     return TimeoutHeader;
@@ -207,6 +224,29 @@ public static class ErrorClassifier
 
     /// <summary>重定向链被拒（跳数超限、跨主机降级、重定向环）。</summary>
     public const string Redirect = "Redirect";
+
+    /// <summary>
+    /// 文案是否是"被本地熔断拦下、没发请求".
+    /// </summary>
+    /// <param name="message">错误文案.</param>
+    /// <returns>是熔断跳过时返回 true.</returns>
+    /// <remarks>
+    /// 这条文案由 <c>AdvancedDownloader</c> 的熔断预检给出（"域名熔断中，未发起请求"）。
+    /// 认文案是为了兜住那些只带 message、不带类型的构造点 —— 但下载器那条路径现在
+    /// 已经直接给 <see cref="CircuitOpen"/> 类型，这里的文案判断只是兜底。
+    /// </remarks>
+    public static bool IsCircuitOpenMessage(string? message)
+    {
+        if (string.IsNullOrEmpty(message))
+        {
+            return false;
+        }
+
+        return message.Contains("域名熔断中", StringComparison.Ordinal)
+            || message.Contains("未发起请求", StringComparison.Ordinal)
+            || message.Contains("circuit open", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("circuit breaker", StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>
     /// 文案是否是域名解析失败.
@@ -292,11 +332,14 @@ public static class ErrorClassifier
     /// Storage 是存储阶段失败的类型名（磁盘/句柄/后端超时），同样必须能露出来。
     /// DnsError / ConnectError / TlsError 是从 Network 里拆出来的三种"拿不到响应"：
     /// 前两者是"根本没连上"、后者是"连上了但握不上手"，处置分别是查域名、查端口/服务、查证书。
+    /// CircuitOpen 是第四种"拿不到响应"，但它和网络一点关系没有：本地熔断已开，请求没发出去。
+    /// 不放进白名单，<c>RunFailureLedger.NormalizeType</c> 会把它归 Unknown ——
+    /// 那等于把"自己掐掉的请求"记成"不知道哪来的错"。
     /// </remarks>
     public static readonly string[] AllTypes =
     [
         Network, AntiBot, RateLimited, Timeout, TimeoutHeader, TimeoutBody, Redirect,
-        DnsError, ConnectError, TlsError,
+        DnsError, ConnectError, TlsError, CircuitOpen,
         "Http", "Parse", "Unknown", "ContentInsufficient", "Storage",
     ];
 }

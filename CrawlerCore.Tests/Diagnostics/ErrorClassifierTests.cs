@@ -158,5 +158,41 @@ public sealed class ErrorClassifierTests
         Assert.Contains(ErrorClassifier.DnsError, ErrorClassifier.AllTypes);
         Assert.Contains(ErrorClassifier.ConnectError, ErrorClassifier.AllTypes);
         Assert.Contains(ErrorClassifier.TlsError, ErrorClassifier.AllTypes);
+        Assert.Contains(ErrorClassifier.CircuitOpen, ErrorClassifier.AllTypes);
+    }
+
+    /// <summary>
+    /// 熔断跳过必须单独成桶：它一次请求都没发出去，不是网络故障（第 148 项）.
+    /// </summary>
+    /// <remarks>
+    /// 修前实测：一轮真实抓取 7 条死信里有 5 条是"域名熔断中，未发起请求"，全被记成 Network，
+    /// 面板上写成"其它网络错误 5"—— 排障的人会去查网络、查代理、查 DNS，而站点一次都没被访问。
+    /// </remarks>
+    [Fact]
+    public void Classify_CircuitOpenMessage_IsNotNetwork()
+    {
+        const string message = "域名熔断中，未发起请求";
+
+        Assert.Equal(ErrorClassifier.CircuitOpen, ErrorClassifier.Classify(0, message));
+        Assert.NotEqual(ErrorClassifier.Network, ErrorClassifier.Classify(0, message));
+
+        // 明确类型优先：下载器给 CircuitOpen 时，文案为空也不该掉回 Network
+        Assert.Equal(ErrorClassifier.CircuitOpen, ErrorClassifier.Classify(0, null, ErrorClassifier.CircuitOpen));
+    }
+
+    /// <summary>
+    /// 熔断跳过的文案判断排在 DNS/连接/TLS 之前：它虽然也带"请求"字样，但不是网络层结果.
+    /// </summary>
+    [Fact]
+    public void IsCircuitOpenMessage_DoesNotSwallowRealTransportFailures()
+    {
+        Assert.True(ErrorClassifier.IsCircuitOpenMessage("域名熔断中，未发起请求"));
+        Assert.True(ErrorClassifier.IsCircuitOpenMessage("Circuit breaker is open for example.com"));
+        Assert.False(ErrorClassifier.IsCircuitOpenMessage("Connection refused (127.0.0.1:9)"));
+        Assert.False(ErrorClassifier.IsCircuitOpenMessage(null));
+
+        // 真实传输失败仍按原规则归桶，不能被这条文案规则抢走
+        Assert.Equal(ErrorClassifier.ConnectError, ErrorClassifier.Classify(0, "Connection refused"));
+        Assert.Equal(ErrorClassifier.DnsError, ErrorClassifier.Classify(0, "No such host is known."));
     }
 }

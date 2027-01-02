@@ -1473,7 +1473,11 @@ namespace CrawlerFramework.CrawlerDownloader
                         Url = request.Url,
                         IsSuccess = false,
                         ErrorMessage = "域名熔断中，未发起请求",
-                        ErrorType = ErrorClassifier.Network,
+
+                        // 第 148 项：这里以前给 Network。可这一次请求**一次都没发出去** ——
+                        // 站点那边什么都没收到，把账记成"网络错误"会让人去查网络、查代理、查 DNS。
+                        // 真实数据态实测：一轮抓取 7 条死信里 5 条是这种，全堆在"其它网络错误"里。
+                        ErrorType = ErrorClassifier.CircuitOpen,
                         RequestId = request.RequestId,
                     };
                 }
